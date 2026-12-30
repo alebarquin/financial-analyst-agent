@@ -1,0 +1,210 @@
+###############################################################################
+# Dashboard API: Cognito (admin-created users only) + HTTP API + Lambda.
+#
+# Reads are public (the data is public SEC filings); watchlist changes
+# (POST /companies, DELETE /companies/{ticker}) require a Cognito JWT.
+###############################################################################
+locals {
+  function_name = "${var.project_name}-api"
+
+  # route key => requires the Cognito JWT authorizer
+  routes = {
+    "GET /health"                = false
+    "GET /companies"             = false
+    "GET /companies/{ticker}"    = false
+    "GET /search/tickers"        = false
+    "GET /status"                = false
+    "POST /companies"            = true
+    "DELETE /companies/{ticker}" = true
+  }
+}
+
+###############################################################################
+# Cognito
+###############################################################################
+resource "aws_cognito_user_pool" "this" {
+  name           = "${var.project_name}-users"
+  user_pool_tier = "LITE"
+
+  # No self sign-up: users are created by an admin (aws cognito-idp admin-create-user).
+  admin_create_user_config {
+    allow_admin_create_user_only = true
+  }
+
+  username_attributes      = ["email"]
+  auto_verified_attributes = ["email"]
+
+  password_policy {
+    minimum_length                   = 12
+    require_uppercase                = true
+    require_lowercase                = true
+    require_numbers                  = true
+    require_symbols                  = true
+    temporary_password_validity_days = 7
+  }
+
+  # Users may enrol a TOTP authenticator; not enforced.
+  mfa_configuration = "OPTIONAL"
+
+  software_token_mfa_configuration {
+    enabled = true
+  }
+
+  account_recovery_setting {
+    recovery_mechanism {
+      name     = "verified_email"
+      priority = 1
+    }
+  }
+}
+
+resource "aws_cognito_user_pool_client" "web" {
+  name         = "${var.project_name}-web"
+  user_pool_id = aws_cognito_user_pool.this.id
+
+  # Public browser client: no secret.
+  generate_secret = false
+  explicit_auth_flows = [
+    "ALLOW_USER_PASSWORD_AUTH",
+    "ALLOW_USER_SRP_AUTH",
+    "ALLOW_REFRESH_TOKEN_AUTH",
+  ]
+  prevent_user_existence_errors = "ENABLED"
+  enable_token_revocation       = true
+}
+
+###############################################################################
+# HTTP API
+###############################################################################
+resource "aws_apigatewayv2_api" "this" {
+  name          = "${var.project_name}-api"
+  description   = "Dashboard API over the ingested SEC EDGAR financials."
+  protocol_type = "HTTP"
+
+  # Tokens travel in the Authorization header (no cookies): no credentials mode.
+  cors_configuration {
+    allow_origins = var.cors_allowed_origins
+    allow_methods = ["GET", "POST", "DELETE", "OPTIONS"]
+    allow_headers = ["authorization", "content-type"]
+    max_age       = 3600
+  }
+}
+
+resource "aws_apigatewayv2_authorizer" "cognito" {
+  api_id           = aws_apigatewayv2_api.this.id
+  name             = "cognito"
+  authorizer_type  = "JWT"
+  identity_sources = ["$request.header.Authorization"]
+
+  jwt_configuration {
+    issuer   = "https://${aws_cognito_user_pool.this.endpoint}"
+    audience = [aws_cognito_user_pool_client.web.id]
+  }
+}
+
+resource "aws_apigatewayv2_integration" "lambda" {
+  api_id                 = aws_apigatewayv2_api.this.id
+  integration_type       = "AWS_PROXY"
+  integration_uri        = aws_lambda_function.api.invoke_arn
+  payload_format_version = "2.0"
+  timeout_milliseconds   = 30000
+}
+
+resource "aws_apigatewayv2_route" "this" {
+  for_each = local.routes
+
+  api_id    = aws_apigatewayv2_api.this.id
+  route_key = each.key
+  target    = "integrations/${aws_apigatewayv2_integration.lambda.id}"
+
+  authorization_type = each.value ? "JWT" : "NONE"
+  authorizer_id      = each.value ? aws_apigatewayv2_authorizer.cognito.id : null
+}
+
+resource "aws_apigatewayv2_stage" "default" {
+  api_id      = aws_apigatewayv2_api.this.id
+  name        = "$default"
+  auto_deploy = true
+
+  default_route_settings {
+    throttling_burst_limit = var.throttling_burst_limit
+    throttling_rate_limit  = var.throttling_rate_limit
+  }
+}
+
+resource "aws_lambda_permission" "apigateway" {
+  statement_id  = "AllowHttpApiInvoke"
+  action        = "lambda:InvokeFunction"
+  function_name = aws_lambda_function.api.function_name
+  principal     = "apigateway.amazonaws.com"
+  source_arn    = "${aws_apigatewayv2_api.this.execution_arn}/*/*"
+}
+
+###############################################################################
+# Lambda
+###############################################################################
+resource "aws_cloudwatch_log_group" "api" {
+  name              = "/aws/lambda/${local.function_name}"
+  retention_in_days = var.log_retention_days
+}
+
+resource "aws_lambda_function" "api" {
+  function_name    = local.function_name
+  description      = "Dashboard HTTP API: watchlist, financials, ticker search, pipeline status."
+  role             = aws_iam_role.api.arn
+  runtime          = var.runtime
+  architectures    = ["arm64"]
+  handler          = "financial_analyst.api.handler.handler"
+  filename         = var.package_path
+  source_code_hash = var.package_hash
+  timeout          = var.timeout
+  memory_size      = var.memory_size
+
+  environment {
+    variables = {
+      DATA_TABLE_NAME   = var.table_name
+      DATA_BUCKET_NAME  = var.bucket_name
+      FILINGS_QUEUE_URL = var.queue_url
+      FILINGS_DLQ_URL   = var.dlq_url
+      SEC_USER_AGENT    = "${var.project_name} ${var.sec_contact_email}"
+      SEC_MAX_RPS       = tostring(var.sec_max_rps)
+      PROJECT_PREFIX    = "${var.project_name}-"
+      BACKFILL_YEARS    = tostring(var.backfill_years)
+      TRACKED_FORMS     = join(",", var.tracked_forms)
+    }
+  }
+
+  tracing_config {
+    mode = "Active"
+  }
+
+  logging_config {
+    log_format            = "JSON"
+    log_group             = aws_cloudwatch_log_group.api.name
+    application_log_level = "INFO"
+    system_log_level      = "WARN"
+  }
+
+  depends_on = [aws_iam_role_policy.api, aws_cloudwatch_log_group.api]
+}
+
+###############################################################################
+# Alarm -> SNS
+###############################################################################
+resource "aws_cloudwatch_metric_alarm" "api_errors" {
+  alarm_name        = "${var.project_name}-api-errors"
+  alarm_description = "The ${local.function_name} Lambda reported invocation errors (unhandled exceptions return 500 without counting; see its logs)."
+  namespace         = "AWS/Lambda"
+  metric_name       = "Errors"
+  dimensions        = { FunctionName = aws_lambda_function.api.function_name }
+
+  statistic           = "Sum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 0
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+
+  alarm_actions = [var.alerts_topic_arn]
+  ok_actions    = [var.alerts_topic_arn]
+}

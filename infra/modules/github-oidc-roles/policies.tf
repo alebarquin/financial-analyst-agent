@@ -24,6 +24,15 @@ data "aws_iam_policy_document" "project_resources" {
     resources = ["arn:aws:apigateway:${local.r}::/*"]
   }
 
+  # Cognito user pools are addressed by generated ids (us-east-1_xxxx), so they
+  # cannot be name-scoped: any user pool of this account and region.
+  statement {
+    sid       = "CognitoUserPools"
+    effect    = "Allow"
+    actions   = ["cognito-idp:*"]
+    resources = ["arn:aws:cognito-idp:${local.r}:${local.a}:userpool/*"]
+  }
+
   # Event source mappings have random UUID ARNs; scope writes by target function.
   statement {
     sid       = "LambdaEventSourceMappings"
@@ -77,6 +86,12 @@ data "aws_iam_policy_document" "ci_read" {
       "codedeploy:BatchGet*",
       "codedeploy:Get*",
       "codedeploy:List*",
+      "cognito-idp:DescribeUserPool",
+      "cognito-idp:DescribeUserPoolClient",
+      "cognito-idp:GetUserPoolMfaConfig",
+      "cognito-idp:ListTagsForResource",
+      "cognito-idp:ListUserPoolClients",
+      "cognito-idp:ListUserPools",
       "dynamodb:Describe*",
       "dynamodb:List*",
       "events:Describe*",
@@ -224,6 +239,15 @@ data "aws_iam_policy_document" "ci_deploy_services" {
     effect    = "Allow"
     actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
     resources = ["${local.state_bucket_arn}/${var.state_key_prefix}*"]
+  }
+
+  # CreateUserPool has no resource-level permissions (the id does not exist yet).
+  # Every later call on the pool is covered by CognitoUserPools above.
+  statement {
+    sid       = "CognitoCreateUserPool"
+    effect    = "Allow"
+    actions   = ["cognito-idp:CreateUserPool"]
+    resources = ["*"]
   }
 
   statement {
@@ -407,6 +431,18 @@ data "aws_iam_policy_document" "workload_boundary" {
       "xray:GetSamplingTargets",
       "xray:PutTelemetryRecords",
       "xray:PutTraceSegments",
+    ]
+    resources = ["*"]
+  }
+
+  # Dashboard API /status: alarm states and month-to-date cost (read-only).
+  # Neither action supports name-scoped resources for these calls.
+  statement {
+    sid    = "StatusReadOnly"
+    effect = "Allow"
+    actions = [
+      "ce:GetCostAndUsage",
+      "cloudwatch:DescribeAlarms",
     ]
     resources = ["*"]
   }

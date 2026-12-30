@@ -87,9 +87,11 @@ infra/
     data-store/         # S3 data bucket + DynamoDB single table
     alerts/             # SNS alert topic + e-mail subscription
     ingestion/          # SQS + DLQ, scheduler / ingest Lambdas, IAM, schedule, alarms
+    api/                # Dashboard HTTP API: Cognito, API Gateway (HTTP API), API Lambda
 src/financial_analyst/
   config.py             # SEC endpoints, User-Agent, defaults
   ingest/               # sec_client, filings, xbrl (normalization), store, scheduler, worker
+  api/                  # dashboard API: service (views, ratios, caches) + handler (routing)
   agent/                # placeholder (phase 3)
 scripts/
   resolve_ciks.py       # ticker -> CIK from SEC company_tickers.json (watchlist seed)
@@ -359,10 +361,11 @@ Known gaps (nulls that are correct for the source data):
 
 | Item | PK | SK | Written by |
 |---|---|---|---|
-| Watchlist entry | `WATCHLIST` | `CIK#<cik10>` | Terraform (seed) / `add_company` |
+| Watchlist entry | `WATCHLIST` | `CIK#<cik10>` | Terraform (seed) / `add_company` / dashboard API |
 | Scheduler cursor | `COMPANY#<cik10>` | `STATE` | scheduler |
 | Filing index | `COMPANY#<cik10>` | `FILING#<filingDate>#<accession>` | scheduler (`QUEUED`), ingest (`INGESTED` / `NO_FINANCIAL_FACTS`, row counts, S3 prefix) |
 | Normalized financials | `COMPANY#<cik10>` | `FIN#<ANNUAL\|QUARTERLY\|YTD>#<periodEnd>#<accession>` | ingest |
+| API cache (month-to-date cost) | `SYSTEM` | `COST_MTD` | dashboard API |
 
 Financial rows are stored **as reported**: one row per (filing, period). A period that appears
 in several filings (original + comparatives, restatements) has several rows. Readers
@@ -446,7 +449,8 @@ future API Lambda can call it directly, or call the scheduler Lambda with:
 |---|---|---|
 | New company | `added` | Item created; backfill window enqueued (`backfill.enqueued`) |
 | Already in the watchlist (same CIK, also e.g. `GOOG` vs `GOOGL`) | `already_in_watchlist` | Item untouched; only filings that are not in the filing index yet are enqueued (normally 0) |
-| Entry exists but `enabled = false` | `disabled` | Nothing changed or enqueued |
+| Entry exists but `enabled = false` | `disabled` | Nothing changed or enqueued (default) |
+| Entry exists but `enabled = false`, called with `reenable=True` (dashboard API) | `reenabled` | Entry enabled again; re-checked like an existing company |
 | Invalid / unknown ticker | `error` (`ok: false`) | Nothing written; clear `error` message |
 
 ```bash
@@ -557,6 +561,72 @@ machine. Both functions share the package (`python3.13`, `arm64`). The handlers 
 `financial_analyst.ingest.scheduler.handler` and `financial_analyst.ingest.worker.handler`.
 The output goes to `infra/envs/dev/.build/`, which is git-ignored.
 
+## Dashboard v1: API (`infra/modules/api`, `src/financial_analyst/api`)
+
+An HTTP API (API Gateway v2, payload format 2.0) in front of one Lambda
+(`financial-analyst-agent-api`, `python3.12`, `arm64`, 512 MB, 29 s) that reuses the
+ingestion zip. Reads are public, because the data is public SEC filings. Watchlist changes
+need a Cognito JWT. The user pool only allows admin-created users (no self sign-up) and
+uses e-mail usernames and a 12+ character password policy. Users can opt in to TOTP MFA.
+
+| Route | Auth | Returns |
+|---|---|---|
+| `GET /health` | public | `{"status": "ok", "service": "financial-analyst-agent-api"}` |
+| `GET /companies` | public | Enabled watchlist sorted by ticker: status (`ready` / `ingesting` / `empty`), `latest_fy` headline metrics, 5-point sparkline, summary counts and sectors |
+| `GET /companies/{ticker}` | public | Company + state, deduplicated `annual` / `quarterly` series with ratios and YoY, filings with SEC links, `ai_analysis` placeholder |
+| `GET /search/tickers?q=` | public | Up to 15 matches from SEC `company_tickers.json`: exact ticker, then ticker prefix, then name substring (from 2 characters) |
+| `GET /status` | public | Watchlist counts, filings, last check, queue / DLQ depth, project alarms, month-to-date cost |
+| `POST /companies` `{"ticker", "sector"?}` | JWT | `202`: resolves the ticker, calls `add_company` (re-enables a disabled entry) and returns the number of filings enqueued |
+| `DELETE /companies/{ticker}` | JWT | Deletes the watchlist entry; Terraform-seeded entries are only disabled. Company data is kept, so re-adding enqueues nothing new |
+
+**Views.** As-reported rows are deduplicated per (period type, period end). The order of
+preference is the filing's own primary period, then the latest filing date, then the
+latest accession. Ratios and YoY growth are `null` when an input is missing or a
+denominator is zero; a missing value is never treated as 0. YoY compares with the period
+ending about one year earlier (340–390 days), so quarters are compared with the same
+quarter of the prior year. `gross_margin` uses `gross_profit`, or `revenue −
+cost_of_revenue` when both are reported. It is `null` for banks (`is_bank`: sector
+`Banks`, or net interest income / deposits reported without a cost of revenue). The
+headline series falls back to QUARTERLY when there is no ANNUAL row yet (XOM, see above).
+
+**Caches.** `company_tickers.json` is kept in process memory and in
+`s3://<data-bucket>/cache/sec/company_tickers.json` for 24 h. A stale copy is served if the
+SEC is down. The month-to-date cost (Cost Explorer `UnblendedCost`, account-wide; every
+request is billed at $0.01) is cached for 24 h in `SYSTEM` / `COST_MTD`. `/status` never
+fails because of Cost Explorer, CloudWatch or SQS errors.
+
+**IAM.** `financial-analyst-agent-api-lambda` (boundary-capped, inline policy only) can:
+`GetItem`/`Query` the table; write `WATCHLIST` (`PutItem`/`UpdateItem`/`DeleteItem`),
+`COMPANY#*` (`PutItem`/`DeleteItem`: state and filing claims for the backfill) and `SYSTEM`
+(`PutItem`); `sqs:SendMessage` on the filings queue; `GetQueueAttributes` on the queue and
+the DLQ; `s3:GetObject`/`PutObject` on `cache/sec/*`; `cloudwatch:DescribeAlarms`; and
+`ce:GetCostAndUsage`. The last two cannot be name-scoped, so they apply to `*`. For this, the
+boundary gains `cloudwatch:DescribeAlarms` and `ce:GetCostAndUsage` (read-only), and
+`project_resources` gains `cognito-idp:*` on `userpool/*`. User pools have generated ids, so
+this is account- and region-wide, in both the deploy role and the boundary. The deploy role
+also gets `cognito-idp:CreateUserPool` on `*`, which has no resource-level scoping, and
+`ci-read` gets Cognito `Describe*`/`List*` metadata reads. CI cannot change its own policies,
+so an administrator must apply the `github-oidc-roles` change locally first.
+
+**Terraform-seeded companies.** Removing a seeded company sets `enabled = false` on its
+`aws_dynamodb_table_item`. The next `terraform plan` shows that as drift, and an apply
+re-enables it. To drop a seeded company permanently, remove it from `var.watchlist`. The API
+never changes the `name` / `sector` of seeded items.
+
+**SEC rate.** The API process is limited to `SEC_MAX_RPS = 1`. It only calls the SEC on a
+ticker-list cache miss and for `POST /companies`, which are rare and need a JWT. Even so, its
+worst case comes on top of the ingestion budget (5 req/s), and the sum stays under the
+SEC's limit of 10.
+
+**First user** (admin, dev account only):
+
+```bash
+POOL_ID=$(AWS_PROFILE=dev terraform -chdir=infra/envs/dev output -raw cognito_user_pool_id)
+aws cognito-idp admin-create-user --profile dev --region us-east-1 \
+  --user-pool-id "$POOL_ID" --username "<your-email>" \
+  --user-attributes Name=email,Value="<your-email>" Name=email_verified,Value=true
+```
+
 ## Cost notes
 
 * No NAT Gateway, no VPC-attached Lambdas, no EKS, no customer-managed KMS keys (SSE-S3).
@@ -564,9 +634,12 @@ The output goes to `infra/envs/dev/.build/`, which is git-ignored.
   $0. The first two AWS Budgets are free.
 * Phase 2 is pay-per-request only: two arm64 Lambdas running for a few seconds a day,
   on-demand DynamoDB (PITR enabled; the table is a few MB), SQS with SSE-SQS, SNS e-mail,
-  4 CloudWatch alarms (within the 10 free alarms), log groups with 14-day retention, and an
+  4 CloudWatch alarms (5 with the API; within the 10 free alarms), log groups with 14-day retention, and an
   S3 bucket of a few hundred MB. That is well under $1/month, mostly within the free tier.
   There are no NAT gateways, VPCs, provisioned capacity or KMS keys.
+* The dashboard API is pay-per-request too: HTTP API ($1 per million requests), one arm64
+  Lambda, and Cognito Lite (free up to 10,000 monthly active users). Cost Explorer calls
+  ($0.01 each) are cached for 24 h, so they add up to about $0.30/month at most.
 * Later phases use pay-per-request services (Step Functions Standard at low volume, SES). The main variable cost will be **Bedrock tokens**. The
   $10 budget alerts protect against surprises.
 

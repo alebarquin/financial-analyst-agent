@@ -53,3 +53,22 @@ output "lambda_package_sha256" {
   description = "base64 SHA-256 of the Lambda zip built from src/ (reproducible)."
   value       = data.archive_file.lambda.output_base64sha256
 }
+
+output "api_endpoint" {
+  description = "Dashboard API base URL (NEXT_PUBLIC_API_URL for the front end)."
+  value       = module.api.api_endpoint
+}
+
+output "cognito_user_pool_id" {
+  description = "Cognito user pool for dashboard sign-in (users are admin-created only)."
+  value       = module.api.user_pool_id
+}
+
+output "cognito_client_id" {
+  description = "Public Cognito app client id (no secret) used by the dashboard."
+  value       = module.api.client_id
+}
+
+output "api_function_name" {
+  value = module.api.function_name
+}

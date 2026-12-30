@@ -147,15 +147,25 @@ def run_daily(deps: Deps, today: date | None = None) -> dict[str, Any]:
     return summary
 
 
-def add_company(deps: Deps, ticker: str, today: date | None = None) -> dict[str, Any]:
+def add_company(
+    deps: Deps,
+    ticker: str,
+    today: date | None = None,
+    sector: str | None = None,
+    reenable: bool = False,
+    added_by: str = "add_company",
+) -> dict[str, Any]:
     """Add ``ticker`` to the watchlist and backfill it now. Idempotent.
 
-    * New company: watchlist item created (``status = "added"``), then its
-      backfill window is enqueued.
+    * New company: watchlist item created (``status = "added"``, with ``sector``
+      when given), then its backfill window is enqueued.
     * Already in the watchlist (same CIK, e.g. GOOG vs GOOGL): the item is not
       modified (``status = "already_in_watchlist"``); the company is re-checked,
       which only enqueues filings that are not in the filing index yet.
-    * Disabled entry: nothing is changed or enqueued (``status = "disabled"``).
+    * Disabled entry: by default nothing is changed or enqueued
+      (``status = "disabled"``). With ``reenable=True`` (an explicit user
+      request, e.g. the dashboard API) the entry is enabled again
+      (``status = "reenabled"``) and re-checked like an existing company.
 
     Raises InvalidTickerError / TickerNotFoundError for bad input.
     """
@@ -163,9 +173,15 @@ def add_company(deps: Deps, ticker: str, today: date | None = None) -> dict[str,
     existing = deps.store.get_watchlist_item(company.cik)
     if existing is None:
         created = deps.store.add_watchlist_item_if_absent(
-            company.cik, company.ticker, company.name, added_by="add_company"
+            company.cik, company.ticker, company.name, added_by=added_by, sector=sector
         )
         status = "added" if created else "already_in_watchlist"  # lost a race: still fine
+        existing = deps.store.get_watchlist_item(company.cik)
+    elif reenable and not existing.get("enabled", True):
+        deps.store.upsert_watchlist_item(
+            company.cik, company.ticker, company.name, sector or "", added_by=added_by
+        )
+        status = "reenabled"
         existing = deps.store.get_watchlist_item(company.cik)
     else:
         status = "already_in_watchlist"
@@ -178,6 +194,7 @@ def add_company(deps: Deps, ticker: str, today: date | None = None) -> dict[str,
         "requested_ticker": company.ticker,
         "cik": company.cik,
         "name": existing.get("name", company.name),
+        "sector": existing.get("sector"),
     }
     if not existing.get("enabled", True):
         result["status"] = "disabled"
