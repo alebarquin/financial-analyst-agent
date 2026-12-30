@@ -748,6 +748,8 @@ The CI values must match `infra/envs/dev/terraform.tfvars`, or the CI plan shows
 
 ## CI (`.github/workflows/ci.yml`)
 
+Every pull request and every push to `main` runs the secret-scan, Python and Terraform checks.
+
 It runs on `pull_request` and on `push` to `main`. It never uses `pull_request_target`.
 
 | Job | What it does |
