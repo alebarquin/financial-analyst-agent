@@ -124,7 +124,7 @@ tag filter would then silently report $0.
   (`token.actions.githubusercontent.com`, shared with other projects) is **only looked up**
   with a data source. It is never imported, managed or tagged here.
 * The repo uses GitHub's **immutable subject claims**
-  (`repo:alebarquin@34867456/financial-analyst-agent@1518633938`). The legacy name-based
+  (`repo:alebarquin@34867456/financial-analyst-agent@1518727079`). The legacy name-based
   subjects are trusted as well (toggle: `include_legacy_oidc_subjects`). Every match is an
   exact `StringEquals` with no wildcards, and `aud = sts.amazonaws.com`.
 

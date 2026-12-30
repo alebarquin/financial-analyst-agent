@@ -78,7 +78,7 @@ variable "github_repo" {
 variable "github_immutable_sub_prefix" {
   description = "Immutable OIDC subject prefix (repo:<owner>@<owner_id>/<repo>@<repo_id>), from GET /repos/{owner}/{repo}/actions/oidc/customization/sub."
   type        = string
-  default     = "repo:alebarquin@34867456/financial-analyst-agent@1518633938"
+  default     = "repo:alebarquin@34867456/financial-analyst-agent@1518727079"
 }
 
 variable "include_legacy_oidc_subjects" {
