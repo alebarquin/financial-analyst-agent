@@ -1,0 +1,768 @@
+# financial-analyst-agent
+
+A serverless **financial analyst agent** on AWS. Every day it checks **SEC EDGAR** for new
+10-K / 10-Q filings of a watchlist, stores the XBRL financial data and the filing document,
+and then an LLM agent (LangGraph + Amazon Bedrock, orchestrated by Step Functions) computes
+ratios, compares periods, flags red flags, reads MD&A / risk factors and emails a report.
+
+This is a public DevOps / platform-engineering portfolio project. It is built
+**Terraform-first** and costs close to **$0/month**. It covers Lambda, API Gateway,
+Step Functions, EventBridge, SQS/SNS, SES, DynamoDB, S3, CloudWatch, CodeDeploy, Bedrock,
+GitHub Actions with OIDC, and LangGraph / LangChain.
+
+> **Status:** Phase 1 (foundation) and Phase 2 (ingestion) are implemented. Everything after
+> that is **planned**.
+
+## Architecture
+
+Solid boxes are implemented (phases 1–2). Dashed boxes are planned.
+
+```mermaid
+flowchart LR
+    subgraph GitHub
+        GH["GitHub Actions<br/>(OIDC, no static keys)"]
+    end
+
+    SEC[("SEC EDGAR<br/>data.sec.gov / www.sec.gov")]
+
+    subgraph AWS["AWS account (us-east-1)"]
+        EB["EventBridge Scheduler<br/>daily 06:30 ET"]
+        SCH["Lambda: scheduler<br/>(run / add_company /<br/>reingest_company)"]
+        Q["SQS: filings"]
+        DLQ["SQS: filings-dlq"]
+        ING["Lambda: ingest<br/>(max concurrency 2,<br/>partial batch failures)"]
+        DDB[("DynamoDB (single table)<br/>watchlist, cursor,<br/>filing index, financials")]
+        S3[("S3 data bucket<br/>raw filings, companyfacts,<br/>normalized JSON")]
+        CW["CloudWatch<br/>logs (14 d) + alarms"]
+        SNS["SNS: alerts<br/>(e-mail)"]
+        TF[("S3<br/>Terraform state")]
+
+        SFN["Step Functions +<br/>LangGraph agent on Bedrock"]:::planned
+        API["API Gateway /<br/>dashboard"]:::planned
+        SES["SES report"]:::planned
+    end
+
+    EB -- "invoke (scoped role)" --> SCH
+    SCH -- "watchlist + cursor" --> DDB
+    SCH -- "submissions (≤1 req/s)" --> SEC
+    SCH -- "1 message per new filing" --> Q
+    Q -- "ESM, batch 3" --> ING
+    Q -- "after 5 receives" --> DLQ
+    ING -- "companyfacts + primary doc<br/>(≤2 req/s per process)" --> SEC
+    ING --> S3
+    ING --> DDB
+    DLQ -- "visible > 0" --> CW
+    CW --> SNS
+    GH -- "terraform plan" --> TF
+
+    API -. "add_company" .-> SCH
+    DDB -.-> SFN
+    S3 -.-> SFN
+    SFN -.-> SES
+
+    classDef planned stroke-dasharray: 5 5
+```
+
+## Phases
+
+| Phase | Scope | Status |
+|---|---|---|
+| 1 | Repo layout, remote state bucket (S3 native locking), AWS Budget, GitHub OIDC deploy + plan roles, CI (fmt / validate / plan / ruff / pytest) | **Done** |
+| 2 | Ingest: EventBridge Scheduler → scheduler Lambda → SQS (+ DLQ) → ingest Lambda → SEC EDGAR `submissions` + `companyfacts` + primary document → S3 / DynamoDB; XBRL normalization; `add_company`; alarms → SNS | **Done** |
+| 3 | Agent: Step Functions + LangGraph on Bedrock: ratios, period comparison, red flags, MD&A / risk factors, SES report | Planned |
+| 4 | Quality and supply chain: wider pytest coverage, Trivy (IaC + dependencies), packaging of Lambda artifacts | Planned |
+| 5 | Delivery: CodeDeploy canary / blue-green for Lambda aliases with CloudWatch-alarm rollback, gated apply from GitHub Actions | Planned |
+| 6 | Observability and secrets: OpenTelemetry → CloudWatch / X-Ray, dashboards and alarms, Secrets Manager / SSM | Planned |
+| 7 | AI operations: on-call triage agent, plus a Claude Agent SDK remediation agent that opens PRs | Planned |
+
+## Repository layout
+
+```
+infra/
+  bootstrap/            # Terraform: S3 remote-state bucket (applied once, by an admin)
+  envs/dev/             # Main Terraform root for the dev account (planned by CI)
+  modules/
+    budget/             # Account-wide monthly cost budget + email alerts
+    github-oidc-roles/  # GitHub OIDC deploy / plan roles, workload permissions boundary
+    data-store/         # S3 data bucket + DynamoDB single table
+    alerts/             # SNS alert topic + e-mail subscription
+    ingestion/          # SQS + DLQ, scheduler / ingest Lambdas, IAM, schedule, alarms
+src/financial_analyst/
+  config.py             # SEC endpoints, User-Agent, defaults
+  ingest/               # sec_client, filings, xbrl (normalization), store, scheduler, worker
+  agent/                # placeholder (phase 3)
+scripts/
+  resolve_ciks.py       # ticker -> CIK from SEC company_tickers.json (watchlist seed)
+  inspect_ingestion.py  # read-only end-to-end check (DynamoDB / S3 / SQS)
+tests/                  # pytest + moto, no network
+.github/workflows/ci.yml
+```
+
+## Phase 1 details
+
+### Terraform remote state (`infra/bootstrap`)
+
+* Bucket `financial-analyst-agent-tfstate-<account-id>`: versioning, SSE-S3 (AES256, no KMS
+  cost), all public access blocked, `BucketOwnerEnforced`, a bucket policy that denies
+  non-TLS requests and TLS < 1.2, old versions expire after 90 days, and
+  `prevent_destroy = true`.
+* Locking uses **S3 native locking** (`use_lockfile = true`, Terraform ≥ 1.10). There is no
+  DynamoDB lock table.
+* State keys: `envs/dev/terraform.tfstate` (CI can access this) and
+  `bootstrap/terraform.tfstate` (admin only; CI is explicitly denied writes to it).
+
+### Budget (`infra/modules/budget`)
+
+An **account-wide** monthly cost budget of **$10**. It emails alerts when **actual** spend
+passes **80%** and when **forecasted** spend passes **100%**. There is deliberately no
+`Project` tag filter: cost allocation tags may not be activated in this dev account, and a
+tag filter would then silently report $0.
+
+### GitHub OIDC (`infra/modules/github-oidc-roles`)
+
+* The account's existing OIDC provider
+  (`token.actions.githubusercontent.com`, shared with other projects) is **only looked up**
+  with a data source. It is never imported, managed or tagged here.
+* The repo uses GitHub's **immutable subject claims**
+  (`repo:alebarquin@34867456/financial-analyst-agent@1518633938`). The legacy name-based
+  subjects are trusted as well (toggle: `include_legacy_oidc_subjects`). Every match is an
+  exact `StringEquals` with no wildcards, and `aud = sts.amazonaws.com`.
+
+| Role | Trusted subjects | Permissions | Used by |
+|---|---|---|---|
+| `financial-analyst-agent-github-deploy` | `…:ref:refs/heads/main` | read + manage `financial-analyst-agent-*` resources + state read/write, with guardrails | pushes to `main` (plan today, deploy in later phases) |
+| `financial-analyst-agent-github-plan` | `…:pull_request` | **read-only** metadata + read of `envs/` state | pull requests |
+
+**Why two roles:** the repository is public. Workflows triggered by a PR run whatever code is
+on the PR branch, so PRs get only a read-only role. The deploy role trusts `main` only. Fork
+PRs never receive an OIDC token, so CI skips their plan job.
+
+#### Least privilege and escalation guardrails
+
+* Write access is scoped to the **`financial-analyst-agent-*` name prefix** for S3, Lambda,
+  Step Functions, EventBridge (+ Scheduler), SQS, SNS, DynamoDB, CloudWatch Logs and alarms,
+  CodeDeploy, Secrets Manager, SSM Parameter Store and Budgets.
+* **No `iam:*`.** The deploy role can only create or modify roles named
+  `financial-analyst-agent-*`, and **only if they carry the permissions boundary**
+  `financial-analyst-agent-workload-boundary`. It can only attach project policies or AWS
+  `service-role/*` policies (plus `AWSXrayWriteOnlyAccess`). It can pass project roles only to
+  specific services (Lambda, Step Functions, EventBridge, Scheduler, CodeDeploy,
+  API Gateway, SNS).
+* The boundary limits every workload role to project-prefixed resources, plus Bedrock
+  invoke, X-Ray / `PutMetricData`, and vended-log delivery. It grants no IAM and denies
+  access to the state bucket.
+* Explicit **denies** on the deploy role: it cannot modify the two CI roles, their
+  `financial-analyst-agent-ci-*` policies or the boundary; cannot remove a permissions
+  boundary; cannot `sts:AssumeRole` (role chaining); cannot change the state bucket's
+  configuration or delete object versions; and cannot write `bootstrap/*` state.
+* The plan role reads metadata only. It has no `s3:GetObject` outside `envs/` state, no
+  `secretsmanager:GetSecretValue`, no DynamoDB item reads except `GetItem` on the
+  `WATCHLIST` partition (public tickers/CIKs, needed to refresh the seeded items; added in
+  phase 2), and no `lambda:GetFunction` outside the project prefix.
+
+#### Broad permissions (stated honestly)
+
+* **API Gateway:** `apigateway:GET/POST/PUT/PATCH/DELETE` on `arn:aws:apigateway:us-east-1::/*`.
+  API Gateway resources are addressed by generated IDs, so they cannot be scoped by name.
+  This applies **region-wide**, in both the deploy role and the boundary.
+* **SES identities:** `ses:*` on `identity/*`. Identities are e-mail addresses or domains and
+  cannot carry the project prefix, so this covers every SES identity in the account and
+  region.
+* **Lambda event source mappings:** these have UUID ARNs. Create/update/delete are limited by
+  the `lambda:FunctionArn` condition, but tagging (`TagResource` / `UntagResource`) is
+  allowed on every event source mapping.
+* **Read-only metadata** (`Describe*` / `List*` for CloudWatch, CodeDeploy, DynamoDB,
+  EventBridge, Logs, SES, SNS, SQS, Step Functions list calls, `ssm:DescribeParameters`,
+  `secretsmanager:DescribeSecret`, `apigateway:GET`) applies account-wide. Terraform refresh
+  needs it, and it can reveal resource names and configuration of other projects in the
+  account, but not their data.
+* **Workload roles:** the deploy role can set a workload role's trust policy to any principal.
+  The boundary still caps that role to project resources, but project data could then be
+  shared with an external principal. Pull-request review on `main` is the control here.
+* **Boundary extras:** Bedrock invoke (any foundation model or inference profile),
+  `cloudwatch:PutMetricData`, X-Ray writes and vended-log delivery actions apply to `*`,
+  because AWS offers no meaningful resource-level scoping for them.
+* **Self-management:** the CI roles cannot change themselves. Any change to the
+  `github-oidc-roles` module must be applied by an administrator from a workstation (see
+  below). This is intentional.
+
+## Phase 2 details: ingestion
+
+### How ingestion works
+
+1. **EventBridge Scheduler** (`financial-analyst-agent-daily-ingest`, 06:30 America/New_York,
+   in the dedicated schedule group `financial-analyst-agent-schedules`) invokes the
+   **scheduler** Lambda with `{"action": "run"}`. The schedule's execution role may only
+   `lambda:InvokeFunction` on that one function. Its trust policy requires
+   `aws:SourceAccount` = this account and `aws:SourceArn` = the project's **schedule group**
+   ARN (confused-deputy protection). Scheduler always presents the group ARN, never the
+   schedule ARN, and AWS documents that a schedule-level `aws:SourceArn` makes the role
+   unassumable (`CreateSchedule` fails with "must allow AWS EventBridge Scheduler to assume
+   the role"). The account's `default` group is shared with other projects, so this project
+   uses its own group.
+2. The scheduler reads the watchlist (`PK = WATCHLIST`). For each company it fetches
+   `https://data.sec.gov/submissions/CIK##########.json` and compares it with the company's
+   **cursor** (`COMPANY#<cik>` / `STATE`, the acceptance time of the newest 10-K/10-Q seen).
+   * **First run** (no cursor): only 10-K/10-Q filed in the last `backfill_years` (default
+     **5**, a Terraform variable) are enqueued, about 20 filings per company. The cursor then
+     jumps to the newest filing, so the older history counts as *seen* without writing an
+     item per historical filing. The submissions `files` pagination is fetched only when
+     `filings.recent` does not reach back to the window start.
+   * **Later runs:** filings accepted after `cursor - 3 days`. The overlap tolerates EDGAR
+     dissemination lag; duplicates are removed by the next step.
+   * Every candidate is **claimed** with a conditional put of its filing-index item
+     (`status = QUEUED`) and then sent to SQS. If the send fails, the claim is released and
+     the cursor is not advanced, so the next run retries it. Re-runs, overlaps and concurrent
+     calls therefore never enqueue a filing twice.
+   * If one company fails, the others are still processed and the invocation then fails
+     (Lambda `Errors` alarm). Async retries: 1 (Lambda) + 2 (Scheduler); the run is idempotent.
+3. **SQS** `financial-analyst-agent-filings` holds one self-contained message per filing:
+   the CIK, ticker, accession, form, dates, primary document and the raw submissions entry.
+   The visibility timeout is **1080 s** (6 × the 180 s ingest timeout), messages are kept
+   for 4 days, and after **5** receives a message moves to the DLQ
+   `financial-analyst-agent-filings-dlq` (kept for 14 days).
+4. The **ingest** Lambda (SQS event source, batch size 3, `maximum_concurrency = 2`,
+   `ReportBatchItemFailures`) runs these steps for each message:
+   1. It loads **companyfacts** (`https://data.sec.gov/api/xbrl/companyfacts/CIK##########.json`)
+      from memory, else from today's S3 snapshot, else from the SEC (then it writes the
+      snapshot with an S3 conditional write). The snapshot is a cache shared by all
+      containers, so the large companyfacts document is downloaded about **once per company
+      per day**, not once per filing. If the filing's accession is missing from a cached copy,
+      it refreshes once from the SEC.
+   2. It normalizes the filing's periods (see below) and stores the raw submissions entry, the
+      companyfacts subset for this accession, the **primary document**
+      (`https://www.sec.gov/Archives/edgar/data/{cik}/{accession_no_dashes}/{primaryDocument}`)
+      and the normalized JSON in S3.
+   3. It writes one DynamoDB row per period, then sets the filing-index item to `INGESTED`.
+      That status update is the commit marker.
+   * Re-ingesting a filing overwrites the same keys, so ingestion is idempotent.
+   * An XBRL 10-K/10-Q with **no facts** in companyfacts yet raises an error, so it is retried
+     and eventually lands in the DLQ. An amendment (`10-K/A`, `10-Q/A`) without financial
+     facts (e.g. Part III only) is recorded as `NO_FINANCIAL_FACTS` and does not fail.
+   * The handler returns `{"batchItemFailures": [{"itemIdentifier": "<messageId>"}]}` with
+     only the failed messages. **Malformed messages** (not JSON, wrong version, bad
+     CIK/accession/date format) are reported as failures, never dropped. They reach the DLQ
+     after 5 receives and trigger the alarm. A record without a `messageId` fails the whole
+     batch. When less than ~45 s of the invocation remains, the remaining messages are
+     returned as failures so they are retried rather than cut off by the timeout.
+
+### SEC fair access and rate limiting
+
+* Every request sends the descriptive `User-Agent` built in
+  `src/financial_analyst/config.py` (`sec_user_agent()`: project name + the contact e-mail
+  from the `SEC_CONTACT_EMAIL` environment variable). Terraform sets that variable on both
+  Lambdas from `sec_contact_email` in `terraform.tfvars`. If it is missing or invalid the
+  code fails with `MissingSecContactError` before any request is sent. It also sends `Accept-Encoding: gzip`, and
+  it only goes to `https://data.sec.gov` / `https://www.sec.gov`.
+* **Throttle:** a process-wide limiter spaces requests (scheduler 1 req/s, each ingest
+  process 2 req/s). Cross-process concurrency is capped by the SQS event source
+  `maximum_concurrency = 2`, so the worst case is 1 + 2 × 2 = **5 req/s**, half the SEC
+  limit of 10. A Terraform precondition fails the plan if the variables would exceed the
+  5 req/s budget. (Reserved concurrency is not an option: this account's Lambda
+  concurrency limit is 10, and AWS requires 10 to stay unreserved.)
+* **Retries:** on 429, 500, 502, 503, 504, timeouts and connection errors, up to 5 attempts
+  with exponential backoff and full jitter (`uniform(0, min(20 s, 0.5 s × 2^n))`).
+  `Retry-After` (seconds or HTTP-date) is honoured, capped at 60 s. 403/404/other 4xx are not
+  retried.
+* Standard library (`urllib`) + boto3 from the runtime only; there are no third-party HTTP
+  libraries. A test fails if anything else is imported.
+
+### Normalization and the tag-equivalence table
+
+`src/financial_analyst/ingest/xbrl.py`:
+
+* **Fact selection:** companyfacts mixes facts from every filing (a 10-K repeats prior years
+  as comparatives). Only facts whose `accn` equals the filing's accession number are used.
+  Only the metric's expected unit is used (`USD`, `USD/shares`, `shares`); other units
+  (e.g. foreign currencies) are ignored.
+* **Period classification:** duration facts are classified by `end - start`: **ANNUAL**
+  350–380 days (52/53-week years included), **QUARTERLY** 80–100 days, **YTD** 170–195
+  (6 months) or 260–285 days (9 months). Anything else (e.g. transition periods) is
+  skipped. 10-K filings produce ANNUAL rows (usually 3 years comparative); 10-Q filings
+  produce QUARTERLY and YTD rows. Amendments follow their base form. **Instant** facts
+  (balance sheet) are attached to the rows of the same filing that end on the same date.
+  A prior-year-end balance sheet in a 10-Q has no matching row and is not used; the 10-K
+  provides it.
+* **Fiscal labels:** companyfacts `fy`/`fp` describe the *filing*, not each fact. The
+  primary period (ending on the filing's `reportDate`) gets them directly, and comparatives
+  are offset by whole years.
+* **Tag equivalence:** each metric has an ordered list of us-gaap tags. For every period the
+  **first tag with a value wins**, and the tag actually used is stored in `tags.<metric>`.
+  Revenue lists the total line `Revenues` first, because contract-revenue tags can be
+  subtotals that exclude leasing, interest or other revenue for some filers.
+* **Null, never zero:** every row contains every metric. A line item that is not reported
+  is stored as **NULL** (`None`), with `tags.<metric> = null`. A reported zero stays `0`.
+  Derived values are only computed when all inputs exist. For example, JPMorgan (a bank) has
+  no COGS, gross profit or operating income, so those are NULL. `reported_metric_count` says
+  how many metrics have a value.
+
+| Metric | Kind | Unit | Candidates, in order of preference (first with a value wins) |
+|---|---|---|---|
+| `revenue` | duration | USD | `Revenues` → `RevenueFromContractWithCustomerExcludingAssessedTax` → `RevenueFromContractWithCustomerIncludingAssessedTax` → `RevenuesNetOfInterestExpense` → `SalesRevenueNet` → `SalesRevenueGoodsNet` |
+| `cost_of_revenue` | duration | USD | `CostOfGoodsAndServicesSold` → `CostOfRevenue` → `CostOfGoodsSold` → `CostOfServices` |
+| `gross_profit` | duration | USD | `GrossProfit` |
+| `operating_income` | duration | USD | `OperatingIncomeLoss` |
+| `net_income` | duration | USD | `NetIncomeLoss` → `NetIncomeLossAvailableToCommonStockholdersBasic` → `ProfitLoss` |
+| `eps_basic` | duration | USD/shares | `EarningsPerShareBasic` → `EarningsPerShareBasicAndDiluted` |
+| `eps_diluted` | duration | USD/shares | `EarningsPerShareDiluted` → `EarningsPerShareBasicAndDiluted` |
+| `net_interest_income` | duration | USD | `InterestIncomeExpenseNet` → `InterestIncomeExpenseAfterProvisionForLoanLoss` |
+| `noninterest_income` | duration | USD | `NoninterestIncome` |
+| `provision_for_credit_losses` | duration | USD | `ProvisionForLoanLeaseAndOtherLosses` → `ProvisionForLoanAndLeaseLosses` → `CreditLossExpenseReversal` |
+| `operating_cash_flow` | duration | USD | `NetCashProvidedByUsedInOperatingActivities` → `NetCashProvidedByUsedInOperatingActivitiesContinuingOperations` |
+| `capex` | duration | USD | `PaymentsToAcquirePropertyPlantAndEquipment` → `PaymentsToAcquireProductiveAssets` → `PaymentsToAcquireOtherPropertyPlantAndEquipment` |
+| `shares_diluted_weighted` | duration | shares | `WeightedAverageNumberOfDilutedSharesOutstanding` |
+| `shares_basic_weighted` | duration | shares | `WeightedAverageNumberOfSharesOutstandingBasic` |
+| `total_assets` | instant | USD | `Assets` |
+| `total_liabilities` | instant | USD | `Liabilities` |
+| `total_equity` | instant | USD | `StockholdersEquity` → `StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest` |
+| `cash` | instant | USD | `CashAndCashEquivalentsAtCarryingValue` → `CashAndDueFromBanks` → `CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents` → `Cash` |
+| `short_term_debt` | instant | USD | `DebtCurrent` → sum of (`LongTermDebtCurrent` + `ShortTermBorrowings` \| `CommercialPaper`) |
+| `long_term_debt` | instant | USD | `LongTermDebtNoncurrent` → `LongTermDebtAndCapitalLeaseObligations` → combined fallback (see below) |
+| `total_deposits` | instant | USD | `Deposits` |
+| `loans_net` | instant | USD | `LoansAndLeasesReceivableNetReportedAmount` → `FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss` |
+| `shares_outstanding` | instant | shares | `CommonStockSharesOutstanding` |
+
+All tags are `us-gaap` unless noted. Fallbacks and derived values (the tag is recorded as
+`derived:<formula>`):
+
+| Metric | Rule |
+|---|---|
+| `gross_profit` | `revenue - cost_of_revenue` when `GrossProfit` is absent and both inputs exist |
+| `total_liabilities` | `LiabilitiesAndStockholdersEquity - StockholdersEquity(incl. NCI)` when `Liabilities` is absent |
+| `long_term_debt` | Filers without a noncurrent split (e.g. banks) report only a **combined** long-term debt that includes current maturities: `LongTermDebt` → `LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities` (JPMorgan). It is used as-is when `short_term_debt` holds no current maturities (e.g. it is `ShortTermBorrowings`). Otherwise the combined tag's **own** current portion is subtracted (`LongTermDebtCurrent` or `LongTermDebtAndCapitalLeaseObligationsCurrent`, respectively). Current maturities are never double counted. |
+| `total_debt` | `short_term_debt + long_term_debt` (the parts that are reported). It is **null** when a combined long-term debt exists but cannot be split, because `short_term_debt` already includes current maturities and no matching current-portion fact exists (e.g. Tesla). A total built from the short-term part alone would be badly understated. |
+| `free_cash_flow` | `operating_cash_flow - capex` |
+| `shares_outstanding` | primary period only: cover-page `dei:EntityCommonStockSharesOutstanding` when `CommonStockSharesOutstanding` is absent (tag `dei:…@<as-of date>`) |
+
+Known gaps (nulls that are correct for the source data):
+
+* XBRL facts with dimensions (segments, share classes) are not in companyfacts. Visa
+  reports EPS and share counts per share class, so those are NULL. Caterpillar tags its
+  10-Q debt only per segment, so quarterly debt is NULL (its 10-Ks are complete).
+* Company-specific extension tags are not in companyfacts (e.g. NVIDIA's FY2022/FY2023
+  capex line).
+* Some line items are not reported at all: operating income for JPMorgan, Eli Lilly and
+  ExxonMobil, COGS / gross profit for JPMorgan, Visa and ExxonMobil, capex for JPMorgan, and
+  diluted weighted shares for ExxonMobil. Pre-tax income is **not** substituted for
+  operating income.
+* 10-Qs report the cash-flow statement year-to-date. Operating cash flow and capex are
+  therefore on the YTD rows; QUARTERLY rows only have them for Q1.
+* Tesla tags its **noncurrent** debt with `LongTermDebt`, which by definition includes
+  current maturities. Its `long_term_debt` and `total_debt` stay null rather than relying
+  on a company-specific interpretation; `short_term_debt` (`DebtCurrent`) is filled.
+* Q4 is not derived (FY − 9M YTD); phase 3 can compute it from the stored rows.
+
+### Data model
+
+**DynamoDB:** a single on-demand table, `financial-analyst-agent-data`, with keys `PK` / `SK`
+(both strings):
+
+| Item | PK | SK | Written by |
+|---|---|---|---|
+| Watchlist entry | `WATCHLIST` | `CIK#<cik10>` | Terraform (seed) / `add_company` |
+| Scheduler cursor | `COMPANY#<cik10>` | `STATE` | scheduler |
+| Filing index | `COMPANY#<cik10>` | `FILING#<filingDate>#<accession>` | scheduler (`QUEUED`), ingest (`INGESTED` / `NO_FINANCIAL_FACTS`, row counts, S3 prefix) |
+| Normalized financials | `COMPANY#<cik10>` | `FIN#<ANNUAL\|QUARTERLY\|YTD>#<periodEnd>#<accession>` | ingest |
+
+Financial rows are stored **as reported**: one row per (filing, period). A period that appears
+in several filings (original + comparatives, restatements) has several rows. Readers
+resolve them with "latest filing wins" (`store.latest_by_period`). Query
+`begins_with(SK, "FIN#ANNUAL#")` in descending order to get the newest periods first.
+
+**Why a single table:** every access pattern is either "the watchlist" or "everything about
+one company" (cursor, filings in date order, periods in date order). All of these are a
+`Query` on one partition key, with no scans and no GSIs. One table means one set of
+capacity, PITR and alarms. IAM is still separated per partition with
+`dynamodb:LeadingKeys`: only the scheduler can touch `WATCHLIST`; the ingest Lambda can only
+write `COMPANY#*`; the CI plan role can only read `WATCHLIST` items. Several tables would only
+add resources without simplifying IAM or queries.
+
+**S3:** `financial-analyst-agent-data-<account-id>` uses SSE-S3, blocks all public access,
+has `BucketOwnerEnforced` ownership, denies non-TLS / TLS < 1.2 requests and has versioning
+enabled. Keys use Hive-style partitions (ready for Athena later):
+
+```
+raw/filings/cik=<cik10>/accession=<acc>/submission.json            # raw submissions entry
+raw/filings/cik=<cik10>/accession=<acc>/companyfacts-filing.json   # facts with accn == acc
+raw/filings/cik=<cik10>/accession=<acc>/primary/<primaryDocument>  # e.g. aapl-20240928.htm
+raw/companyfacts/cik=<cik10>/<YYYY-MM-DD>.json.gz                  # full daily snapshot (cache)
+normalized/cik=<cik10>/accession=<acc>/financials.json             # the normalized rows
+```
+
+Lifecycle rules: noncurrent versions expire after 30 days, expired delete markers and
+incomplete multipart uploads (after 1 day) are cleaned up, `raw/filings/` moves to
+STANDARD_IA after 30 days (S3 skips objects < 128 KB), and `raw/companyfacts/` snapshots
+expire after 90 days. The expected total for 11 companies × 5 years is roughly 100–300 MB,
+i.e. cents per month.
+
+### Watchlist (seed)
+
+Seeded by Terraform (`aws_dynamodb_table_item`, `var.watchlist` in
+`infra/envs/dev/variables.tf`). The CIKs are **pinned** in code, so plans are reproducible and
+reviewable. They were resolved from `https://www.sec.gov/files/company_tickers.json` with
+`scripts/resolve_ciks.py` (re-run it to verify or to add tickers):
+
+| Ticker | CIK | Company | Sector |
+|---|---|---|---|
+| AAPL | 0000320193 | Apple Inc. | Information Technology |
+| MSFT | 0000789019 | Microsoft Corp | Information Technology |
+| NVDA | 0001045810 | NVIDIA Corp | Information Technology |
+| AMZN | 0001018724 | Amazon.com Inc | Consumer Discretionary |
+| TSLA | 0001318605 | Tesla, Inc. | Automobiles |
+| V | 0001403161 | Visa Inc. | Payments |
+| JPM | 0000019617 | JPMorgan Chase & Co | Banks |
+| LLY | 0000059478 | Eli Lilly & Co | Health Care |
+| XOM | 0002115436 | ExxonMobil Holdings Corp | Energy |
+| WMT | 0000104169 | Walmart Inc. | Consumer Staples |
+| CAT | 0000018230 | Caterpillar Inc | Industrials |
+
+**XOM caveat:** in July 2026 Exxon Mobil reorganized into a holding company (8-K12B).
+`company_tickers.json` now maps XOM to the new holding company, CIK **0002115436**. So far it
+has only two 10-Qs (Q2 and Q3 2026) and **no 10-K**. Its backfill is therefore 2 filings with
+QUARTERLY/YTD rows, and "latest fiscal-year revenue" is **null** until the FY2026 10-K
+(expected around February 2027). The 2021–2026 history lives under the predecessor
+**Exxon Mobil Corp, CIK 0000034088**. To include it, add a separate watchlist entry with
+that CIK (for example via the `watchlist` variable with a distinct key).
+
+Companies added with `add_company` are not managed by Terraform. Terraform only owns the
+seeded items, so it never reverts or deletes dashboard additions.
+
+### Adding a company (future dashboard path)
+
+`financial_analyst.ingest.scheduler.add_company(deps, ticker)` is the reusable code path. A
+future API Lambda can call it directly, or call the scheduler Lambda with:
+
+```json
+{"action": "add_company", "ticker": "XYZ"}
+```
+
+1. It validates the ticker (`^[A-Z][A-Z0-9-]{0,9}$` after upper-casing; `.` → `-`, e.g.
+   `BRK.B` → `BRK-B`) and resolves it to a CIK via `company_tickers.json`.
+2. It creates the watchlist item with a conditional put (`attribute_not_exists`), so an
+   existing item is **never modified**.
+3. It immediately runs the per-company check, which on the first run backfills the window.
+
+| Situation | Result `status` | Effect |
+|---|---|---|
+| New company | `added` | Item created; backfill window enqueued (`backfill.enqueued`) |
+| Already in the watchlist (same CIK, also e.g. `GOOG` vs `GOOGL`) | `already_in_watchlist` | Item untouched; only filings that are not in the filing index yet are enqueued (normally 0) |
+| Entry exists but `enabled = false` | `disabled` | Nothing changed or enqueued |
+| Invalid / unknown ticker | `error` (`ok: false`) | Nothing written; clear `error` message |
+
+```bash
+aws lambda invoke --profile dev --region us-east-1 \
+  --function-name financial-analyst-agent-scheduler \
+  --cli-binary-format raw-in-base64-out \
+  --payload '{"action":"add_company","ticker":"KO"}' /dev/stdout
+```
+
+The scheduler role may `PutItem` on the `WATCHLIST` partition for this. A dashboard API
+Lambda in phase 3+ gets the same narrow grant.
+
+### Running and re-running
+
+Every command pins the dev account (`--profile dev --region us-east-1` / `AWS_PROFILE=dev`).
+
+| Goal | How |
+|---|---|
+| Run now (all companies) | `aws lambda invoke --profile dev --region us-east-1 --function-name financial-analyst-agent-scheduler --cli-binary-format raw-in-base64-out --payload '{"action":"run"}' /dev/stdout` |
+| Re-run | Same command. It is idempotent and only enqueues filings that are not in the filing index |
+| Re-ingest a company (e.g. after changing the tag table) | `aws lambda invoke --profile dev --region us-east-1 --function-name financial-analyst-agent-scheduler --cli-binary-format raw-in-base64-out --payload '{"action":"reingest_company","ticker":"AAPL"}' /dev/stdout` re-enqueues every 10-K/10-Q in the backfill window, even if already ingested (rows are overwritten in place) |
+| Pause the daily run | `AWS_PROFILE=dev terraform -chdir=infra/envs/dev apply -var schedule_enabled=false` |
+| Change the backfill window | `AWS_PROFILE=dev terraform -chdir=infra/envs/dev apply -var backfill_years=N` (applies to companies without a cursor and to `reingest_company`) |
+| Inspect results | `AWS_PROFILE=dev .venv/bin/python scripts/inspect_ingestion.py` (or `--json`) |
+
+`scripts/inspect_ingestion.py` is read-only. It refuses to run outside the dev account
+(read from `EXPECTED_AWS_ACCOUNT_ID` or `account_id` in `infra/envs/dev/terraform.tfvars`).
+Per company it prints the latest fiscal year's revenue and net income ("latest filing
+wins"; `null` = not reported), ANNUAL/QUARTERLY/YTD row counts, filing statuses and S3
+object counts, plus queue and DLQ depth. The equivalent AWS CLI queries:
+
+```bash
+# Latest annual rows of Apple (newest period first)
+aws dynamodb query --profile dev --region us-east-1 --table-name financial-analyst-agent-data \
+  --key-condition-expression "PK = :pk AND begins_with(SK, :sk)" \
+  --expression-attribute-values '{":pk":{"S":"COMPANY#0000320193"},":sk":{"S":"FIN#ANNUAL#"}}' \
+  --no-scan-index-forward --max-items 3 \
+  --projection-expression "period_end, fiscal_year, revenue, net_income, accession, filed"
+
+# Count of QUARTERLY rows for JPMorgan
+aws dynamodb query --profile dev --region us-east-1 --table-name financial-analyst-agent-data \
+  --key-condition-expression "PK = :pk AND begins_with(SK, :sk)" \
+  --expression-attribute-values '{":pk":{"S":"COMPANY#0000019617"},":sk":{"S":"FIN#QUARTERLY#"}}' \
+  --select COUNT
+
+# Filing index (status per filing) of Tesla
+aws dynamodb query --profile dev --region us-east-1 --table-name financial-analyst-agent-data \
+  --key-condition-expression "PK = :pk AND begins_with(SK, :sk)" \
+  --expression-attribute-values '{":pk":{"S":"COMPANY#0001318605"},":sk":{"S":"FILING#"}}' \
+  --projection-expression "accession, form, filing_date, #s, row_count" \
+  --expression-attribute-names '{"#s":"status"}'
+
+# S3 objects
+aws s3 ls --profile dev --region us-east-1 s3://financial-analyst-agent-data-<account-id>/raw/filings/ --recursive --summarize | tail -2
+```
+
+### DLQ handling
+
+* The alarm `financial-analyst-agent-filings-dlq-not-empty` (DLQ
+  `ApproximateNumberOfMessagesVisible` > 0, 5-minute maximum) notifies the SNS topic
+  `financial-analyst-agent-alerts`. The topic e-mails the subscribed address, which **must
+  confirm the subscription** first. The alarms `financial-analyst-agent-scheduler-errors`
+  and `financial-analyst-agent-ingest-errors` cover failed invocations. Note that SQS stops
+  publishing metrics for queues that have been inactive for 6 hours, which is why missing
+  data is "not breaching". The first message arriving in the DLQ reactivates the metric.
+* **Inspect:** `aws sqs receive-message --profile dev --region us-east-1 --queue-url <filings_dlq_url> --max-number-of-messages 10 --visibility-timeout 0`
+  and the ingest logs (`/aws/lambda/financial-analyst-agent-ingest`, JSON, 14 days; search
+  for `message failed` and the `message_id`).
+* **Fix, then redrive** to the main queue (allowed by the DLQ's redrive-allow policy):
+  `aws sqs start-message-move-task --profile dev --region us-east-1 --source-arn <dlq_arn> --destination-arn <queue_arn>`.
+  A malformed message will fail again; delete it instead
+  (`aws sqs delete-message --profile dev --region us-east-1 --queue-url <filings_dlq_url> --receipt-handle <handle>`).
+* An XBRL filing whose facts are not in companyfacts yet also ends up in the DLQ. Redrive it
+  a few hours later.
+
+### IAM (least privilege)
+
+All three roles carry the permissions boundary `financial-analyst-agent-workload-boundary`.
+They only have inline policies, with no managed policies.
+
+| Role | Can do |
+|---|---|
+| `financial-analyst-agent-scheduler-lambda` | Logs to its own log group. `Query`/`GetItem`/`PutItem` on the `WATCHLIST` partition. `GetItem`/`PutItem`/`DeleteItem` on `COMPANY#*`. `sqs:SendMessage` on the filings queue. |
+| `financial-analyst-agent-ingest-lambda` | Logs to its own log group. Receive/delete/change visibility/get attributes on the filings queue. `PutItem`/`UpdateItem`/`BatchWriteItem` on `COMPANY#*`. `s3:PutObject` on `raw/*` and `normalized/*`. `s3:GetObject` on `raw/companyfacts/*`. `s3:ListBucket` on the data bucket (so a missing snapshot returns 404 instead of 403). |
+| `financial-analyst-agent-daily-ingest-invoke` | `lambda:InvokeFunction` on the scheduler function only; trusted only by `scheduler.amazonaws.com` from this account and the `financial-analyst-agent-schedules` schedule group |
+
+The existing boundary already allowed everything these roles need (all project-prefixed
+SQS, DynamoDB, S3, Logs, Lambda), so it was not changed. The deploy role already
+manages every Phase 2 resource type under the project prefix (S3, DynamoDB, SQS, SNS,
+Lambda + event source mappings, Logs, CloudWatch alarms, Scheduler, `iam:PassRole` to
+`lambda` / `scheduler`), so its policies were not changed either.
+
+**Single CI change:** the read-only plan role (`ci-read` policy) gets `dynamodb:GetItem` on
+project tables, limited to the `WATCHLIST` partition (`dynamodb:LeadingKeys`). Without it,
+`terraform plan` on PRs cannot refresh the seeded `aws_dynamodb_table_item` resources.
+Watchlist items only contain public tickers and CIKs; financial rows, the filing index and
+the scheduler state stay unreadable. CI cannot modify its own policies, so an administrator
+applies this change locally.
+
+### Packaging
+
+The Lambda zip is built by Terraform at **plan time** (`data "archive_file"` in
+`infra/envs/dev/ingestion.tf`). A clean checkout and CI can plan without a separate build
+step. It contains only `src/financial_analyst/**/*.py` (about 25 KB): no `__pycache__`, no
+tests, no dependencies (boto3 comes from the runtime). The build is reproducible: a fixed
+file mode (`0644`), zeroed timestamps and sorted inputs give the same SHA-256 on every
+machine. Both functions share the package (`python3.13`, `arm64`). The handlers are
+`financial_analyst.ingest.scheduler.handler` and `financial_analyst.ingest.worker.handler`.
+The output goes to `infra/envs/dev/.build/`, which is git-ignored.
+
+## Cost notes
+
+* No NAT Gateway, no VPC-attached Lambdas, no EKS, no customer-managed KMS keys (SSE-S3).
+* Phase 1 resources (S3 state bucket with a few KB of state, IAM, the budget) cost about
+  $0. The first two AWS Budgets are free.
+* Phase 2 is pay-per-request only: two arm64 Lambdas running for a few seconds a day,
+  on-demand DynamoDB (PITR enabled; the table is a few MB), SQS with SSE-SQS, SNS e-mail,
+  4 CloudWatch alarms (within the 10 free alarms), log groups with 14-day retention, and an
+  S3 bucket of a few hundred MB. That is well under $1/month, mostly within the free tier.
+  There are no NAT gateways, VPCs, provisioned capacity or KMS keys.
+* Later phases use pay-per-request services (Step Functions Standard at low volume, SES). The main variable cost will be **Bedrock tokens**. The
+  $10 budget alerts protect against surprises.
+
+## Local development
+
+Requirements: Terraform **1.11.4** (any version ≥ 1.10 works), Python ≥ 3.12, and AWS CLI v2
+with a `dev` profile for the dev account (`<dev-account-id>`).
+
+```bash
+# Python: project-local virtualenv
+python3 -m venv .venv
+.venv/bin/pip install -r requirements-dev.txt -e .
+.venv/bin/ruff check . && .venv/bin/ruff format --check .
+.venv/bin/pytest
+
+# Terraform static checks (no AWS calls, but pin the dev profile anyway)
+export AWS_PROFILE=dev
+AWS_PROFILE=dev terraform fmt -check -recursive infra
+AWS_PROFILE=dev terraform -chdir=infra/bootstrap init -backend=false && AWS_PROFILE=dev terraform -chdir=infra/bootstrap validate
+AWS_PROFILE=dev terraform -chdir=infra/envs/dev init -backend=false && AWS_PROFILE=dev terraform -chdir=infra/envs/dev validate
+```
+
+> **Account guard (critical):** only the **dev** account `<dev-account-id>` (profile `dev`) may
+> ever be used. The `default` profile on the admin workstation points to a **production**
+> account. It must never be used for this project: no command, script or Terraform run.
+
+Several layers enforce this:
+
+* **Every command** in this README pins the account: `--profile dev --region us-east-1` for
+  the AWS CLI and `AWS_PROFILE=dev` for Terraform and the scripts.
+* **Scripts** (`scripts/inspect_ingestion.py`) create `boto3.Session(profile_name="dev")`
+  explicitly. They refuse to run if `AWS_PROFILE` / `AWS_DEFAULT_PROFILE` is set to anything
+  other than `dev`, if the expected account id is not configured (`EXPECTED_AWS_ACCOUNT_ID`
+  or `account_id` in `infra/envs/dev/terraform.tfvars`), or if STS reports another account.
+  `scripts/resolve_ciks.py` makes no AWS calls.
+* **Terraform:** both root providers (`infra/bootstrap`, `infra/envs/dev`) set
+  `allowed_account_ids = [var.account_id]`, so credentials for any other account fail
+  before anything is read or changed. `account_id` has **no default**: it must be set in the
+  git-ignored `terraform.tfvars` (CI: `TF_VAR_account_id` from a secret) and is validated
+  as a 12-digit id. The expected id itself is not committed (public repository). The state
+  bucket lives in the dev account, so other credentials cannot even read the state. The
+  region is validated to `us-east-1`.
+* **No profile in provider/backend blocks, on purpose:** CI authenticates with GitHub OIDC
+  (short-lived role credentials, no profiles). A hardcoded `profile = "dev"` would break CI.
+  Locally, export `AWS_PROFILE=dev` before every Terraform command.
+* **CI** checks with STS (`get-caller-identity`, using the OIDC role credentials; CI has no
+  profiles) that it is in the account stored in the `AWS_ACCOUNT_ID` secret before it runs
+  `terraform plan`.
+* **Lambda code** never uses profiles; it runs with its execution role in the dev account.
+
+```bash
+export AWS_PROFILE=dev     # never the default profile
+aws sts get-caller-identity --profile dev --region us-east-1 --query Account --output text   # must print <dev-account-id>
+```
+
+The `.terraform.lock.hcl` files are committed and include hashes for `linux_amd64`,
+`darwin_arm64` and `darwin_amd64`. To add another platform:
+`AWS_PROFILE=dev terraform providers lock -platform=<os_arch>`.
+
+## Deploying (admin, from a workstation)
+
+CI only plans. These steps are run by an administrator with `AWS_PROFILE=dev`.
+
+### 0. Local configuration (git-ignored, never committed)
+
+This repository is **public**: the AWS account id and e-mail addresses are never committed.
+They live in git-ignored files next to each Terraform root. Copy the committed examples and
+fill in the placeholders:
+
+```bash
+cp infra/bootstrap/terraform.tfvars.example infra/bootstrap/terraform.tfvars
+cp infra/bootstrap/backend.hcl.example      infra/bootstrap/backend.hcl
+cp infra/envs/dev/terraform.tfvars.example  infra/envs/dev/terraform.tfvars
+cp infra/envs/dev/backend.hcl.example       infra/envs/dev/backend.hcl
+```
+
+| File | Keys |
+|---|---|
+| `infra/bootstrap/terraform.tfvars` | `account_id = "<dev-account-id>"` |
+| `infra/bootstrap/backend.hcl` | `bucket = "financial-analyst-agent-tfstate-<account-id>"` |
+| `infra/envs/dev/terraform.tfvars` | `account_id`, `budget_alert_emails = ["<your-email>"]`, `alert_emails = ["<your-email>"]`, `sec_contact_email = "<your-email>"` (optional `state_bucket_name`, derived from `account_id` by default) |
+| `infra/envs/dev/backend.hcl` | `bucket = "financial-analyst-agent-tfstate-<account-id>"` |
+
+The backends use **partial configuration** (the `bucket` is not in `backend.tf`), so every
+`init` passes `-backend-config=backend.hcl`. `terraform plan/apply` read `terraform.tfvars`
+automatically. The operator script reads the expected account from
+`EXPECTED_AWS_ACCOUNT_ID` or from `account_id` in `infra/envs/dev/terraform.tfvars`.
+
+### 1. Bootstrap the state bucket
+
+The bucket already exists and the `backend "s3"` block in `infra/bootstrap/backend.tf` is
+enabled (key `bootstrap/terraform.tfstate`, `use_lockfile = true`, bucket from
+`backend.hcl`).
+
+**Existing checkout with local bootstrap state** (one-time migration):
+
+```bash
+export AWS_PROFILE=dev
+cd infra/bootstrap
+AWS_PROFILE=dev terraform init -migrate-state -backend-config=backend.hcl   # answer "yes"
+AWS_PROFILE=dev terraform plan                                              # expect "No changes"
+```
+
+Then delete the local `terraform.tfstate*` files. They are git-ignored; never commit state.
+
+**Fresh checkout after migration:** `AWS_PROFILE=dev terraform init -backend-config=backend.hcl`
+reads the state from S3. An existing checkout initialized before the backend became partial
+may need `-reconfigure` once (same bucket and key, so nothing is migrated).
+
+**From scratch** (the bucket does not exist yet):
+
+1. Comment out the `terraform { backend "s3" ... }` block in `infra/bootstrap/backend.tf`.
+2. Apply with local state:
+
+   ```bash
+   cd infra/bootstrap
+   AWS_PROFILE=dev terraform init
+   AWS_PROFILE=dev terraform plan -out=tfplan && AWS_PROFILE=dev terraform apply tfplan
+   ```
+
+3. Uncomment the block, run `AWS_PROFILE=dev terraform init -migrate-state -backend-config=backend.hcl`
+   and answer `yes`.
+4. Run `AWS_PROFILE=dev terraform plan` (expect **No changes**), then delete the local `terraform.tfstate*`
+   files.
+
+To move the state back to local, comment the block out and run
+`AWS_PROFILE=dev terraform init -migrate-state`. `prevent_destroy` protects the bucket. To ever remove it,
+take that flag out deliberately first.
+
+### 2. Apply the dev stack (budget, OIDC roles, ingestion)
+
+```bash
+export AWS_PROFILE=dev
+cd infra/envs/dev
+AWS_PROFILE=dev terraform init -backend-config=backend.hcl
+AWS_PROFILE=dev terraform plan -out=tfplan && AWS_PROFILE=dev terraform apply tfplan
+AWS_PROFILE=dev terraform output
+```
+
+Confirm the AWS Budgets e-mail subscription if AWS asks for it, and the SNS e-mail
+subscription to `financial-analyst-agent-alerts`. Alarms are only delivered after that
+confirmation.
+
+Phase 2 changes the `ci-read` policy of the CI roles (a `WATCHLIST`-only DynamoDB read), so
+this apply must be run by an administrator; CI cannot change its own policies. The Lambda
+zip is built during `plan` into `infra/envs/dev/.build/`.
+
+After the first apply, start the backfill without waiting for the schedule:
+
+```bash
+aws lambda invoke --profile dev --region us-east-1 \
+  --function-name financial-analyst-agent-scheduler \
+  --cli-binary-format raw-in-base64-out --payload '{"action":"run"}' /dev/stdout
+# a few minutes later (about 200 filings at <= 5 req/s overall):
+AWS_PROFILE=dev .venv/bin/python scripts/inspect_ingestion.py
+```
+
+### 3. Configure GitHub repository variables and secrets
+
+The role ARNs are repository **variables**. The account id and e-mail addresses are
+repository **secrets**: GitHub masks secrets in every log line (including the role ARNs,
+which contain the account id), while variables would be printed in step headers.
+
+```bash
+gh variable set AWS_DEPLOY_ROLE_ARN --repo alebarquin/financial-analyst-agent \
+  --body "$(AWS_PROFILE=dev terraform -chdir=infra/envs/dev output -raw deploy_role_arn)"
+gh variable set AWS_PLAN_ROLE_ARN --repo alebarquin/financial-analyst-agent \
+  --body "$(AWS_PROFILE=dev terraform -chdir=infra/envs/dev output -raw plan_role_arn)"
+
+# Prompted interactively, so the values never land in shell history.
+gh secret set AWS_ACCOUNT_ID    --repo alebarquin/financial-analyst-agent   # <dev-account-id>
+gh secret set ALERT_EMAIL       --repo alebarquin/financial-analyst-agent   # <your-email>
+gh secret set SEC_CONTACT_EMAIL --repo alebarquin/financial-analyst-agent   # <your-email>
+# Optional, only if budget alerts go to a different address than ALERT_EMAIL:
+# gh secret set BUDGET_ALERT_EMAIL --repo alebarquin/financial-analyst-agent
+```
+
+The CI values must match `infra/envs/dev/terraform.tfvars`, or the CI plan shows a diff.
+
+## CI (`.github/workflows/ci.yml`)
+
+It runs on `pull_request` and on `push` to `main`. It never uses `pull_request_target`.
+
+| Job | What it does |
+|---|---|
+| `secret-scan` | Runs on every PR (forks included). `gitleaks` (pinned version, SHA-256 verified) scans the full git history; then a check fails if any tracked file contains an account id in an ARN or bucket name (other than the fake `123456789012`) or the value of the `AWS_ACCOUNT_ID` / e-mail secrets (fork PRs get no secrets, so only the pattern check runs there). |
+| `python` | `ruff check`, `ruff format --check`, `pytest` (moto for AWS, sockets blocked: no network) |
+| `terraform-static` | `terraform fmt -check -recursive`, then `init -backend=false` + `validate` for `bootstrap` and `envs/dev` |
+| `terraform-plan` | Refuses any role ARN outside the dev account (`AWS_ACCOUNT_ID` secret), assumes the role through OIDC (`AWS_DEPLOY_ROLE_ARN` on `main`, `AWS_PLAN_ROLE_ARN` on PRs), verifies with STS that the credentials are in that account, then runs `terraform init -backend-config="bucket=..."` and `terraform plan -lock=false` for `envs/dev` with `TF_VAR_*` from secrets. The Lambda zip is built from the checkout by `archive_file` during the plan, so no separate build step is needed. The plan goes to the job summary with the account id and e-mails redacted. Skipped for fork and Dependabot PRs, and with a notice when the variable is unset. |
+
+The workflow token is `contents: read`. Only the plan job gets `id-token: write`. Actions are
+pinned to commit SHAs. Concurrency cancels superseded PR runs. **CI never applies.**
+
+## Data source
+
+All filing data comes from SEC EDGAR (`data.sec.gov` `submissions` and `companyfacts` APIs,
+and filing documents from `www.sec.gov/Archives`).
+The SEC's fair-access policy applies: send a descriptive `User-Agent` with a contact e-mail
+and stay at or below 10 requests per second.

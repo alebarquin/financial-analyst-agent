@@ -1,0 +1,3 @@
+# Copy to terraform.tfvars (git-ignored) and replace the placeholder.
+# Never commit the real value: this repository is public.
+account_id = "<dev-account-id>"

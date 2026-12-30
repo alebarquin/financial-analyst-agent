@@ -1,0 +1,11 @@
+# Copy to terraform.tfvars (git-ignored) and replace the placeholders.
+# Never commit the real values: this repository is public.
+# In CI the same values come from GitHub repository secrets (TF_VAR_* env vars).
+
+account_id          = "<dev-account-id>"
+budget_alert_emails = ["<your-email>"]
+alert_emails        = ["<your-email>"]
+sec_contact_email   = "<your-email>"
+
+# Optional: defaults to financial-analyst-agent-tfstate-<account_id>.
+# state_bucket_name = "financial-analyst-agent-tfstate-<account-id>"

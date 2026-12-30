@@ -1,0 +1,54 @@
+# --- Terraform ---
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfplan.json
+tfplan
+plan.out
+plan.txt
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+# Variable files may hold environment-specific values; commit *.tfvars.example instead.
+*.tfvars
+*.tfvars.json
+!*.tfvars.example
+# Partial backend configuration (the state bucket name contains the account id);
+# commit backend.hcl.example instead.
+backend.hcl
+*.backend.hcl
+# NOTE: .terraform.lock.hcl IS committed on purpose.
+# Lambda zips built by archive_file at plan time.
+**/.build/
+*.zip
+
+# --- Python ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# --- Secrets / local env ---
+.env
+.env.*
+*.pem
+*.key
+.aws/
+
+# --- Editors / OS ---
+.idea/
+.vscode/
+.DS_Store

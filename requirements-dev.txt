@@ -1,0 +1,7 @@
+# Development / CI tooling. Install into the project-local virtualenv:
+#   python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt -e .
+pytest==9.2.0
+ruff==0.17.8
+# boto3 is provided by the Lambda runtime (never packaged); needed locally for tests/scripts.
+boto3==1.45.11
+moto[dynamodb,s3,sqs]==5.2.7

@@ -1,0 +1,90 @@
+###############################################################################
+# Phase 2: ingestion (SEC EDGAR -> SQS -> Lambda -> DynamoDB / S3)
+###############################################################################
+locals {
+  src_dir      = "${path.root}/../../../src"
+  package_path = "${path.root}/.build/lambda-ingest.zip"
+  data_name    = "${var.project}-data"
+}
+
+# Built at plan time from the checked-out source, so a clean checkout (and CI)
+# can plan without a separate build step. Only *.py files under the package
+# are included (no __pycache__, no tests); boto3 comes from the Lambda runtime.
+# The archive is reproducible: fixed file mode, and the provider zeroes mtimes.
+data "archive_file" "lambda" {
+  type             = "zip"
+  output_path      = local.package_path
+  output_file_mode = "0644"
+
+  dynamic "source" {
+    for_each = sort(fileset(local.src_dir, "financial_analyst/**/*.py"))
+
+    content {
+      filename = source.value
+      content  = file("${local.src_dir}/${source.value}")
+    }
+  }
+}
+
+module "data_store" {
+  source = "../../modules/data-store"
+
+  bucket_name   = "${local.data_name}-${var.account_id}"
+  table_name    = local.data_name
+  force_destroy = var.data_bucket_force_destroy
+}
+
+module "alerts" {
+  source = "../../modules/alerts"
+
+  topic_name        = "${var.project}-alerts"
+  account_id        = var.account_id
+  region            = var.region
+  alarm_name_prefix = "${var.project}-"
+  alert_emails      = var.alert_emails
+}
+
+module "ingestion" {
+  source = "../../modules/ingestion"
+
+  project                  = var.project
+  account_id               = var.account_id
+  region                   = var.region
+  permissions_boundary_arn = module.github_oidc_roles.workload_boundary_arn
+
+  table_name      = module.data_store.table_name
+  table_arn       = module.data_store.table_arn
+  bucket_name     = module.data_store.bucket_name
+  bucket_arn      = module.data_store.bucket_arn
+  alarm_topic_arn = module.alerts.topic_arn
+
+  package_path = data.archive_file.lambda.output_path
+  package_hash = data.archive_file.lambda.output_base64sha256
+
+  backfill_years    = var.backfill_years
+  schedule_enabled  = var.schedule_enabled
+  sec_contact_email = var.sec_contact_email
+}
+
+# Seed watchlist. CIKs are pinned (resolved with scripts/resolve_ciks.py from
+# https://www.sec.gov/files/company_tickers.json) so plans are reproducible and
+# reviewable. Companies added later through add_company are NOT managed here.
+resource "aws_dynamodb_table_item" "watchlist" {
+  for_each = var.watchlist
+
+  table_name = module.data_store.table_name
+  hash_key   = "PK"
+  range_key  = "SK"
+
+  item = jsonencode({
+    PK       = { S = "WATCHLIST" }
+    SK       = { S = "CIK#${each.value.cik}" }
+    type     = { S = "WATCHLIST" }
+    cik      = { S = each.value.cik }
+    ticker   = { S = each.key }
+    name     = { S = each.value.name }
+    sector   = { S = each.value.sector }
+    enabled  = { BOOL = true }
+    added_by = { S = "terraform" }
+  })
+}

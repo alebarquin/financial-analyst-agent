@@ -1,0 +1,437 @@
+###############################################################################
+# Shared building block: full control of project-prefixed resources.
+# Used both by the deploy role and by the workload permissions boundary.
+###############################################################################
+data "aws_iam_policy_document" "project_resources" {
+  dynamic "statement" {
+    for_each = local.project_arns
+
+    content {
+      sid       = "Project${title(statement.key)}"
+      effect    = "Allow"
+      actions   = ["${statement.key}:*"]
+      resources = statement.value
+    }
+  }
+
+  # API Gateway resources are addressed by generated ids, not names, so this
+  # cannot be name-scoped. Region-wide; documented in the README.
+  # (Tagging is done via PUT/DELETE on /tags/*, covered here.)
+  statement {
+    sid       = "ApiGatewayRegional"
+    effect    = "Allow"
+    actions   = ["apigateway:GET", "apigateway:POST", "apigateway:PUT", "apigateway:PATCH", "apigateway:DELETE"]
+    resources = ["arn:aws:apigateway:${local.r}::/*"]
+  }
+
+  # Event source mappings have random UUID ARNs; scope writes by target function.
+  statement {
+    sid       = "LambdaEventSourceMappings"
+    effect    = "Allow"
+    actions   = ["lambda:CreateEventSourceMapping", "lambda:UpdateEventSourceMapping", "lambda:DeleteEventSourceMapping"]
+    resources = ["*"]
+
+    condition {
+      test     = "ArnLike"
+      variable = "lambda:FunctionArn"
+      values   = ["arn:aws:lambda:${local.r}:${local.a}:function:${local.p}-*"]
+    }
+  }
+
+  statement {
+    sid       = "LambdaEventSourceMappingTags"
+    effect    = "Allow"
+    actions   = ["lambda:TagResource", "lambda:UntagResource", "lambda:ListTags"]
+    resources = ["arn:aws:lambda:${local.r}:${local.a}:event-source-mapping:*"]
+  }
+}
+
+###############################################################################
+# CI read policy (plan role + deploy role): metadata reads needed by
+# `terraform plan`. Avoids data-plane reads of other projects (no s3:GetObject
+# outside the state prefix, no secretsmanager:GetSecretValue, no DynamoDB item
+# reads, no lambda:GetFunction outside the project prefix).
+###############################################################################
+data "aws_iam_policy_document" "ci_read" {
+  statement {
+    sid       = "StateList"
+    effect    = "Allow"
+    actions   = ["s3:ListBucket"]
+    resources = [local.state_bucket_arn]
+  }
+
+  statement {
+    sid       = "StateRead"
+    effect    = "Allow"
+    actions   = ["s3:GetObject"]
+    resources = ["${local.state_bucket_arn}/${var.state_key_prefix}*"]
+  }
+
+  statement {
+    sid    = "MetadataReadAccountWide"
+    effect = "Allow"
+    actions = [
+      "apigateway:GET",
+      "cloudwatch:Describe*",
+      "cloudwatch:List*",
+      "codedeploy:BatchGet*",
+      "codedeploy:Get*",
+      "codedeploy:List*",
+      "dynamodb:Describe*",
+      "dynamodb:List*",
+      "events:Describe*",
+      "events:List*",
+      "lambda:GetAccountSettings",
+      "lambda:GetEventSourceMapping",
+      "lambda:List*",
+      "logs:Describe*",
+      "logs:ListTagsForResource",
+      "logs:ListTagsLogGroup",
+      "s3:GetBucketLocation",
+      "s3:ListAllMyBuckets",
+      "scheduler:List*",
+      "secretsmanager:DescribeSecret",
+      "secretsmanager:GetResourcePolicy",
+      "secretsmanager:ListSecrets",
+      "secretsmanager:ListSecretVersionIds",
+      "ses:Describe*",
+      "ses:Get*",
+      "ses:List*",
+      "sns:GetSubscriptionAttributes",
+      "sns:GetTopicAttributes",
+      "sns:List*",
+      "sqs:GetQueueAttributes",
+      "sqs:GetQueueUrl",
+      "sqs:List*",
+      "ssm:DescribeParameters",
+      "ssm:ListTagsForResource",
+      "states:List*",
+    ]
+    resources = ["*"]
+  }
+
+  statement {
+    sid    = "ProjectScopedRead"
+    effect = "Allow"
+    actions = [
+      "cloudwatch:GetDashboard",
+      "lambda:Get*",
+      "scheduler:Get*",
+      "ssm:GetParameter",
+      "ssm:GetParameters",
+      "ssm:GetParametersByPath",
+      "states:Describe*",
+    ]
+    resources = concat(
+      local.project_arns.cloudwatch,
+      local.project_arns.lambda,
+      local.project_arns.scheduler,
+      local.project_arns.ssm,
+      local.project_arns.states,
+    )
+  }
+
+  # Bucket configuration reads only. Explicit bucket-level actions (not s3:Get*)
+  # because "arn:aws:s3:::prefix-*" also matches object keys.
+  statement {
+    sid    = "ProjectBucketConfigRead"
+    effect = "Allow"
+    actions = [
+      "s3:GetAccelerateConfiguration",
+      "s3:GetAnalyticsConfiguration",
+      "s3:GetBucket*",
+      "s3:GetEncryptionConfiguration",
+      "s3:GetIntelligentTieringConfiguration",
+      "s3:GetInventoryConfiguration",
+      "s3:GetLifecycleConfiguration",
+      "s3:GetMetricsConfiguration",
+      "s3:GetReplicationConfiguration",
+      "s3:ListBucket",
+      "s3:ListBucketVersions",
+    ]
+    resources = ["arn:aws:s3:::${local.p}-*"]
+  }
+
+  # terraform plan refreshes the seeded watchlist items (aws_dynamodb_table_item).
+  # Only the WATCHLIST partition (public tickers/CIKs) is readable; financial
+  # rows, filing index and scheduler state stay unreadable for the plan role.
+  statement {
+    sid       = "WatchlistItemRead"
+    effect    = "Allow"
+    actions   = ["dynamodb:GetItem"]
+    resources = local.project_arns.dynamodb
+
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["WATCHLIST"]
+    }
+  }
+
+  statement {
+    sid       = "BudgetsRead"
+    effect    = "Allow"
+    actions   = ["budgets:ViewBudget", "budgets:ListTagsForResource"]
+    resources = ["arn:aws:budgets::${local.a}:budget/${local.p}-*"]
+  }
+
+  statement {
+    sid    = "IamProjectRead"
+    effect = "Allow"
+    actions = [
+      "iam:GetRole",
+      "iam:GetRolePolicy",
+      "iam:ListAttachedRolePolicies",
+      "iam:ListInstanceProfilesForRole",
+      "iam:ListRolePolicies",
+      "iam:ListRoleTags",
+    ]
+    resources = [local.project_role_arn]
+  }
+
+  statement {
+    sid    = "IamPolicyRead"
+    effect = "Allow"
+    actions = [
+      "iam:GetPolicy",
+      "iam:GetPolicyVersion",
+      "iam:ListEntitiesForPolicy",
+      "iam:ListPolicyTags",
+      "iam:ListPolicyVersions",
+    ]
+    resources = [
+      local.project_pol_arn,
+      "arn:aws:iam::aws:policy/*",
+    ]
+  }
+
+  statement {
+    sid       = "IamOidcProviderRead"
+    effect    = "Allow"
+    actions   = ["iam:GetOpenIDConnectProvider", "iam:ListOpenIDConnectProviderTags"]
+    resources = [var.oidc_provider_arn]
+  }
+}
+
+###############################################################################
+# Deploy role: manage project resources + state writes + budget.
+###############################################################################
+data "aws_iam_policy_document" "ci_deploy_services" {
+  source_policy_documents = [data.aws_iam_policy_document.project_resources.json]
+
+  statement {
+    sid       = "StateWrite"
+    effect    = "Allow"
+    actions   = ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"]
+    resources = ["${local.state_bucket_arn}/${var.state_key_prefix}*"]
+  }
+
+  statement {
+    sid       = "ProjectBudgets"
+    effect    = "Allow"
+    actions   = ["budgets:ModifyBudget", "budgets:ViewBudget", "budgets:TagResource", "budgets:UntagResource", "budgets:ListTagsForResource"]
+    resources = ["arn:aws:budgets::${local.a}:budget/${local.p}-*"]
+  }
+}
+
+###############################################################################
+# Deploy role: IAM for workload roles, always capped by the boundary.
+###############################################################################
+data "aws_iam_policy_document" "ci_deploy_iam" {
+  statement {
+    sid    = "WorkloadRolePermissionsRequireBoundary"
+    effect = "Allow"
+    actions = [
+      "iam:CreateRole",
+      "iam:DeleteRolePolicy",
+      "iam:PutRolePermissionsBoundary",
+      "iam:PutRolePolicy",
+    ]
+    resources = [local.project_role_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PermissionsBoundary"
+      values   = [local.boundary_arn]
+    }
+  }
+
+  statement {
+    sid       = "WorkloadRoleAttachRequiresBoundaryAndAllowedPolicy"
+    effect    = "Allow"
+    actions   = ["iam:AttachRolePolicy", "iam:DetachRolePolicy"]
+    resources = [local.project_role_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PermissionsBoundary"
+      values   = [local.boundary_arn]
+    }
+
+    condition {
+      test     = "ArnLike"
+      variable = "iam:PolicyARN"
+      values   = concat([local.project_pol_arn], var.attachable_managed_policy_arns)
+    }
+  }
+
+  statement {
+    sid    = "WorkloadRoleLifecycle"
+    effect = "Allow"
+    actions = [
+      "iam:DeleteRole",
+      "iam:TagRole",
+      "iam:UntagRole",
+      "iam:UpdateAssumeRolePolicy",
+      "iam:UpdateRole",
+      "iam:UpdateRoleDescription",
+    ]
+    resources = [local.project_role_arn]
+  }
+
+  statement {
+    sid    = "WorkloadManagedPolicies"
+    effect = "Allow"
+    actions = [
+      "iam:CreatePolicy",
+      "iam:CreatePolicyVersion",
+      "iam:DeletePolicy",
+      "iam:DeletePolicyVersion",
+      "iam:SetDefaultPolicyVersion",
+      "iam:TagPolicy",
+      "iam:UntagPolicy",
+    ]
+    resources = [local.project_pol_arn]
+  }
+
+  statement {
+    sid       = "PassWorkloadRolesToServices"
+    effect    = "Allow"
+    actions   = ["iam:PassRole"]
+    resources = [local.project_role_arn]
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values   = var.pass_role_services
+    }
+  }
+}
+
+###############################################################################
+# Deploy role guardrails (explicit denies always win).
+###############################################################################
+data "aws_iam_policy_document" "ci_guardrails" {
+  # The CI roles, their policies and the boundary are read-only for CI.
+  # Changing them requires an admin `terraform apply` from a workstation.
+  statement {
+    sid         = "DenyChangingCiRolesPoliciesAndBoundary"
+    effect      = "Deny"
+    not_actions = ["iam:Get*", "iam:List*"]
+    resources = [
+      local.deploy_role_arn,
+      local.plan_role_arn,
+      local.ci_policies_arn,
+      local.boundary_arn,
+    ]
+  }
+
+  statement {
+    sid       = "DenyBoundaryRemoval"
+    effect    = "Deny"
+    actions   = ["iam:DeleteRolePermissionsBoundary"]
+    resources = ["*"]
+  }
+
+  # Same-account role trust policies naming this role would otherwise allow
+  # role chaining into a freshly created role without an identity grant.
+  statement {
+    sid       = "DenyRoleChaining"
+    effect    = "Deny"
+    actions   = ["sts:AssumeRole"]
+    resources = ["*"]
+  }
+
+  # The state bucket matches the project prefix; only state I/O is allowed.
+  statement {
+    sid    = "DenyStateBucketAdmin"
+    effect = "Deny"
+    not_actions = [
+      "s3:DeleteObject",
+      "s3:GetBucketLocation",
+      "s3:GetBucketVersioning",
+      "s3:GetObject",
+      "s3:GetObjectVersion",
+      "s3:ListBucket",
+      "s3:ListBucketVersions",
+      "s3:PutObject",
+    ]
+    resources = [local.state_bucket_arn, "${local.state_bucket_arn}/*"]
+  }
+
+  statement {
+    sid       = "DenyBootstrapStateWrite"
+    effect    = "Deny"
+    actions   = ["s3:PutObject", "s3:DeleteObject"]
+    resources = ["${local.state_bucket_arn}/${var.protected_state_key_prefix}*"]
+  }
+}
+
+###############################################################################
+# Permissions boundary for every role CI creates (Lambda, Step Functions,
+# CodeDeploy, ...). Project-scoped resources + runtime-only extras. No IAM.
+###############################################################################
+data "aws_iam_policy_document" "workload_boundary" {
+  source_policy_documents = [data.aws_iam_policy_document.project_resources.json]
+
+  statement {
+    sid    = "BedrockInvoke"
+    effect = "Allow"
+    actions = [
+      "bedrock:InvokeModel",
+      "bedrock:InvokeModelWithResponseStream",
+    ]
+    resources = [
+      "arn:aws:bedrock:*::foundation-model/*",
+      "arn:aws:bedrock:*:${local.a}:inference-profile/*",
+    ]
+  }
+
+  statement {
+    sid    = "TelemetryWrite"
+    effect = "Allow"
+    actions = [
+      "cloudwatch:PutMetricData",
+      "xray:GetSamplingRules",
+      "xray:GetSamplingStatisticSummaries",
+      "xray:GetSamplingTargets",
+      "xray:PutTelemetryRecords",
+      "xray:PutTraceSegments",
+    ]
+    resources = ["*"]
+  }
+
+  # Required by Step Functions / API Gateway vended log delivery.
+  statement {
+    sid    = "VendedLogDelivery"
+    effect = "Allow"
+    actions = [
+      "logs:CreateLogDelivery",
+      "logs:DeleteLogDelivery",
+      "logs:DescribeLogGroups",
+      "logs:DescribeResourcePolicies",
+      "logs:GetLogDelivery",
+      "logs:ListLogDeliveries",
+      "logs:PutResourcePolicy",
+      "logs:UpdateLogDelivery",
+    ]
+    resources = ["*"]
+  }
+
+  statement {
+    sid       = "DenyStateBucket"
+    effect    = "Deny"
+    actions   = ["s3:*"]
+    resources = [local.state_bucket_arn, "${local.state_bucket_arn}/*"]
+  }
+}

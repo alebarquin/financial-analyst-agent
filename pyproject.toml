@@ -1,0 +1,35 @@
+[build-system]
+requires = ["setuptools>=75", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "financial-analyst"
+version = "0.1.0"
+description = "Serverless financial analyst agent over SEC EDGAR filings (AWS Lambda, Step Functions, Bedrock, LangGraph)."
+readme = "README.md"
+requires-python = ">=3.12"
+authors = [{ name = "Alejandro Barquin" }]
+# The ingest Lambdas use only the standard library + boto3 from the Lambda runtime,
+# so nothing is packaged. Agent dependencies (langgraph, ...) arrive in phase 3.
+dependencies = []
+
+[project.urls]
+Repository = "https://github.com/alebarquin/financial-analyst-agent"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "W", "F", "I", "B", "UP", "S", "SIM", "RUF"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
