@@ -157,3 +157,13 @@ variable "data_bucket_force_destroy" {
   type        = bool
   default     = false
 }
+
+###############################################################################
+# Dashboard v1: API
+###############################################################################
+variable "cors_allowed_origins" {
+  description = "Browser origins allowed to call the dashboard API."
+  type        = list(string)
+  default = ["http://localhost:3000", "https://financial-analyst-agent-tau.vercel.app",
+  "https://financial-analyst-agent.vercel.app"]
+}

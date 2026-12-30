@@ -6,6 +6,7 @@ Table keys (PK / SK):
 * ``COMPANY#<cik10>`` / ``STATE``                               scheduler cursor
 * ``COMPANY#<cik10>`` / ``FILING#<filing_date>#<accession>``    filing index
 * ``COMPANY#<cik10>`` / ``FIN#<type>#<period_end>#<accession>`` normalized financials (as reported)
+* ``SYSTEM`` / ``COST_MTD``                                     API cache (month-to-date cost)
 
 S3 keys:
 
@@ -14,6 +15,7 @@ S3 keys:
 * ``raw/filings/cik=<cik10>/accession=<acc>/primary/<primaryDocument>``
 * ``raw/companyfacts/cik=<cik10>/<YYYY-MM-DD>.json.gz``   (daily snapshot, shared cache)
 * ``normalized/cik=<cik10>/accession=<acc>/financials.json``
+* ``cache/sec/company_tickers.json``                     (API ticker-search cache, 24h)
 """
 
 from __future__ import annotations
@@ -28,6 +30,7 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 WATCHLIST_PK = "WATCHLIST"
+SYSTEM_PK = "SYSTEM"
 
 
 def now_iso() -> str:
@@ -99,28 +102,111 @@ class Store:
     def get_watchlist_item(self, cik: str) -> dict[str, Any] | None:
         return self.table.get_item(Key={"PK": WATCHLIST_PK, "SK": watchlist_sk(cik)}).get("Item")
 
-    def add_watchlist_item_if_absent(self, cik: str, ticker: str, name: str, added_by: str) -> bool:
+    def add_watchlist_item_if_absent(
+        self, cik: str, ticker: str, name: str, added_by: str, sector: str | None = None
+    ) -> bool:
         """Create the watchlist entry. Returns False (and changes nothing) if it exists."""
+        item: dict[str, Any] = {
+            "PK": WATCHLIST_PK,
+            "SK": watchlist_sk(cik),
+            "type": "WATCHLIST",
+            "cik": cik,
+            "ticker": ticker,
+            "name": name,
+            "enabled": True,
+            "added_by": added_by,
+            "added_at": now_iso(),
+        }
+        if sector:
+            item["sector"] = sector
         try:
-            self.table.put_item(
-                Item={
-                    "PK": WATCHLIST_PK,
-                    "SK": watchlist_sk(cik),
-                    "type": "WATCHLIST",
-                    "cik": cik,
-                    "ticker": ticker,
-                    "name": name,
-                    "enabled": True,
-                    "added_by": added_by,
-                    "added_at": now_iso(),
-                },
-                ConditionExpression="attribute_not_exists(PK)",
-            )
+            self.table.put_item(Item=item, ConditionExpression="attribute_not_exists(PK)")
             return True
         except ClientError as exc:
             if _is_conditional_failure(exc):
                 return False
             raise
+
+    def upsert_watchlist_item(
+        self, cik: str, ticker: str, name: str, sector: str, added_by: str
+    ) -> bool:
+        """Create the entry, or re-enable a disabled one. Returns True if it was absent/disabled.
+
+        ``name`` / ``sector`` overwrite the stored values when given, except on
+        Terraform-seeded entries (Terraform owns those attributes; overwriting
+        them would only show up as drift in the next plan). ``ticker``,
+        ``added_by`` and ``added_at`` of an existing entry are kept.
+        """
+        existing = self.get_watchlist_item(cik)
+        if existing is None:
+            if self.add_watchlist_item_if_absent(cik, ticker, name, added_by, sector=sector):
+                return True
+            existing = self.get_watchlist_item(cik) or {}  # lost a race: update it below
+
+        now = now_iso()
+        sets: dict[str, Any] = {"enabled": True}
+        if existing.get("added_by") != "terraform":
+            if name:
+                sets["name"] = name
+            if sector:
+                sets["sector"] = sector
+        was_enabled = bool(existing) and existing.get("enabled", True)
+        if not was_enabled:
+            sets["reenabled_at"] = now
+        names = {f"#s{i}": k for i, k in enumerate(sets)}
+        values = {f":s{i}": v for i, v in enumerate(sets.values())}
+        defaults = {
+            "type": "WATCHLIST",
+            "cik": cik,
+            "ticker": ticker,
+            "added_by": added_by,
+            "added_at": now,
+        }
+        for i, (key, value) in enumerate(defaults.items()):
+            names[f"#d{i}"] = key
+            values[f":d{i}"] = value
+        expr = ", ".join(
+            [f"#s{i} = :s{i}" for i in range(len(sets))]
+            + [f"#d{i} = if_not_exists(#d{i}, :d{i})" for i in range(len(defaults))]
+        )
+        self.table.update_item(
+            Key={"PK": WATCHLIST_PK, "SK": watchlist_sk(cik)},
+            UpdateExpression="SET " + expr,
+            ExpressionAttributeNames=names,
+            ExpressionAttributeValues=values,
+        )
+        return not was_enabled
+
+    def remove_watchlist_item(self, cik: str) -> bool:
+        """Remove a company from the watchlist. Returns False if absent or already disabled.
+
+        Terraform-seeded entries are only disabled (``enabled = False``): the item
+        stays, so ``add_company`` can re-enable it. Other entries are deleted.
+        Company data (state, filing index, financial rows) is kept either way, so
+        re-adding a company does not re-download its history.
+        """
+        existing = self.get_watchlist_item(cik)
+        if existing is None or not existing.get("enabled", True):
+            return False
+        key = {"PK": WATCHLIST_PK, "SK": watchlist_sk(cik)}
+        if existing.get("added_by") == "terraform":
+            self.table.update_item(
+                Key=key,
+                UpdateExpression="SET #e = :f, #d = :now",
+                ExpressionAttributeNames={"#e": "enabled", "#d": "disabled_at"},
+                ExpressionAttributeValues={":f": False, ":now": now_iso()},
+            )
+        else:
+            self.table.delete_item(Key=key)
+        return True
+
+    # -- system items (caches) -------------------------------------------------
+    def get_system_item(self, sk: str) -> dict[str, Any] | None:
+        return self.table.get_item(Key={"PK": SYSTEM_PK, "SK": sk}).get("Item")
+
+    def put_system_item(self, sk: str, data: dict[str, Any]) -> None:
+        item = {**data, "PK": SYSTEM_PK, "SK": sk, "type": "SYSTEM"}
+        self.table.put_item(Item={k: v for k, v in item.items() if v is not None})
 
     # -- scheduler state ---------------------------------------------------
     def get_state(self, cik: str) -> dict[str, Any] | None:
@@ -222,6 +308,16 @@ class Store:
             if "LastEvaluatedKey" not in resp:
                 return items
             kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+
+    def list_filings(self, cik: str, limit: int | None = None) -> list[dict[str, Any]]:
+        """Filing-index entries, newest filing date first."""
+        filings = self.query_company(cik, "FILING#", newest_first=True)
+        return filings if limit is None else filings[:limit]
+
+    def list_financials(self, cik: str, period_type: str | None = None) -> list[dict[str, Any]]:
+        """As-reported financial rows (all filings), optionally for one period type."""
+        prefix = f"FIN#{period_type}#" if period_type else "FIN#"
+        return self.query_company(cik, prefix, newest_first=True)
 
     # -- S3 ----------------------------------------------------------------
     def put_object(

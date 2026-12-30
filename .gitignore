@@ -41,9 +41,19 @@ dist/
 .coverage
 htmlcov/
 
+# --- Web (Next.js dashboard) ---
+web/node_modules/
+web/.next/
+web/.env.local
+web/.vercel/
+web/*.tsbuildinfo
+web/next-env.d.ts
+web/out/
+
 # --- Secrets / local env ---
 .env
 .env.*
+!web/.env.example
 *.pem
 *.key
 .aws/

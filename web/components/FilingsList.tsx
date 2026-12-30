@@ -1,0 +1,107 @@
+"use client";
+
+import { ExternalLink, FileText } from "lucide-react";
+import { useMemo, useState } from "react";
+import { formatDate } from "@/lib/format";
+import type { Filing } from "@/lib/types";
+
+const PREVIEW = 10;
+
+function statusPill(status: string | null) {
+  switch (status) {
+    case "INGESTED":
+      return <span className="pill pill-ok">Ingested</span>;
+    case "QUEUED":
+      return <span className="pill pill-warn">Queued</span>;
+    case "PROCESSING":
+    case "IN_PROGRESS":
+      return <span className="pill pill-warn">Processing</span>;
+    case "NO_FINANCIAL_FACTS":
+      return (
+        <span className="pill" title="Filing carries no XBRL financial statements (e.g. a Part III amendment)">
+          No financials
+        </span>
+      );
+    case null:
+    case undefined:
+      return <span className="pill">Unknown</span>;
+    default:
+      return <span className="pill pill-danger">{status.replace(/_/g, " ").toLowerCase()}</span>;
+  }
+}
+
+export function FilingsList({ filings }: { filings: Filing[] }) {
+  const [expanded, setExpanded] = useState(false);
+  const sorted = useMemo(
+    () =>
+      [...filings].sort((a, b) =>
+        (b.filing_date ?? "").localeCompare(a.filing_date ?? "") || b.accession.localeCompare(a.accession),
+      ),
+    [filings],
+  );
+  const shown = expanded ? sorted : sorted.slice(0, PREVIEW);
+
+  return (
+    <section className="card panel">
+      <div className="panel-head">
+        <h2 className="panel-title">
+          <FileText size={17} /> SEC filings
+        </h2>
+        <span className="muted" style={{ fontSize: "0.8rem" }}>
+          {filings.length} in index
+        </span>
+      </div>
+      {filings.length === 0 ? (
+        <div className="chart-empty" style={{ height: 80 }}>
+          No filings indexed yet
+        </div>
+      ) : (
+        <div className="filing-list">
+          <div className="filing-row head">
+            <span>Form</span>
+            <span>Filed</span>
+            <span>Period</span>
+            <span className="hide-md">Fiscal</span>
+            <span className="hide-md">Status</span>
+            <span />
+          </div>
+          {shown.map((f) => (
+            <div className="filing-row" key={f.accession}>
+              <span>
+                <span className={`pill pill-mono ${f.form?.startsWith("10-K") ? "pill-violet" : "pill-info"}`}>
+                  {f.form ?? "—"}
+                </span>
+              </span>
+              <span className="num">{formatDate(f.filing_date)}</span>
+              <span className="num muted">{formatDate(f.report_date)}</span>
+              <span className="num muted hide-md">
+                {f.fiscal_period && f.fiscal_year ? `${f.fiscal_period} ${f.fiscal_year}` : "—"}
+              </span>
+              <span className="hide-md">{statusPill(f.status)}</span>
+              <span>
+                {f.sec_url && (
+                  <a
+                    href={f.sec_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="icon-btn"
+                    style={{ color: "var(--cyan)" }}
+                    aria-label={`Open ${f.form ?? "filing"} filed ${formatDate(f.filing_date)} on SEC EDGAR`}
+                    title="Open on SEC EDGAR"
+                  >
+                    <ExternalLink size={14} />
+                  </a>
+                )}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+      {sorted.length > PREVIEW && (
+        <button type="button" className="btn btn-sm" style={{ marginTop: "0.75rem" }} onClick={() => setExpanded((v) => !v)}>
+          {expanded ? "Show fewer" : `Show all ${sorted.length}`}
+        </button>
+      )}
+    </section>
+  );
+}

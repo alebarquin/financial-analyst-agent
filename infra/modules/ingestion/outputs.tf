@@ -10,6 +10,10 @@ output "queue_url" {
   value = aws_sqs_queue.filings.url
 }
 
+output "queue_arn" {
+  value = aws_sqs_queue.filings.arn
+}
+
 output "dlq_url" {
   value = aws_sqs_queue.dlq.url
 }
