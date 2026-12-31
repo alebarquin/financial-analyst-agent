@@ -131,6 +131,9 @@ resource "aws_lambda_function" "ingest" {
       BUCKET_NAME      = var.bucket_name
       SEC_MAX_RPS      = tostring(var.ingest_sec_rps)
       MIN_REMAINING_MS = tostring(min(60000, floor(var.ingest_timeout * 1000 / 4)))
+      # Phase 4: FilingIngested events for new 10-K / 10-Q filings (best effort).
+      EVENT_BUS_NAME            = var.event_bus_name
+      EVENT_MAX_FILING_AGE_DAYS = tostring(var.event_max_filing_age_days)
     })
   }
 

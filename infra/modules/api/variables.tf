@@ -168,3 +168,18 @@ variable "latency_p95_threshold_ms" {
   type        = number
   default     = 3000
 }
+
+###############################################################################
+# Phase 4: AI analyst
+###############################################################################
+variable "enable_analyst" {
+  description = "Grant states:StartExecution on analyst_state_machine_arn (POST /companies/{ticker}/analyze)."
+  type        = bool
+  default     = false
+}
+
+variable "analyst_state_machine_arn" {
+  description = "AI analyst state machine started by POST /companies/{ticker}/analyze (ANALYST_STATE_MACHINE_ARN). Never returned to clients."
+  type        = string
+  default     = ""
+}

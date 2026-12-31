@@ -11,6 +11,10 @@
   (input + output, counted from each response's ``usage_metadata``).
 * ``red_flag_check`` runs after ``structured_output`` because it reconciles
   the model's structured red flags with the deterministic pre-screen.
+* Claude 5.x models (default ``us.anthropic.claude-haiku-5-5``) run with
+  adaptive thinking at ``ANALYST_EFFORT`` (low / medium / high). With thinking
+  on, Bedrock allows only ``tool_choice=auto``, so ``structured_output`` falls
+  back to the returned tool call or to plain JSON when the model answers in text.
 * The graph is built per run: the run's token usage lives in a ``RunTracker``
   so failures still report what was spent.
 """
@@ -105,6 +109,7 @@ class RunTracker:
     """Token usage + tool calls of one run (survives node failures)."""
 
     model_id: str
+    effort: str | None = None
     input_tokens: int = 0
     output_tokens: int = 0
     llm_calls: int = 0
@@ -131,6 +136,7 @@ class RunTracker:
     def summary(self) -> dict[str, Any]:
         return {
             "model_id": self.model_id,
+            "effort": self.effort,
             "llm_calls": self.llm_calls,
             "input_tokens": self.input_tokens,
             "output_tokens": self.output_tokens,
@@ -167,6 +173,25 @@ class AgentDeps:
     clock: Callable[[], datetime] = field(default=lambda: datetime.now(UTC))
 
 
+def llm_kwargs(settings: AgentSettings) -> dict[str, Any]:
+    """Model-specific ``ChatBedrockConverse`` arguments.
+
+    Claude 5.x models run with adaptive thinking at the configured effort
+    (``output_config.effort``). Bedrock rejects ``temperature`` together with
+    thinking, so it is only sent to the other models. Thinking tokens bill as
+    output tokens and count against ``max_tokens``.
+    """
+    kwargs: dict[str, Any] = {"max_tokens": settings.max_output_tokens}
+    if settings.adaptive_thinking:
+        kwargs["additional_model_request_fields"] = {
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": settings.effort},
+        }
+    else:
+        kwargs["temperature"] = settings.temperature
+    return kwargs
+
+
 def build_llm(settings: AgentSettings) -> Any:
     """``ChatBedrockConverse`` with bounded output, timeouts and retries."""
     import boto3
@@ -186,8 +211,7 @@ def build_llm(settings: AgentSettings) -> Any:
         model_id=settings.model_id,
         client=client,
         region_name=settings.region,
-        max_tokens=settings.max_output_tokens,
-        temperature=settings.temperature,
+        **llm_kwargs(settings),
     )
 
 
@@ -548,6 +572,7 @@ def build_graph(deps: AgentDeps, tracker: RunTracker) -> Any:
             fiscal_year=filing.get("fiscal_year") or latest.get("fiscal_year"),
             filing_url=filing["filing_url"],
             model_id=tracker.model_id,
+            effort=tracker.effort,
             llm_calls=tracker.llm_calls,
             input_tokens=tracker.input_tokens,
             output_tokens=tracker.output_tokens,
@@ -582,13 +607,17 @@ def build_graph(deps: AgentDeps, tracker: RunTracker) -> Any:
                 "filing_date": record.filing_date,
                 "period_end": record.period_end,
                 "fiscal_year": record.fiscal_year,
+                "fiscal_period": filing.get("fiscal_period"),
                 "filing_url": record.filing_url,
                 "generated_at": generated_at,
                 "model_id": record.model_id,
+                "effort": record.effort,
+                "llm_calls": record.llm_calls,
                 "input_tokens": record.input_tokens,
                 "output_tokens": record.output_tokens,
                 "estimated_cost_usd": record.estimated_cost_usd,
                 "s3_key": key,
+                "company_name": record.company_name,
                 "confidence": analysis.confidence,
                 "red_flag_count": len(analysis.red_flags),
                 "high_red_flag_count": sum(1 for f in analysis.red_flags if f.severity == "high"),
@@ -603,6 +632,7 @@ def build_graph(deps: AgentDeps, tracker: RunTracker) -> Any:
                 "ticker": record.ticker,
                 "cik": record.cik,
                 "accession": record.accession,
+                "form": record.form,
                 "s3_key": key,
                 "finished_at": generated_at,
                 **tracker.summary(),
@@ -621,6 +651,7 @@ def build_graph(deps: AgentDeps, tracker: RunTracker) -> Any:
             ticker=record.ticker,
             run_id=record.run_id,
             model_id=record.model_id,
+            effort=record.effort,
         )
         return {"record": doc, "s3_key": key}
 

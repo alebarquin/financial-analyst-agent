@@ -281,6 +281,10 @@ def test_normalize_section():
         ("us.amazon.nova-2-lite-v1:0", 0.30 * 10 + 2.50 * 2),
         ("amazon.nova-micro-v1:0", 0.035 * 10 + 0.14 * 2),
         ("us.anthropic.claude-haiku-4-5-20251001-v1:0", 1.00 * 10 + 5.00 * 2),
+        ("us.anthropic.claude-haiku-5-5", 0.11 * 10 + 0.55 * 2),
+        ("anthropic.claude-haiku-5-5", 0.11 * 10 + 0.55 * 2),
+        ("eu.anthropic.claude-haiku-5-5", 0.11 * 10 + 0.55 * 2),  # regional profile
+        ("global.anthropic.claude-haiku-5-5", 0.10 * 10 + 0.50 * 2),
     ],
 )
 def test_estimate_cost_usd(model_id, expected):

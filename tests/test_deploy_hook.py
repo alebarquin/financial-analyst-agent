@@ -15,6 +15,7 @@ ENV = {
     "API_FUNCTION_NAME": "financial-analyst-agent-api",
     "INGEST_FUNCTION_NAME": "financial-analyst-agent-ingest",
     "SCHEDULER_FUNCTION_NAME": "financial-analyst-agent-scheduler",
+    "AGENT_FUNCTION_NAME": "financial-analyst-agent-agent",
 }
 EVENT = {"DeploymentId": "d-ABC123", "LifecycleEventHookExecutionId": "exec-1"}
 
@@ -222,6 +223,48 @@ def test_scheduler_healthcheck_success():
 def test_scheduler_failure(response):
     result, cd, _ = run("financial-analyst-agent-scheduler", {"healthcheck": response})
     assert reported(cd) == "Failed" and result["checks"][0]["ok"] is False
+
+
+# --- agent (container image) ---------------------------------------------------
+AGENT_OK = {
+    "status": "ok",
+    "service": "financial-analyst-agent-agent",
+    "model_id": "us.anthropic.claude-haiku-5-5",
+    "effort": "low",
+    "graph_nodes": ["load_context", "compute_metrics", "read_filing_text", "llm_analysis",
+                    "structured_output", "red_flag_check", "persist"],
+    "problems": [],
+}  # fmt: skip
+
+
+def test_agent_healthcheck_success():
+    result, cd, lam = run("financial-analyst-agent-agent", {"healthcheck": AGENT_OK})
+    assert reported(cd) == "Succeeded" and result["service"] == "agent"
+    assert json.loads(lam.calls[0]["Payload"]) == {"action": "healthcheck"}
+    assert lam.calls[0]["Qualifier"] == "4"  # the target version, never the live alias
+    assert result["checks"][0]["detail"] == "healthcheck ok, 7 graph nodes"
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        {**AGENT_OK, "status": "error", "problems": ["TABLE_NAME is not set"]},
+        {"ok": True},
+        ("Unhandled", {"errorType": "ImportError"}),
+        RuntimeError("Task timed out"),
+    ],
+)
+def test_agent_healthcheck_failure(response):
+    result, cd, _ = run("financial-analyst-agent-agent", {"healthcheck": response})
+    assert reported(cd) == "Failed" and result["checks"][0]["ok"] is False
+    assert "TABLE_NAME" not in json.dumps(result)  # problem names are not echoed
+
+
+def test_agent_group_resolves_from_description():
+    cd = aws_codedeploy(group="agent", description="CD: agent v2 -> v3")
+    target = hook.read_target(cd, "d-ABC123", {})
+    assert (target.function_name, target.target_version) == ("financial-analyst-agent-agent", "3")
+    assert hook.service_for("financial-analyst-agent-agent", {}) == "agent"
 
 
 # --- always reports ------------------------------------------------------------

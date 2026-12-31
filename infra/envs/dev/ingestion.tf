@@ -69,6 +69,11 @@ module "ingestion" {
   backfill_years    = var.backfill_years
   schedule_enabled  = var.schedule_enabled
   sec_contact_email = var.sec_contact_email
+
+  # Phase 4: new 10-K / 10-Q filings trigger the AI analyst (EventBridge).
+  event_bus_name            = module.agent.event_bus_name
+  event_bus_arn             = module.agent.event_bus_arn
+  event_max_filing_age_days = var.event_max_filing_age_days
 }
 
 # Seed watchlist. CIKs are pinned (resolved with scripts/resolve_ciks.py from

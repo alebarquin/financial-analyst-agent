@@ -172,7 +172,7 @@ resource "aws_lambda_function" "hook" {
 }
 
 ###############################################################################
-# Deployment groups (api, ingest, scheduler)
+# Deployment groups (api, ingest, scheduler, agent)
 ###############################################################################
 resource "aws_codedeploy_deployment_group" "this" {
   for_each = var.functions

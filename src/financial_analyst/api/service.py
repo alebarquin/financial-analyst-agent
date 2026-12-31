@@ -19,17 +19,20 @@ import logging
 import os
 import re
 import time
+import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from boto3.dynamodb.conditions import Key
+
 from financial_analyst import __version__, config
 from financial_analyst.ingest import scheduler
 from financial_analyst.ingest.runtime import Deps, Settings
 from financial_analyst.ingest.sec_client import SecError
-from financial_analyst.ingest.store import Store, json_default
+from financial_analyst.ingest.store import Store, company_pk, json_default
 from financial_analyst.ingest.tickers import (
     InvalidTickerError,
     TickerNotFoundError,
@@ -66,15 +69,15 @@ PENDING_FILING_STATUSES = frozenset({"QUEUED", "PROCESSING", "IN_PROGRESS"})
 # Same-period-last-year lookup: 52/53-week fiscal years move period ends by days.
 PRIOR_YEAR_DAYS = (340, 390)
 
-AI_ANALYSIS_PLACEHOLDER = {
-    "status": "coming_soon",
-    "phase": 4,
-    "title": "Autonomous Analyst Memo",
-    "summary": (
-        "Autonomous Bedrock/Claude financial analysis citing these SEC filings "
-        "arrives in the next phase."
-    ),
-}
+# Phase 4 items written by the agent (agent/repository.py). Duplicated here on
+# purpose: the API zip never ships (or imports) the agent package.
+ANALYSIS_PREFIX = "ANALYSIS#"
+AGENT_RUNS_PK = "AGENT_RUNS"
+ANALYSES_LIMIT = 10
+AGENT_RUNS_LIMIT = 20
+EFFORTS = ("low", "medium", "high")
+ACCESSION_RE = re.compile(r"^\d{10}-\d{2}-\d{6}$")
+EXECUTION_NAME_MAX = 80
 
 ROW_META_FIELDS = (
     "period_type",
@@ -160,6 +163,9 @@ class ApiDeps:
     project_prefix: str = f"{config.PROJECT}-"
     codedeploy: Any = None
     codedeploy_app: str = ""
+    # Phase 4: POST /companies/{ticker}/analyze starts this state machine.
+    sfn: Any = None
+    analyst_state_machine_arn: str = field(default="", repr=False)
     _sec: Any = field(default=None, repr=False)
 
     def sec(self) -> Any:
@@ -505,7 +511,198 @@ def get_company(deps: ApiDeps, ticker: Any) -> dict[str, Any]:
         "annual": enriched_series(data.by_type.get(ANNUAL, []), data.sector),
         "quarterly": enriched_series(data.by_type.get(QUARTERLY, []), data.sector),
         "filings": [_filing_view(item["cik"], f) for f in data.filings],
-        "ai_analysis": dict(AI_ANALYSIS_PLACEHOLDER),
+        "ai_analysis": latest_analysis(deps, item["cik"]),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: AI analyst (analyses, runs, on-demand trigger)
+# ---------------------------------------------------------------------------
+_ANALYSIS_FIELDS = (
+    "run_id",
+    "status",
+    "ticker",
+    "company_name",
+    "accession",
+    "form",
+    "filing_date",
+    "period_end",
+    "fiscal_year",
+    "fiscal_period",
+    "filing_url",
+    "generated_at",
+    "model_id",
+    "effort",
+    "llm_calls",
+    "input_tokens",
+    "output_tokens",
+    "estimated_cost_usd",
+    "confidence",
+    "red_flag_count",
+    "high_red_flag_count",
+)
+_MEMO_FIELDS = ("summary", "strengths", "risks", "outlook", "confidence", "confidence_rationale")
+_RED_FLAG_FIELDS = ("title", "severity", "detail", "evidence", "filing_section", "filing_url")
+_RUN_FIELDS = (
+    "run_id",
+    "status",
+    "ticker",
+    "form",
+    "accession",
+    "model_id",
+    "effort",
+    "input_tokens",
+    "output_tokens",
+    "estimated_cost_usd",
+    "started_at",
+    "reason",
+)
+
+
+def _plain(value: Any) -> Any:
+    """DynamoDB Decimals -> int / float (recursively)."""
+    if isinstance(value, Decimal):
+        return json_default(value)
+    if isinstance(value, dict):
+        return {k: _plain(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_plain(v) for v in value]
+    return value
+
+
+def analysis_view(item: dict[str, Any]) -> dict[str, Any]:
+    """Public view of an ANALYSIS item: an explicit allow-list (no S3 keys or ARNs)."""
+    view = {k: _plain(item.get(k)) for k in _ANALYSIS_FIELDS}
+    memo = item.get("analysis") or {}
+    flags = [
+        {k: _plain(flag.get(k)) for k in _RED_FLAG_FIELDS}
+        for flag in memo.get("red_flags") or []
+        if isinstance(flag, dict)
+    ]
+    view["analysis"] = {
+        **{k: _plain(memo.get(k)) for k in _MEMO_FIELDS},
+        "strengths": list(memo.get("strengths") or []),
+        "risks": list(memo.get("risks") or []),
+        "red_flags": flags,
+    }
+    return view
+
+
+def _analysis_items(deps: ApiDeps, cik: str, limit: int) -> list[dict[str, Any]]:
+    resp = deps.store.table.query(
+        KeyConditionExpression=Key("PK").eq(company_pk(cik))
+        & Key("SK").begins_with(ANALYSIS_PREFIX),
+        ScanIndexForward=False,  # SK = ANALYSIS#<filing_date>#<accession>: newest filing first
+        Limit=limit,
+    )
+    return [i for i in resp.get("Items", []) if i.get("status") == "SUCCEEDED"]
+
+
+def latest_analysis(deps: ApiDeps, cik: str) -> dict[str, Any] | None:
+    """Newest completed analysis of the company (``None`` before the first run)."""
+    items = _analysis_items(deps, cik, 1)
+    return analysis_view(items[0]) if items else None
+
+
+def list_analyses(deps: ApiDeps, ticker: Any) -> dict[str, Any]:
+    """``GET /companies/{ticker}/analyses``: up to 10, newest filing first."""
+    item = find_watchlist_company(deps, ticker)
+    analyses = [analysis_view(i) for i in _analysis_items(deps, item["cik"], ANALYSES_LIMIT)]
+    return {
+        "ticker": item.get("ticker"),
+        "latest": analyses[0] if analyses else None,
+        "analyses": analyses,
+    }
+
+
+def run_view(item: dict[str, Any]) -> dict[str, Any]:
+    view = {k: _plain(item.get(k)) for k in _RUN_FIELDS}
+    view["completed_at"] = item.get("finished_at")
+    error = item.get("error")
+    view["error"] = redact(str(error), 300) if error else None
+    return view
+
+
+def list_agent_runs(deps: ApiDeps) -> dict[str, Any]:
+    """``GET /agent/runs``: the 20 most recent agent runs (90-day TTL), newest first."""
+    resp = deps.store.table.query(
+        KeyConditionExpression=Key("PK").eq(AGENT_RUNS_PK),
+        ScanIndexForward=False,  # SK = <started_at>#<run_id>
+        Limit=AGENT_RUNS_LIMIT,
+    )
+    return {"runs": [run_view(i) for i in resp.get("Items", [])]}
+
+
+def _analyze_request(body: Any) -> dict[str, Any]:
+    if body in (None, ""):
+        body = {}
+    if not isinstance(body, dict):
+        raise ApiError(400, "body must be a JSON object")
+    accession = body.get("accession")
+    if accession in (None, ""):
+        accession = None
+    elif not isinstance(accession, str) or not ACCESSION_RE.match(accession):
+        raise ApiError(400, "accession must look like 0000320193-24-000123")
+    force = body.get("force", False)
+    if not isinstance(force, bool):
+        raise ApiError(400, "force must be true or false")
+    effort = body.get("effort")
+    if effort in (None, ""):
+        effort = None
+    elif not isinstance(effort, str) or effort.strip().lower() not in EFFORTS:
+        raise ApiError(400, f"effort must be one of {', '.join(EFFORTS)}")
+    else:
+        effort = effort.strip().lower()
+    return {"accession": accession, "force": force, "effort": effort}
+
+
+def execution_name(ticker: str, now: datetime) -> str:
+    """Unique, readable Step Functions execution name (no ARN, safe to return)."""
+    stamp = now.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+    safe = re.sub(r"[^A-Za-z0-9-]", "-", ticker)[:12]
+    return f"api-{safe}-{stamp}-{uuid.uuid4().hex[:8]}"[:EXECUTION_NAME_MAX]
+
+
+def start_analysis(deps: ApiDeps, ticker: Any, body: Any) -> dict[str, Any]:
+    """``POST /companies/{ticker}/analyze`` (admin JWT): start the analyst state machine.
+
+    The guardrails (dedupe, daily caps) run inside the state machine; this only
+    validates the request. Never returns the execution ARN (it has the account id).
+    """
+    request = _analyze_request(body)
+    item = find_watchlist_company(deps, ticker)
+    if deps.sfn is None or not deps.analyst_state_machine_arn:
+        raise ApiError(503, "the AI analyst is not configured")
+    company_ticker = str(item.get("ticker"))
+    name = execution_name(company_ticker, _now())
+    payload: dict[str, Any] = {
+        "ticker": company_ticker,
+        "force": request["force"],
+        "source": "api",
+    }
+    if request["accession"]:
+        payload["accession"] = request["accession"]
+    if request["effort"]:
+        payload["effort"] = request["effort"]
+    try:
+        deps.sfn.start_execution(
+            stateMachineArn=deps.analyst_state_machine_arn,
+            name=name,
+            input=json.dumps(payload),
+        )
+    except Exception as exc:
+        log.warning(
+            "could not start the analyst state machine",
+            extra={"error": redact(str(exc), 300)},
+        )
+        raise ApiError(502, "could not start the analysis, try again later") from exc
+    return {
+        "execution_name": name,
+        "status": "RUNNING",
+        "ticker": company_ticker,
+        "accession": request["accession"],
+        "effort": request["effort"],
+        "force": request["force"],
     }
 
 
@@ -822,9 +1019,9 @@ def health(env: Mapping[str, str] | None = None) -> tuple[int, dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# Deployments (CodeDeploy blue/green history of the three Lambdas)
+# Deployments (CodeDeploy blue/green history of the four Lambdas)
 # ---------------------------------------------------------------------------
-DEPLOYMENT_GROUPS = ("api", "ingest", "scheduler")
+DEPLOYMENT_GROUPS = ("api", "ingest", "scheduler", "agent")
 DEPLOYMENTS_LIMIT = 15
 DEPLOYMENTS_TTL_SECONDS = 30.0
 BATCH_GET_MAX = 25  # BatchGetDeployments limit

@@ -140,6 +140,18 @@ data "aws_iam_policy_document" "api" {
     actions   = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"]
     resources = ["*"]
   }
+
+  # POST /companies/{ticker}/analyze (admin JWT): start the analyst workflow only.
+  dynamic "statement" {
+    for_each = var.enable_analyst ? [1] : []
+
+    content {
+      sid       = "StartAnalystExecutions"
+      effect    = "Allow"
+      actions   = ["states:StartExecution"]
+      resources = [var.analyst_state_machine_arn]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "api" {

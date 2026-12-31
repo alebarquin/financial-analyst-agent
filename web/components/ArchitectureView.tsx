@@ -1,6 +1,6 @@
 "use client";
 
-import { Boxes, Cloud, Cpu, ExternalLink, GitBranch, LockKeyhole, Workflow } from "lucide-react";
+import { Bot, Boxes, Cloud, Cpu, ExternalLink, GitBranch, LockKeyhole, Workflow } from "lucide-react";
 import { useState } from "react";
 import { REPO_URL } from "@/lib/config";
 import { useReducedMotion } from "@/lib/hooks";
@@ -29,6 +29,8 @@ interface ArchNode {
   h?: number;
   accent: string;
   future?: boolean;
+  /** Small status pill in the detail card, e.g. "Phase 4 · Live". */
+  badge?: string;
   service: string;
   config: string;
   cost: string;
@@ -160,20 +162,21 @@ const NODES: ArchNode[] = [
     service: "Next.js 15 on Vercel",
     config: "React 19 · TypeScript · Recharts · pure-fetch Cognito client",
     cost: "≈ $0 at portfolio traffic",
-    role: "This dashboard: watchlist, company deep-dives, system status.",
+    role: "This dashboard: watchlist, company deep-dives with AI analyst memos, system status.",
   },
   {
     id: "agent",
-    title: "Analyst agent",
-    subtitle: "Phase 4 · Bedrock",
+    title: "AI analyst",
+    subtitle: "Step Functions → Bedrock",
     x: 30,
     y: 330,
     accent: "#a85cff",
-    future: true,
-    service: "Amazon Bedrock · Claude",
-    config: "Tool use over the normalized metrics + filing text, cited memos",
-    cost: "Pay per token, on demand only",
-    role: "Coming next: autonomous analyst memos that cite the exact SEC filings.",
+    badge: "Phase 4 · Live",
+    service: "Step Functions (Standard) + Lambda container (ECR) + Amazon Bedrock",
+    config:
+      "Claude Haiku 5.5 (us. inference profile) · adaptive thinking, effort low/medium/high · LangGraph · arm64 · 1024 MB · 300 s · X-Ray",
+    cost: "Cents per month: ~$0.003-0.01 per memo, 4,000 free Step Functions transitions",
+    role: "New 10-K / 10-Q filings (EventBridge) or an admin's Analyze now start a guarded workflow: deterministic metrics, filing text, a bounded Claude tool loop and an evidence check produce a cited memo.",
   },
 ];
 
@@ -198,7 +201,12 @@ const EDGES: Edge[] = [
   { from: "api", to: "web", d: "M490,362 L430,362" },
   { from: "web", to: "cognito", d: "M345,394 C345,466 360,466 375,466" },
   { from: "cognito", to: "api", d: "M545,466 C575,466 575,430 575,394" },
-  { from: "web", to: "agent", d: "M260,362 L200,362", future: true },
+  // FilingIngested (custom EventBridge bus) -> Step Functions.
+  { from: "ingest", to: "agent", d: "M770,124 L770,272 Q770,280 762,280 L123,280 Q115,280 115,288 L115,330", dur: 3.6 },
+  // Analyses and the run log land in the same table / bucket.
+  { from: "agent", to: "storage", d: "M185,330 L185,304 Q185,296 193,296 L837,296 Q845,296 845,304 L845,330", dur: 3.6 },
+  // POST /companies/{ticker}/analyze (admin JWT) starts an execution.
+  { from: "api", to: "agent", d: "M520,394 L520,410 Q520,418 512,418 L123,418 Q115,418 115,410 L115,394", dur: 3 },
 ];
 
 function nodeCenter(n: ArchNode) {
@@ -231,6 +239,15 @@ const STACK = [
       "API Gateway HTTP API + single Python Lambda",
       "Cognito JWT authorizer on watchlist writes",
       "24h caches for SEC tickers and Cost Explorer",
+    ],
+  },
+  {
+    icon: Bot,
+    title: "AI analyst",
+    items: [
+      "Step Functions Standard: retries, catch paths, free tier",
+      "LangGraph + Claude Haiku 5.5, adaptive thinking",
+      "Deterministic metrics; evidence-checked red flags",
     ],
   },
   {
@@ -288,7 +305,7 @@ export function ArchitectureView() {
           <text x="30" y="40" fill="#5b6283" fontSize="11" letterSpacing="2" fontFamily="var(--font-mono)">
             INGESTION · DAILY
           </text>
-          <text x="30" y="316" fill="#5b6283" fontSize="11" letterSpacing="2" fontFamily="var(--font-mono)">
+          <text x="230" y="318" fill="#5b6283" fontSize="11" letterSpacing="2" fontFamily="var(--font-mono)">
             SERVING · ON DEMAND
           </text>
 
@@ -355,7 +372,8 @@ export function ArchitectureView() {
           <div className="row" style={{ marginBottom: "0.3rem" }}>
             <span className="dot" style={{ background: selected.accent, boxShadow: `0 0 10px ${selected.accent}` }} />
             <strong style={{ fontSize: "1.05rem" }}>{selected.title}</strong>
-            {selected.future && <span className="pill pill-violet">Phase 4</span>}
+            {selected.badge && <span className="pill pill-ok">{selected.badge}</span>}
+            {selected.future && <span className="pill pill-violet">Coming soon</span>}
           </div>
           <p className="muted" style={{ margin: 0, fontSize: "0.88rem" }}>
             {selected.role}

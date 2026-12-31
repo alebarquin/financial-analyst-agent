@@ -308,6 +308,25 @@ data "aws_iam_policy_document" "ci_deploy_services" {
     resources = ["*"]
   }
 
+  # Phase 4: creating / updating a state machine with CloudWatch Logs logging
+  # sets up a vended log delivery. These actions support no resource-level
+  # permissions (Service Authorization Reference), so they can only be "*";
+  # the log group itself stays project-scoped. logs:Describe* comes from ci-read.
+  # (This policy is close to the 6,144-character managed-policy limit.)
+  statement {
+    sid    = "SfnLogDelivery"
+    effect = "Allow"
+    actions = [
+      "logs:CreateLogDelivery",
+      "logs:DeleteLogDelivery",
+      "logs:GetLogDelivery",
+      "logs:ListLogDeliveries",
+      "logs:PutResourcePolicy",
+      "logs:UpdateLogDelivery",
+    ]
+    resources = ["*"]
+  }
+
   statement {
     sid       = "ProjectBudgets"
     effect    = "Allow"

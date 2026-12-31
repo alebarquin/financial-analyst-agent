@@ -1,11 +1,13 @@
 name: cd
 
 # Automatic continuous delivery to the dev account:
-#   checks -> terraform apply (publishes new Lambda versions, creates ECR repos)
+#   checks -> agent container image build (linux/arm64) + push to ECR
+#          -> terraform apply (publishes new Lambda versions; the agent Lambda is
+#             pinned to the immutable digest just pushed)
 #          -> scripts/deploy_lambdas.py (CodeDeploy blue/green: pre-traffic hook,
-#             canary for the API, alarm-driven automatic rollback)
-#          -> live smoke test of the public API
-#          -> agent container image build (linux/arm64) + push to ECR.
+#             canary for the API, alarm-driven automatic rollback; api, ingest,
+#             scheduler and agent)
+#          -> live smoke test of the public API.
 # Runs on pushes to main that touch infrastructure or Lambda code, or manually.
 on:
   push:
@@ -146,6 +148,9 @@ jobs:
       SEC_CONTACT_EMAIL: ${{ secrets.SEC_CONTACT_EMAIL }}
       TF_VAR_account_id: ${{ secrets.AWS_ACCOUNT_ID }}
       TF_VAR_sec_contact_email: ${{ secrets.SEC_CONTACT_EMAIL }}
+      # SES identity of the (opt-in) analysis e-mails. Masked like every secret
+      # and already redacted from Terraform output (ALERT_EMAIL below).
+      TF_VAR_report_email: ${{ secrets.ALERT_EMAIL }}
       REDACT_SECRETS: >-
         --secret-env EXPECTED_AWS_ACCOUNT_ID --secret-env ALERT_EMAIL
         --secret-env BUDGET_ALERT_EMAIL --secret-env SEC_CONTACT_EMAIL
@@ -220,67 +225,12 @@ jobs:
           terraform init -lockfile=readonly
           -backend-config="bucket=financial-analyst-agent-tfstate-${EXPECTED_AWS_ACCOUNT_ID}"
 
-      # Takes the S3 native state lock (use_lockfile; no -lock=false). Publishes
-      # new Lambda versions but never moves the live aliases (ignore_changes).
-      - name: terraform apply
-        working-directory: infra/envs/dev
-        run: |
-          set -euo pipefail
-          redact="python3 ../../../scripts/redact_tf_output.py ${REDACT_SECRETS}"
-          raw="${RUNNER_TEMP}/apply-raw.txt"
-          status=0
-          terraform apply -auto-approve -no-color -input=false -lock-timeout=5m > "${raw}" 2>&1 || status=$?
-          echo "::group::terraform apply (redacted)"
-          ${redact} --strip-outputs < "${raw}"
-          echo "::endgroup::"
-          {
-            echo "### terraform apply (infra/envs/dev)"
-            echo '```'
-            ${redact} --strip-outputs --summary < "${raw}"
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
-          rm -f "${raw}"
-          if [ "${status}" -ne 0 ]; then
-            echo "::error::terraform apply failed (redacted output above)."
-          fi
-          exit "${status}"
-
-      # Uses the OIDC credentials (no profile in CI) and re-checks the account.
-      - name: CodeDeploy blue/green (live aliases)
-        run: python3 scripts/deploy_lambdas.py --timeout-seconds 720 --poll-seconds 15
-
-      # The API URL contains the API id: mask it before anything can print it.
-      - name: Live smoke test (GET /health, GET /companies)
-        working-directory: infra/envs/dev
-        run: |
-          set -euo pipefail
-          api="$(terraform output -raw api_endpoint)"
-          echo "::add-mask::${api}"
-          echo "::add-mask::${api#https://}"
-          [ -n "${api}" ] || { echo "::error::api_endpoint output is empty."; exit 1; }
-          body="${RUNNER_TEMP}/body.json"
-          fetch() { # $1 = path; prints the HTTP status, never the URL
-            curl -sS -o "${body}" -w '%{http_code}' --max-time 30 --retry 2 --retry-all-errors \
-              "${api}$1" 2>/dev/null || echo "000"
-          }
-          code="$(fetch /health)"
-          if [ "${code}" != "200" ] || [ "$(jq -r '.status' "${body}" 2>/dev/null)" != "ok" ]; then
-            echo "::error::GET /health failed (HTTP ${code})."
-            exit 1
-          fi
-          echo "GET /health: 200, status ok, release $(jq -r '.release // "n/a"' "${body}")"
-          code="$(fetch /companies)"
-          if [ "${code}" != "200" ] || ! jq -e '.companies | type == "array"' "${body}" > /dev/null 2>&1; then
-            echo "::error::GET /companies failed (HTTP ${code})."
-            exit 1
-          fi
-          echo "GET /companies: 200, $(jq '.companies | length' "${body}") companies"
-          echo "Live smoke test passed." >> "$GITHUB_STEP_SUMMARY"
-
       # ----------------------------------------------------------------------
-      # Agent container image (Phase 4). PR 1 seeds the repository after the
-      # apply that creates it; once the agent Lambda exists (PR 2), the build
-      # moves before `terraform apply`, which pins the pushed digest.
+      # Agent container image (Phase 4), built and pushed BEFORE terraform
+      # apply so the apply pins the agent Lambda to the immutable digest
+      # (<repo>@sha256:...) and publishes a new version only when the image
+      # really changed (a fully cached build reproduces the same digest).
+      # CodeDeploy then shifts agent:live behind the healthcheck hook.
       # The registry host contains the account id: masked before any use, and
       # only the (non-sensitive) tag and short digest are ever printed.
       # ----------------------------------------------------------------------
@@ -291,7 +241,7 @@ jobs:
           set -euo pipefail
           url="$(terraform output -raw agent_ecr_repository_url 2>/dev/null || true)"
           if [ -z "${url}" ] || [[ "${url}" != *.dkr.ecr.*.amazonaws.com/* ]]; then
-            echo "::notice::No agent ECR repository output; skipping the agent image."
+            echo "::notice::No agent ECR repository in the state yet; the apply uses <repo>:latest."
             echo "available=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -340,6 +290,7 @@ jobs:
           cache-from: type=gha,scope=agent-image
           cache-to: type=gha,mode=max,scope=agent-image
 
+      # AGENT_IMAGE_URI (<repo>@sha256:...) is masked and handed to the apply.
       - name: Agent image - record digest
         if: steps.agent_ecr.outputs.available == 'true'
         env:
@@ -350,6 +301,76 @@ jobs:
             echo "::error::The agent image push returned no valid digest."
             exit 1
           fi
-          echo "::add-mask::${AGENT_ECR_URL}@${DIGEST}"
+          uri="${AGENT_ECR_URL}@${DIGEST}"
+          echo "::add-mask::${uri}"
+          echo "AGENT_IMAGE_URI=${uri}" >> "$GITHUB_ENV"
           echo "Pushed agent image: tag ${AGENT_IMAGE_TAG}, digest ${DIGEST:0:19}..."
           echo "Agent image pushed (linux/arm64): tag \`${AGENT_IMAGE_TAG}\`, digest \`${DIGEST:0:19}...\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # Takes the S3 native state lock (use_lockfile; no -lock=false). Publishes
+      # new Lambda versions but never moves the live aliases (ignore_changes).
+      - name: terraform apply
+        working-directory: infra/envs/dev
+        run: |
+          set -euo pipefail
+          redact="python3 ../../../scripts/redact_tf_output.py ${REDACT_SECRETS}"
+          raw="${RUNNER_TEMP}/apply-raw.txt"
+          status=0
+          image_var=()
+          if [ -n "${AGENT_IMAGE_URI:-}" ]; then
+            image_var=(-var="agent_image_uri=${AGENT_IMAGE_URI}")
+          fi
+          terraform apply -auto-approve -no-color -input=false -lock-timeout=5m \
+            "${image_var[@]}" > "${raw}" 2>&1 || status=$?
+          echo "::group::terraform apply (redacted)"
+          ${redact} --strip-outputs < "${raw}"
+          echo "::endgroup::"
+          {
+            echo "### terraform apply (infra/envs/dev)"
+            echo '```'
+            ${redact} --strip-outputs --summary < "${raw}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          rm -f "${raw}"
+          if [ "${status}" -ne 0 ]; then
+            echo "::error::terraform apply failed (redacted output above)."
+          fi
+          exit "${status}"
+
+      # Uses the OIDC credentials (no profile in CI) and re-checks the account.
+      - name: CodeDeploy blue/green (live aliases)
+        run: python3 scripts/deploy_lambdas.py --timeout-seconds 720 --poll-seconds 15
+
+      # The API URL contains the API id: mask it before anything can print it.
+      - name: Live smoke test (GET /health, GET /companies, GET /agent/runs)
+        working-directory: infra/envs/dev
+        run: |
+          set -euo pipefail
+          api="$(terraform output -raw api_endpoint)"
+          echo "::add-mask::${api}"
+          echo "::add-mask::${api#https://}"
+          [ -n "${api}" ] || { echo "::error::api_endpoint output is empty."; exit 1; }
+          body="${RUNNER_TEMP}/body.json"
+          fetch() { # $1 = path; prints the HTTP status, never the URL
+            curl -sS -o "${body}" -w '%{http_code}' --max-time 30 --retry 2 --retry-all-errors \
+              "${api}$1" 2>/dev/null || echo "000"
+          }
+          code="$(fetch /health)"
+          if [ "${code}" != "200" ] || [ "$(jq -r '.status' "${body}" 2>/dev/null)" != "ok" ]; then
+            echo "::error::GET /health failed (HTTP ${code})."
+            exit 1
+          fi
+          echo "GET /health: 200, status ok, release $(jq -r '.release // "n/a"' "${body}")"
+          code="$(fetch /companies)"
+          if [ "${code}" != "200" ] || ! jq -e '.companies | type == "array"' "${body}" > /dev/null 2>&1; then
+            echo "::error::GET /companies failed (HTTP ${code})."
+            exit 1
+          fi
+          echo "GET /companies: 200, $(jq '.companies | length' "${body}") companies"
+          code="$(fetch /agent/runs)"
+          if [ "${code}" != "200" ] || ! jq -e '.runs | type == "array"' "${body}" > /dev/null 2>&1; then
+            echo "::error::GET /agent/runs failed (HTTP ${code})."
+            exit 1
+          fi
+          echo "GET /agent/runs: 200, $(jq '.runs | length' "${body}") recent AI agent runs"
+          echo "Live smoke test passed." >> "$GITHUB_STEP_SUMMARY"

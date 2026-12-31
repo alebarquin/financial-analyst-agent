@@ -158,11 +158,108 @@ export interface Filing {
   sec_url: string | null;
 }
 
-export interface AiAnalysisPlaceholder {
-  status: "coming_soon";
-  phase: number;
+export type Severity = "high" | "medium" | "low";
+export type Confidence = "high" | "medium" | "low";
+export type AnalystEffort = "low" | "medium" | "high";
+
+/** One red flag; `evidence` quotes a deterministic metric or the filing text. */
+export interface RedFlag {
   title: string;
+  severity: Severity;
+  detail: string;
+  evidence: string;
+  /** "metrics", "mda" or "risk_factors". */
+  filing_section: string | null;
+  filing_url: string | null;
+}
+
+/** The analyst memo (agent/schemas.py AnalysisOutput, after the grounding check). */
+export interface AnalystMemo {
   summary: string;
+  strengths: string[];
+  risks: string[];
+  red_flags: RedFlag[];
+  outlook: string;
+  confidence: Confidence;
+  confidence_rationale: string;
+}
+
+/** service.analysis_view: one completed analysis (no S3 keys or ARNs). */
+export interface AiAnalysis {
+  run_id: string;
+  status: "SUCCEEDED";
+  ticker: string;
+  company_name: string | null;
+  accession: string;
+  form: string | null;
+  filing_date: string | null;
+  period_end: string | null;
+  fiscal_year: number | null;
+  fiscal_period: string | null;
+  filing_url: string | null;
+  generated_at: string;
+  model_id: string;
+  /** Adaptive-thinking effort (Claude 5.x); null for models without it. */
+  effort: AnalystEffort | null;
+  llm_calls: number | null;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost_usd: number;
+  confidence: Confidence;
+  red_flag_count: number;
+  high_red_flag_count: number;
+  analysis: AnalystMemo;
+}
+
+/** GET /companies/{ticker}/analyses: up to 10, newest filing first. */
+export interface CompanyAnalysesResponse {
+  ticker: string;
+  latest: AiAnalysis | null;
+  analyses: AiAnalysis[];
+}
+
+/** POST /companies/{ticker}/analyze (admin JWT). */
+export interface TriggerAnalysisRequest {
+  accession?: string;
+  force?: boolean;
+  effort?: AnalystEffort;
+}
+
+/** 202 Accepted: the Step Functions execution started (never its ARN). */
+export interface TriggerAnalysisResponse {
+  execution_name: string;
+  status: "RUNNING";
+  ticker: string;
+  accession: string | null;
+  effort: AnalystEffort | null;
+  force: boolean;
+}
+
+export type AgentRunStatus = "SUCCEEDED" | "FAILED" | "SKIPPED";
+
+/** service.run_view: one AI agent run (90-day history). */
+export interface AgentRun {
+  run_id: string;
+  status: AgentRunStatus | string | null;
+  ticker: string | null;
+  form: string | null;
+  accession: string | null;
+  model_id: string | null;
+  effort: AnalystEffort | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  estimated_cost_usd: number | null;
+  started_at: string | null;
+  completed_at: string | null;
+  /** Redacted failure reason (FAILED runs). */
+  error: string | null;
+  /** Guardrail reason of SKIPPED runs, e.g. "already_analyzed". */
+  reason: string | null;
+}
+
+/** GET /agent/runs: up to 20, newest first. */
+export interface AgentRunsResponse {
+  runs: AgentRun[];
 }
 
 /** GET /companies/{ticker} */
@@ -176,7 +273,8 @@ export interface CompanyDetailResponse {
   annual: FinancialRow[];
   quarterly: FinancialRow[];
   filings: Filing[];
-  ai_analysis: AiAnalysisPlaceholder;
+  /** Latest completed analysis; null until the agent has analyzed a filing. */
+  ai_analysis: AiAnalysis | null;
 }
 
 /** GET /search/tickers?q= */
@@ -251,7 +349,7 @@ export interface StatusResponse {
   cost_mtd: CostMtd;
 }
 
-export type DeploymentService = "api" | "ingest" | "scheduler";
+export type DeploymentService = "api" | "ingest" | "scheduler" | "agent";
 
 /** CodeDeploy deployment status (Lambda compute platform). */
 export type DeploymentStatus =

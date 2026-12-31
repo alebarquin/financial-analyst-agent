@@ -3,8 +3,9 @@
 Routes (see infra/modules/api):
 
 * public:        GET /health, /companies, /companies/{ticker}, /search/tickers, /status,
-                 /deployments
-* JWT (Cognito): POST /companies, DELETE /companies/{ticker}
+                 /deployments, /companies/{ticker}/analyses, /agent/runs
+* JWT (Cognito): POST /companies, DELETE /companies/{ticker},
+                 POST /companies/{ticker}/analyze (starts the AI analyst)
 
 API Gateway enforces the JWT authorizer; the handler additionally refuses the
 write routes when the request carries no verified JWT claims (defense in depth
@@ -117,12 +118,28 @@ def _delete_company(deps, event, params):
     return 200, service.remove_company(deps, params["ticker"])
 
 
+def _list_analyses(deps, event, params):
+    return 200, service.list_analyses(deps, params["ticker"])
+
+
+def _analyze(deps, event, params):
+    _require_jwt(event)
+    return 202, service.start_analysis(deps, params["ticker"], _body(event))
+
+
+def _agent_runs(deps, event, params):
+    return 200, service.list_agent_runs(deps)
+
+
 ROUTES: list[tuple[str, re.Pattern[str], Handler]] = [
     ("GET", re.compile(r"^/health$"), _health),
     ("GET", re.compile(r"^/companies$"), _list_companies),
     ("POST", re.compile(r"^/companies$"), _post_company),
     ("GET", re.compile(r"^/companies/(?P<ticker>[^/]+)$"), _get_company),
     ("DELETE", re.compile(r"^/companies/(?P<ticker>[^/]+)$"), _delete_company),
+    ("GET", re.compile(r"^/companies/(?P<ticker>[^/]+)/analyses$"), _list_analyses),
+    ("POST", re.compile(r"^/companies/(?P<ticker>[^/]+)/analyze$"), _analyze),
+    ("GET", re.compile(r"^/agent/runs$"), _agent_runs),
     ("GET", re.compile(r"^/search/tickers$"), _search),
     ("GET", re.compile(r"^/status$"), _status),
     ("GET", re.compile(r"^/deployments$"), _deployments),
@@ -216,6 +233,8 @@ def build_api_deps() -> ApiDeps:
         project_prefix=env.get("PROJECT_PREFIX", f"{config.PROJECT}-"),
         codedeploy=boto3.client("codedeploy"),
         codedeploy_app=env.get("CODEDEPLOY_APP_NAME", ""),
+        sfn=boto3.client("stepfunctions") if env.get("ANALYST_STATE_MACHINE_ARN") else None,
+        analyst_state_machine_arn=env.get("ANALYST_STATE_MACHINE_ARN", ""),
     )
 
 

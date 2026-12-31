@@ -2,13 +2,17 @@ import { API_URL } from "./config";
 import type {
   AddCompanyRequest,
   AddCompanyResponse,
+  AgentRunsResponse,
   CompaniesResponse,
+  CompanyAnalysesResponse,
   CompanyDetailResponse,
   DeploymentsResponse,
   HealthResponse,
   RemoveCompanyResponse,
   StatusResponse,
   TickerSearchResponse,
+  TriggerAnalysisRequest,
+  TriggerAnalysisResponse,
 } from "./types";
 
 export class ApiRequestError extends Error {
@@ -86,4 +90,13 @@ export const api = {
     request<AddCompanyResponse>("/companies", { method: "POST", body, token }),
   removeCompany: (ticker: string, token: string) =>
     request<RemoveCompanyResponse>(`/companies/${enc(ticker)}`, { method: "DELETE", token }),
+  companyAnalyses: (ticker: string, signal?: AbortSignal) =>
+    request<CompanyAnalysesResponse>(`/companies/${enc(ticker)}/analyses`, { signal }),
+  triggerAnalysis: (ticker: string, token: string, opts: TriggerAnalysisRequest = {}) =>
+    request<TriggerAnalysisResponse>(`/companies/${enc(ticker)}/analyze`, {
+      method: "POST",
+      body: opts,
+      token,
+    }),
+  agentRuns: (signal?: AbortSignal) => request<AgentRunsResponse>("/agent/runs", { signal }),
 };
