@@ -11,9 +11,16 @@
 #                          |
 #                     RunAnalysis --error--> RecordFailure -> AnalysisFailed
 #                          |
+#                     NeedsReport? --kind transcript--> Completed
+#                          |
 #                     SendReport --error--> CompletedWithEmailWarning
 #                          |
 #                      Completed
+#
+# kind = "transcript" (TranscriptIngested rule, admin "Analyze now") runs the
+# earnings call graph in the same tasks; the guardrails (dedupe + the shared
+# daily caps) and the failure recording are identical. E-mail reports cover
+# filing memos only.
 #
 # Every task invokes the agent's live alias (the version CodeDeploy approved).
 # The agent receives the whole state as "request" (see
@@ -85,7 +92,20 @@ locals {
           JitterStrategy  = "FULL"
         }]
         Catch = [{ ErrorEquals = ["States.ALL"], ResultPath = "$.error", Next = "RecordFailure" }]
-        Next  = "SendReport"
+        Next  = "NeedsReport"
+      }
+
+      NeedsReport = {
+        Type    = "Choice"
+        Comment = "Earnings call reviews (kind transcript) have no e-mail report."
+        Choices = [{
+          And = [
+            { Variable = "$.kind", IsPresent = true },
+            { Variable = "$.kind", StringEquals = "transcript" },
+          ]
+          Next = "Completed"
+        }]
+        Default = "SendReport"
       }
 
       SendReport = {

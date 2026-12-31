@@ -29,6 +29,7 @@ import {
 import { useAsync, useNow } from "@/lib/hooks";
 import type { CompanyDetailResponse, FinancialRow } from "@/lib/types";
 import { AnalystMemoCard } from "./AnalystMemo";
+import { EarningsCallsCard } from "./EarningsCalls";
 import { useAuth } from "./AuthProvider";
 import {
   BankIncomeMixChart,
@@ -254,6 +255,8 @@ function CompanyBody({ data }: { data: CompanyDetailResponse }) {
           <LineItemsTable rows={rows} isBank={isBank} />
         </>
       )}
+
+      {company.ticker && <EarningsCallsCard ticker={company.ticker} />}
 
       <FilingsList filings={data.filings} />
     </>

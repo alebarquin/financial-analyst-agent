@@ -58,11 +58,12 @@ data "aws_iam_policy_document" "agent" {
   # the run log (AGENT_RUNS), the guardrail counters (GUARDRAIL#DAILY#...,
   # updated in one TransactWriteItems, which is authorized per item) and the
   # admin-panel dry-run results (DRY_RUN). The runtime config (CONFIG#AI) is
-  # read-only here: only the API Lambda writes it.
+  # read-only here: only the API Lambda writes it. DeleteItem removes stale
+  # GUIDANCE#<quarter>#<nn> items when a re-analysis yields fewer guidance items.
   statement {
     sid       = "WriteAgentItems"
     effect    = "Allow"
-    actions   = ["dynamodb:PutItem", "dynamodb:UpdateItem"]
+    actions   = ["dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"]
     resources = [var.table_arn]
 
     condition {
@@ -72,11 +73,12 @@ data "aws_iam_policy_document" "agent" {
     }
   }
 
+  # Filing HTML and the stored earnings call transcripts (read-only).
   statement {
     sid       = "ReadFilingDocuments"
     effect    = "Allow"
     actions   = ["s3:GetObject"]
-    resources = ["${var.bucket_arn}/raw/filings/*"]
+    resources = ["${var.bucket_arn}/raw/filings/*", "${var.bucket_arn}/raw/transcripts/*"]
   }
 
   statement {
@@ -96,7 +98,7 @@ data "aws_iam_policy_document" "agent" {
     condition {
       test     = "StringLike"
       variable = "s3:prefix"
-      values   = ["raw/filings/*", "analyses/*"]
+      values   = ["raw/filings/*", "raw/transcripts/*", "analyses/*"]
     }
   }
 

@@ -10,6 +10,10 @@ Invocation payloads (``event``):
 * ``{"action": "reingest_company", "ticker": "XYZ"}``: re-enqueue every filing of
   a watchlist company in the backfill window, even if already ingested (e.g.
   after changing the tag-equivalence table). Ingest is idempotent.
+* ``{"action": "plan_transcripts"}``: only the earnings-call transcript planning
+  step (also runs at the end of every ``run``): computes the wanted (company,
+  fiscal quarter) transcripts from the filing index, claims them and enqueues at
+  most today's remaining Alpha Vantage budget to the transcripts queue.
 * ``{"action": "healthcheck"}``: validates the configuration and returns
   ``{"action": "healthcheck", "ok": True, "status": "ok"}`` without any SEC,
   SQS or DynamoDB call (CodeDeploy pre-traffic smoke test of a new version).
@@ -31,6 +35,7 @@ from typing import Any
 
 from financial_analyst import config
 from financial_analyst.ingest import filings as fl
+from financial_analyst.ingest import transcripts as tr
 from financial_analyst.ingest.runtime import Deps, Settings, build_deps
 from financial_analyst.ingest.store import now_iso
 from financial_analyst.ingest.tickers import (
@@ -39,6 +44,7 @@ from financial_analyst.ingest.tickers import (
     normalize_ticker,
     resolve_ticker,
 )
+from financial_analyst.ingest.transcript_store import TranscriptStore
 
 log = logging.getLogger(__name__)
 
@@ -143,12 +149,127 @@ def run_daily(deps: Deps, today: date | None = None) -> dict[str, Any]:
         "enqueued": sum(r["enqueued"] for r in results),
         "results": results,
         "failed": failed,
+        # Best effort: transcript planning never fails (or delays) the filings run.
+        "transcripts": plan_transcripts_safely(deps, today, companies),
     }
-    log.info("daily run finished", extra={k: v for k, v in summary.items() if k != "results"})
+    log.info(
+        "daily run finished",
+        extra={k: v for k, v in summary.items() if k not in ("results", "transcripts")},
+    )
     if failed:
         # Fail the invocation (CloudWatch Errors alarm) after every company was tried.
         raise RuntimeError(f"scheduler failed for: {', '.join(map(str, failed))}")
     return summary
+
+
+# ---------------------------------------------------------------------------
+# Earnings call transcripts: planning
+# ---------------------------------------------------------------------------
+def plan_transcripts(
+    deps: Deps, today: date | None = None, companies: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    """Claim and enqueue today's transcript requests, highest priority first.
+
+    The number of messages is bounded by today's remaining budget (cap minus the
+    requests already counted minus the claims queued today), so the queue never
+    holds more work than the worker may do today. Throttled days enqueue nothing.
+    """
+    settings = deps.settings
+    if not settings.transcripts_enabled:
+        return {"enabled": False}
+    today = today or _today()
+    store = TranscriptStore(deps.store.table)
+    cap = tr.clamp_daily_cap(settings.av_daily_cap)
+    budget = store.budget(today)
+    used = int(budget.get("count") or 0)
+    rate_limited = bool(budget.get("rate_limited"))
+    counts = dict.fromkeys(tr.STATUSES, 0)
+    wanted: list[tr.Wanted] = []
+    queued_today, failed = 0, []
+    for company in companies if companies is not None else deps.store.list_watchlist():
+        try:
+            cik = fl.normalize_cik(company["cik"])
+            ticker = str(company.get("ticker") or "").upper()
+            if not tr.TICKER_RE.match(ticker):
+                continue
+            items = store.list(cik)
+            for item in items.values():
+                status = item.get("status")
+                if status in counts:
+                    counts[status] += 1
+                if status == tr.QUEUED and str(item.get("queued_at") or "")[:10] == str(today):
+                    queued_today += 1
+            wanted.extend(
+                tr.plan_company(
+                    cik,
+                    ticker,
+                    deps.store.list_filings(cik),
+                    items,
+                    today,
+                    backfill_quarters=settings.transcript_backfill_quarters,
+                    max_attempts=settings.transcript_max_attempts,
+                    new_quarter_max_age_days=settings.transcript_new_quarter_max_age_days,
+                )
+            )
+        except Exception:
+            log.exception("transcript planning failed", extra={"ticker": company.get("ticker")})
+            failed.append(company.get("ticker") or company.get("cik"))
+    limit = 0 if rate_limited else max(0, cap - used - queued_today)
+    enqueued: list[dict[str, Any]] = []
+    for item in tr.prioritize(wanted, limit):
+        if not store.claim(item, today, settings.transcript_max_attempts):
+            continue
+        message = tr.TranscriptMessage.from_wanted(item)
+        try:
+            deps.sqs.send_message(
+                QueueUrl=settings.transcripts_queue_url, MessageBody=message.to_json()
+            )
+        except Exception:
+            log.exception("transcript enqueue failed", extra={"ticker": item.ticker})
+            store.release(item.cik, item.quarter, "enqueue failed")
+            failed.append(item.ticker)
+            break
+        enqueued.append({"ticker": item.ticker, "quarter": item.quarter, "priority": item.priority})
+    summary = {
+        "enabled": True,
+        "day": today.isoformat(),
+        "daily_cap": cap,
+        "requests_used": used,
+        "queued_today_before": queued_today,
+        "rate_limited": rate_limited,
+        "wanted": len(wanted),
+        "new_quarter_wanted": sum(1 for w in wanted if w.priority == 0),
+        "enqueued": len(enqueued),
+        "enqueued_items": enqueued,
+        "failed": failed,
+    }
+    store.put_status(
+        {
+            "last_plan_at": now_iso(),
+            "last_plan_day": today.isoformat(),
+            "last_plan_enqueued": len(enqueued),
+            "last_plan_wanted": len(wanted),
+            "last_plan_new_quarter": summary["new_quarter_wanted"],
+            "last_plan_rate_limited": rate_limited,
+            "last_plan_counts": counts,
+            "last_plan_failed": len(failed),
+        }
+    )
+    log.info(
+        "transcript planning finished",
+        extra={k: v for k, v in summary.items() if k != "enqueued_items"},
+    )
+    return summary
+
+
+def plan_transcripts_safely(
+    deps: Deps, today: date | None, companies: list[dict[str, Any]] | None = None
+) -> dict[str, Any]:
+    try:
+        return plan_transcripts(deps, today, companies)
+    except Exception as exc:
+        log.exception("transcript planning step failed")
+        return {"enabled": deps.settings.transcripts_enabled, "error": type(exc).__name__}
 
 
 def add_company(
@@ -251,6 +372,8 @@ def handle(event: Any, deps: Deps | None, today: date | None = None) -> dict[str
         raise ValueError("dependencies are required for this action")
     if action == "run":
         return run_daily(deps, today)
+    if action == "plan_transcripts":
+        return {"action": action, "ok": True, **plan_transcripts(deps, today)}
     actions = {"add_company": add_company, "reingest_company": reingest_company}
     if action in actions:
         try:

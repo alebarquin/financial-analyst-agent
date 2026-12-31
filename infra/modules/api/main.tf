@@ -24,6 +24,10 @@ locals {
     "GET /companies/{ticker}/analyses" = false
     "GET /agent/runs"                  = false
     "POST /companies/{ticker}/analyze" = true
+    # Earnings call transcripts: public reads (AI analysis + short quotes only)
+    "GET /companies/{ticker}/transcripts"           = false
+    "GET /companies/{ticker}/transcripts/{quarter}" = false
+    "GET /companies/{ticker}/guidance"              = false
     # Admin panel: runtime AI config, model tests, dry runs, run traces
     # (verbatim the /admin/ai/* routes of src/financial_analyst/api/handler.py).
     "GET /admin/ai/config"               = true
@@ -33,6 +37,7 @@ locals {
     "POST /admin/ai/dry-run"             = true
     "GET /admin/ai/dry-run/{dry_run_id}" = true
     "GET /admin/ai/runs/{run_id}"        = true
+    "POST /admin/ai/transcripts/analyze" = true
   }
 }
 
@@ -222,6 +227,10 @@ resource "aws_lambda_function" "api" {
       BUDGET_LIMIT_USD                 = tostring(var.budget_limit_usd)
       MAX_ANALYSES_PER_DAY             = tostring(var.max_analyses_per_day)
       MAX_ANALYSES_PER_COMPANY_PER_DAY = tostring(var.max_analyses_per_company_per_day)
+      # Earnings call transcripts (GET /status: queue depth and the daily cap).
+      TRANSCRIPTS_QUEUE_URL = var.transcripts_queue_url
+      TRANSCRIPTS_DLQ_URL   = var.transcripts_dlq_url
+      AV_DAILY_REQUEST_CAP  = tostring(var.av_daily_request_cap)
     }
   }
 

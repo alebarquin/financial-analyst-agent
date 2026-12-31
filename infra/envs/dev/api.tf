@@ -45,4 +45,11 @@ module "api" {
   budget_limit_usd                 = var.budget_limit_usd
   max_analyses_per_day             = var.agent_max_analyses_per_day
   max_analyses_per_company_per_day = var.agent_max_analyses_per_company_per_day
+
+  # Earnings call transcripts: queue depths and the daily cap on GET /status.
+  transcripts_queue_url = module.ingestion.transcripts_queue_url
+  transcripts_queue_arn = module.ingestion.transcripts_queue_arn
+  transcripts_dlq_url   = module.ingestion.transcripts_dlq_url
+  transcripts_dlq_arn   = module.ingestion.transcripts_dlq_arn
+  av_daily_request_cap  = module.ingestion.av_daily_request_cap
 }

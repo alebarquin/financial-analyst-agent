@@ -12,6 +12,8 @@ group). API Gateway enforces the JWT authorizer on the routes as well.
                                       returns 202 at once (HTTP APIs time out at 30 s)
 * ``GET  /admin/ai/dry-run/{id}``     poll the ``DRY_RUN`` item the agent writes
 * ``GET  /admin/ai/runs/{run_id}``    one run with its per-node trace
+* ``POST /admin/ai/transcripts/analyze`` start the analyst workflow on a stored
+                                      earnings call (``kind = transcript``)
 
 Responses never contain ARNs, account ids, table or function names.
 """
@@ -53,16 +55,20 @@ from financial_analyst.api.service import (
     _now,
     _parse_iso,
     _plain,
+    execution_name,
     find_watchlist_company,
     run_view,
     trace_view,
 )
+from financial_analyst.ingest import transcripts as tr
+from financial_analyst.ingest.store import company_pk
 from financial_analyst.redact import redact
 
 log = logging.getLogger(__name__)
 
 ADMIN_GROUP = "admin"
-ADMIN_MAX_BODY_BYTES = 32_768  # three 4,000-character prompts + JSON escaping
+# Five 4,000-character prompts (three filing + two transcript LLM nodes) + JSON.
+ADMIN_MAX_BODY_BYTES = 32_768
 TEST_MODEL_MAX_TOKENS = 16
 TEST_MODEL_PROMPT = "Reply OK"
 RECENT_RUNS_LIMIT = 20
@@ -204,7 +210,9 @@ def get_config(deps: ApiDeps) -> dict[str, Any]:
         "spend": ai_spend(deps, recent, _now()),
         "recent_runs": recent,
         "graph": graph_spec.graph_structure(),
+        "transcript_graph": graph_spec.transcript_graph_structure(),
         "dry_run_available": bool(deps.agent_function_arn),
+        "transcript_analysis_available": bool(deps.sfn and deps.analyst_state_machine_arn),
     }
 
 
@@ -480,3 +488,60 @@ def get_run(deps: ApiDeps, run_id: str) -> dict[str, Any]:
             break
         kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
     raise ApiError(404, "run not found")
+
+
+# ---------------------------------------------------------------------------
+# Earnings call analysis (admin "Analyze now")
+# ---------------------------------------------------------------------------
+QUARTER_RE = re.compile(r"^\d{4}Q[1-4]$")
+
+
+def start_transcript_analysis(deps: ApiDeps, body: Any, actor: str) -> dict[str, Any]:
+    """``POST /admin/ai/transcripts/analyze`` ``{"ticker", "quarter", "force"?}``: 202.
+
+    Starts the analyst state machine with ``kind = transcript``; the guardrails
+    (dedupe, shared daily caps) run inside the workflow. Never returns the ARN.
+    """
+    body = _object(body)
+    unknown = sorted(set(body) - {"ticker", "quarter", "force"})
+    if unknown:
+        raise ApiError(400, f"unknown field(s): {', '.join(unknown)}")
+    quarter = str(body.get("quarter") or "").strip().upper()
+    if not QUARTER_RE.match(quarter):
+        raise ApiError(400, "quarter must be a fiscal quarter like 2026Q4")
+    force = body.get("force", False)
+    if not isinstance(force, bool):
+        raise ApiError(400, "force must be true or false")
+    company = find_watchlist_company(deps, body.get("ticker"))
+    item = deps.store.table.get_item(
+        Key={"PK": company_pk(company["cik"]), "SK": tr.transcript_sk(quarter)}
+    ).get("Item")
+    if not item or item.get("status") != tr.STORED:
+        raise ApiError(404, f"no stored earnings call transcript for {quarter}")
+    if deps.sfn is None or not deps.analyst_state_machine_arn:
+        raise ApiError(503, "the AI analyst is not configured")
+    ticker = str(company.get("ticker"))
+    name = execution_name(ticker, _now())
+    payload = {
+        "kind": "transcript",
+        "ticker": ticker,
+        "quarter": quarter,
+        "force": force,
+        "source": "admin",
+    }
+    try:
+        deps.sfn.start_execution(
+            stateMachineArn=deps.analyst_state_machine_arn, name=name, input=json.dumps(payload)
+        )
+    except Exception as exc:
+        log.warning("could not start a transcript analysis", extra={"error": redact(str(exc), 300)})
+        raise ApiError(502, "could not start the analysis, try again later") from exc
+    log.info("transcript analysis started", extra={"ticker": ticker, "quarter": quarter})
+    return {
+        "execution_name": name,
+        "status": "RUNNING",
+        "kind": "transcript",
+        "ticker": ticker,
+        "quarter": quarter,
+        "force": force,
+    }

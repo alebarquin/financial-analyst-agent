@@ -1,5 +1,10 @@
 import { API_URL } from "./config";
 import type {
+  AnalyzeTranscriptRequest,
+  AnalyzeTranscriptResponse,
+  CompanyGuidanceResponse,
+  CompanyTranscriptResponse,
+  CompanyTranscriptsResponse,
   AddCompanyRequest,
   AdminConfigResponse,
   AdminRunResponse,
@@ -115,6 +120,12 @@ export const api = {
       token,
     }),
   agentRuns: (signal?: AbortSignal) => request<AgentRunsResponse>("/agent/runs", { signal }),
+  companyTranscripts: (ticker: string, signal?: AbortSignal) =>
+    request<CompanyTranscriptsResponse>(`/companies/${enc(ticker)}/transcripts`, { signal }),
+  companyTranscript: (ticker: string, quarter: string, signal?: AbortSignal) =>
+    request<CompanyTranscriptResponse>(`/companies/${enc(ticker)}/transcripts/${enc(quarter)}`, { signal }),
+  companyGuidance: (ticker: string, signal?: AbortSignal) =>
+    request<CompanyGuidanceResponse>(`/companies/${enc(ticker)}/guidance`, { signal }),
 };
 
 /** Admin panel: every call needs an ID token of a Cognito "admin" group member. */
@@ -133,4 +144,6 @@ export const adminApi = {
     request<DryRunView>(`/admin/ai/dry-run/${enc(dryRunId)}`, { token, signal }),
   run: (runId: string, token: string, signal?: AbortSignal) =>
     request<AdminRunResponse>(`/admin/ai/runs/${enc(runId)}`, { token, signal }),
+  analyzeTranscript: (body: AnalyzeTranscriptRequest, token: string) =>
+    request<AnalyzeTranscriptResponse>("/admin/ai/transcripts/analyze", { method: "POST", body, token }),
 };

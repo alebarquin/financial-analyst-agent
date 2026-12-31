@@ -46,3 +46,45 @@ resource "aws_cloudwatch_event_target" "analyst" {
     maximum_event_age_in_seconds = 3600
   }
 }
+
+###############################################################################
+# Earnings calls: the ingest Lambda emits TranscriptIngested only for a NEW
+# transcript of a company's latest stored quarter (backfilled older quarters
+# are analyzed on demand from /admin). Same state machine, kind = transcript.
+###############################################################################
+resource "aws_cloudwatch_event_rule" "transcript_ingested" {
+  name           = "${var.project}-transcript-ingested"
+  description    = "New earnings call transcript stored by the ingest Lambda -> AI analyst state machine (kind transcript)."
+  event_bus_name = aws_cloudwatch_event_bus.events.name
+
+  event_pattern = jsonencode({
+    source        = ["${var.project}.ingest"]
+    "detail-type" = ["TranscriptIngested"]
+    detail = {
+      kind = ["transcript"]
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "transcript_analyst" {
+  rule           = aws_cloudwatch_event_rule.transcript_ingested.name
+  event_bus_name = aws_cloudwatch_event_bus.events.name
+  target_id      = "analyst-state-machine-transcripts"
+  arn            = aws_sfn_state_machine.analyst.arn
+  role_arn       = aws_iam_role.events.arn
+
+  input_transformer {
+    input_paths = {
+      ticker  = "$.detail.ticker"
+      quarter = "$.detail.quarter"
+    }
+    input_template = <<-EOT
+      {"kind": "transcript", "ticker": <ticker>, "quarter": <quarter>, "force": false, "source": "eventbridge"}
+    EOT
+  }
+
+  retry_policy {
+    maximum_retry_attempts       = 4
+    maximum_event_age_in_seconds = 3600
+  }
+}

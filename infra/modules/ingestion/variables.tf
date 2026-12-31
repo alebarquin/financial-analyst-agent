@@ -196,3 +196,69 @@ variable "event_max_filing_age_days" {
   type        = number
   default     = 30
 }
+
+###############################################################################
+# Earnings call transcripts (Alpha Vantage EARNINGS_CALL_TRANSCRIPT)
+###############################################################################
+variable "transcripts_enabled" {
+  description = "Plan and fetch earnings call transcripts (scheduler planning + the transcripts event source mapping)."
+  type        = bool
+  default     = true
+}
+
+variable "av_daily_request_cap" {
+  description = "Hard cap of Alpha Vantage requests per UTC day (free tier: 25; never above 20)."
+  type        = number
+  default     = 20
+
+  validation {
+    condition     = var.av_daily_request_cap >= 0 && var.av_daily_request_cap <= 20 && floor(var.av_daily_request_cap) == var.av_daily_request_cap
+    error_message = "av_daily_request_cap must be an integer between 0 and 20."
+  }
+}
+
+variable "av_min_interval_ms" {
+  description = "Minimum spacing of Alpha Vantage requests across all workers (ms)."
+  type        = number
+  default     = 1100
+
+  validation {
+    condition     = var.av_min_interval_ms >= 1000
+    error_message = "av_min_interval_ms must be at least 1000 (about 1 request per second)."
+  }
+}
+
+variable "transcript_backfill_quarters" {
+  description = "Latest fiscal quarters per company to backfill (from the filing index)."
+  type        = number
+  default     = 8
+}
+
+variable "transcript_max_attempts" {
+  description = "Requests per quarter that found no transcript (or failed) before giving up (UNAVAILABLE)."
+  type        = number
+  default     = 3
+}
+
+variable "transcripts_max_receive_count" {
+  description = "Receives before a transcript message moves to its DLQ."
+  type        = number
+  default     = 3
+}
+
+variable "transcripts_batch_size" {
+  description = "Transcript messages per ingest invocation."
+  type        = number
+  default     = 5
+}
+
+variable "secret_recovery_window_days" {
+  description = "Secrets Manager recovery window when the Alpha Vantage secret is deleted (7-30 days, or 0 to delete immediately)."
+  type        = number
+  default     = 7
+
+  validation {
+    condition     = var.secret_recovery_window_days == 0 || (var.secret_recovery_window_days >= 7 && var.secret_recovery_window_days <= 30)
+    error_message = "secret_recovery_window_days must be 0 or between 7 and 30."
+  }
+}

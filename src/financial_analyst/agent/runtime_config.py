@@ -157,7 +157,7 @@ class RuntimeAIConfig:
 
     def node_prompt(self, node: str) -> str:
         prompt = self.override(node).system_prompt
-        return prompt if prompt else graph_spec.DEFAULT_PROMPTS.get(node, "")
+        return prompt if prompt else graph_spec.ALL_DEFAULT_PROMPTS.get(node, "")
 
     def with_run_overrides(self, model_id: str | None, effort: str | None) -> RuntimeAIConfig:
         """Per-run overrides (Step Functions input) on the default model / effort."""
@@ -304,9 +304,10 @@ def _node_overrides(errors: list[str], value: Any) -> dict[str, NodeConfigOverri
     out: dict[str, NodeConfigOverride] = {}
     for node, raw in value.items():
         prefix = f"node_overrides.{node}"
-        if node not in graph_spec.LLM_NODES:
+        if node not in graph_spec.ALL_LLM_NODES:
             errors.append(
-                f"{prefix}: only LLM nodes can be overridden ({', '.join(graph_spec.LLM_NODES)})"
+                f"{prefix}: only LLM nodes can be overridden "
+                f"({', '.join(graph_spec.ALL_LLM_NODES)})"
             )
             continue
         if raw is None:
@@ -385,7 +386,7 @@ def _flatten(config: RuntimeAIConfig) -> dict[str, Any]:
     }
     for node in graph_spec.OPTIONAL_NODES:
         flat[f"enabled_nodes.{node}"] = data["enabled_nodes"][node]
-    for node in graph_spec.LLM_NODES:
+    for node in graph_spec.ALL_LLM_NODES:
         override = config.override(node)
         for name in OVERRIDE_FIELDS:
             flat[f"node_overrides.{node}.{name}"] = getattr(override, name)

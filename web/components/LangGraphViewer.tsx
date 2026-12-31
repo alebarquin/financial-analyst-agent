@@ -186,7 +186,11 @@ export function LangGraphViewer(props: Props) {
         </div>
 
         <div className="graph-canvas card">
-          <svg viewBox={`0 0 ${W} ${height}`} role="group" aria-label="Analyst LangGraph">
+          <svg
+            viewBox={`0 0 ${W} ${height}`}
+            role="group"
+            aria-label={graph.kind === "transcript" ? "Earnings call LangGraph" : "Analyst LangGraph"}
+          >
             <defs>
               <marker id="lg-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
                 <path d="M 0 0 L 10 5 L 0 10 z" fill="rgba(139,147,179,0.75)" />
@@ -304,16 +308,18 @@ function ToolLoop({
   draft: EditableAIConfig;
   highlight: TraceHighlight | null;
 }) {
-  const b = boxes[graph.tool_loop.node];
+  const loop = graph.tool_loop;
+  if (!loop) return null; // the earnings call graph has no tool loop
+  const b = boxes[loop.node];
   if (!b) return null;
   const x = b.x;
   const y1 = b.y + 10;
   const y2 = b.y + b.h - 10;
-  const calls = highlight?.entries[graph.tool_loop.node]?.tool_calls.length ?? null;
+  const calls = highlight?.entries[loop.node]?.tool_calls.length ?? null;
   const hot = calls !== null && calls > 0;
   return (
     <g className={`lg-edge lg-edge-cond${hot ? " lg-edge-hot" : ""}`}>
-      <title>{`Tool loop: ${graph.tool_loop.tools.join(", ")}`}</title>
+      <title>{`Tool loop: ${loop.tools.join(", ")}`}</title>
       <path d={`M ${x} ${y1} C ${x - 56} ${y1 - 18}, ${x - 56} ${y2 + 18}, ${x + 2} ${y2}`} fill="none" markerEnd={hot ? "url(#lg-arrow-hot)" : "url(#lg-arrow)"} />
       <text x={x - 50} y={b.y + b.h / 2 - 2} textAnchor="end" className="lg-edge-label">
         tools
@@ -475,7 +481,7 @@ function NodeInspector({
         </div>
       )}
 
-      {node.id === graph.tool_loop.node && (
+      {graph.tool_loop && node.id === graph.tool_loop.node && (
         <p className="muted" style={{ fontSize: "0.8rem", margin: "0 0 0.8rem" }}>
           <Hammer size={13} style={{ verticalAlign: "-2px" }} /> Tools: {graph.tool_loop.tools.join(", ")} · at most{" "}
           {draft.max_tool_iterations} rounds.

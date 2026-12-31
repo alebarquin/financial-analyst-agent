@@ -4,6 +4,10 @@ A serverless **financial analyst agent** on AWS. Every day it checks **SEC EDGAR
 10-K / 10-Q filings of a watchlist, stores the XBRL financial data and the filing document,
 and then an LLM agent (LangGraph + Amazon Bedrock, orchestrated by Step Functions) computes
 ratios, compares periods, flags red flags, reads MD&A / risk factors and emails a report.
+It also fetches **earnings call transcripts** (Alpha Vantage) within a hard daily request
+budget and reviews each call **guidance first** (structured guidance per metric and period,
+verified against the call and compared with the prior call in Python), then tone, themes,
+analyst concerns, changes vs the prior call and consistency with the reported numbers.
 
 This is a public DevOps / platform-engineering portfolio project. It is built
 **Terraform-first** and costs close to **$0/month**. It covers Lambda, API Gateway,
@@ -14,7 +18,9 @@ GitHub Actions with OIDC, and LangGraph / LangChain.
 > automatic CD with CodeDeploy blue/green / canary and automatic rollback, and the
 > **Phase 4 AI analyst agent** (Step Functions + LangGraph on Bedrock, Amazon Nova Micro by
 > default) with its **admin panel** (`/admin`: runtime model / prompt / node config with
-> versions, audit log, rollback and dry runs) are implemented. Everything else is **planned**.
+> versions, audit log, rollback and dry runs) and the **earnings call transcripts** pipeline
+> (ingestion, AI review, dashboard; see [Earnings call transcripts](#earnings-call-transcripts))
+> are implemented. Everything else is **planned**.
 
 ## Architecture
 
@@ -28,12 +34,15 @@ flowchart LR
     end
 
     SEC[("SEC EDGAR<br/>data.sec.gov / www.sec.gov")]
+    AV[("Alpha Vantage<br/>EARNINGS_CALL_TRANSCRIPT<br/>≤ 20 req/day")]
 
     subgraph AWS["AWS account (us-east-1)"]
         EB["EventBridge Scheduler<br/>daily 06:30 ET"]
         SCH["Lambda: scheduler<br/>(run / add_company /<br/>reingest_company)"]
         Q["SQS: filings"]
         DLQ["SQS: filings-dlq"]
+        TQ["SQS: transcripts<br/>(+ transcripts-dlq)"]
+        SM[("Secrets Manager<br/>Alpha Vantage key")]
         ING["Lambda: ingest<br/>(max concurrency 2,<br/>partial batch failures)"]
         DDB[("DynamoDB (single table)<br/>watchlist, cursor,<br/>filing index, financials")]
         S3[("S3 data bucket<br/>raw filings, companyfacts,<br/>normalized JSON")]
@@ -41,7 +50,7 @@ flowchart LR
         SNS["SNS: alerts<br/>(e-mail)"]
         TF[("S3<br/>Terraform state")]
 
-        BUS["EventBridge bus<br/>FilingIngested"]
+        BUS["EventBridge bus<br/>FilingIngested /<br/>TranscriptIngested"]
         SFN["Step Functions Standard<br/>analyst workflow"]
         AGT["Lambda: agent<br/>(container, LangGraph)"]
         BR["Bedrock<br/>Nova Micro (default)<br/>+ 5 allowlisted models"]
@@ -59,11 +68,16 @@ flowchart LR
     ING --> S3
     ING --> DDB
     DLQ -- "visible > 0" --> CW
+    SCH -- "wanted calls (≤ budget)" --> TQ
+    TQ -- "2nd ESM, batch 5" --> ING
+    SM -- "GetSecretValue (ingest only)" --> ING
+    ING -- "1 req/s, budget first" --> AV
+    TQ -. "DLQ visible > 0" .-> CW
     CW --> SNS
     GH -- "terraform plan" --> TF
 
     API -- "add_company" --> SCH
-    ING -- "new 10-K / 10-Q" --> BUS
+    ING -- "new 10-K / 10-Q,<br/>new latest call" --> BUS
     BUS --> SFN
     API -- "POST /analyze (JWT)" --> SFN
     API -- "admin: dry run (async)" --> AGT
@@ -83,7 +97,7 @@ flowchart LR
 | 3 | Agent: Step Functions + LangGraph on Bedrock: ratios, period comparison, red flags, MD&A / risk factors, SES report | **Done** (see [Phase 4: AI Analyst Agent](#phase-4-ai-analyst-agent)) |
 | 4 | Quality and supply chain: wider pytest coverage, Trivy (IaC + dependencies), packaging of Lambda artifacts | **In progress**: Trivy gate on the agent container image |
 | 5 | Delivery: CodeDeploy canary / blue-green for Lambda aliases with CloudWatch-alarm rollback, gated apply from GitHub Actions | **Done** (see [CI/CD](#cicd-githubworkflows)) |
-| 6 | Observability and secrets: OpenTelemetry → CloudWatch / X-Ray, dashboards and alarms, Secrets Manager / SSM | Planned |
+| 6 | Observability and secrets: OpenTelemetry → CloudWatch / X-Ray, dashboards and alarms, Secrets Manager / SSM | Planned (Secrets Manager already holds the Alpha Vantage key) |
 | 7 | AI operations: on-call triage agent, plus a Claude Agent SDK remediation agent that opens PRs | Planned |
 
 ## Repository layout
@@ -97,19 +111,24 @@ infra/
     github-oidc-roles/  # GitHub OIDC deploy / plan roles, workload permissions boundary
     data-store/         # S3 data bucket + DynamoDB single table
     alerts/             # SNS alert topic + e-mail subscription
-    ingestion/          # SQS + DLQ, scheduler / ingest Lambdas, IAM, schedule, alarms
+    ingestion/          # SQS + DLQ (filings, transcripts), scheduler / ingest Lambdas, Alpha Vantage
+                        #   secret (container only), IAM, schedule, alarms
     api/                # Dashboard HTTP API: Cognito, API Gateway (HTTP API), API Lambda
     codedeploy/         # CodeDeploy app + deployment groups, pre-traffic hook Lambda, service role
     ecr/                # Private ECR repository (scan on push, lifecycle: 5 tagged, untagged 1 day)
     agent/              # AI analyst: container Lambda, Step Functions, EventBridge bus/rule, SES, IAM
 src/financial_analyst/
   config.py             # SEC endpoints, User-Agent, defaults
-  ingest/               # sec_client, filings, xbrl (normalization), store, scheduler, worker
-  api/                  # dashboard API: service (views, ratios, caches), admin (/admin/ai/*), handler (routing)
+  ingest/               # sec_client, filings, xbrl (normalization), store, scheduler, worker;
+                        #   transcripts (quarter mapping, parsing, planning), alphavantage (client +
+                        #   Secrets Manager key), transcript_store (claims, daily budget), transcript_worker
+  api/                  # dashboard API: service (views, ratios, caches), admin (/admin/ai/*), handler (routing),
+                        #   transcripts (earnings call views: AI analysis + short quotes, /status block)
   deploy/hook.py        # CodeDeploy BeforeAllowTraffic smoke-test hook
   redact.py             # strips account ids / ARN prefixes / e-mails from user-facing text
   agent/                # AI analyst: metrics, filing text, LangGraph/Bedrock graph, guardrails, handler,
-                        #   catalog (model allowlist), graph_spec (topology), runtime_config (versioned config)
+                        #   catalog (model allowlist), graph_spec (topology), runtime_config (versioned config),
+                        #   transcript_graph (earnings call map-reduce graph)
 scripts/
   resolve_ciks.py       # ticker -> CIK from SEC company_tickers.json (watchlist seed)
   inspect_ingestion.py  # read-only end-to-end check (DynamoDB / S3 / SQS)
@@ -391,6 +410,10 @@ Known gaps (nulls that are correct for the source data):
 | Filing index | `COMPANY#<cik10>` | `FILING#<filingDate>#<accession>` | scheduler (`QUEUED`), ingest (`INGESTED` / `NO_FINANCIAL_FACTS`, row counts, S3 prefix) |
 | Normalized financials | `COMPANY#<cik10>` | `FIN#<ANNUAL\|QUARTERLY\|YTD>#<periodEnd>#<accession>` | ingest |
 | API cache (month-to-date cost) | `SYSTEM` | `COST_MTD` | dashboard API |
+| Earnings call transcript (metadata, status) | `COMPANY#<cik10>` | `TRANSCRIPT#<YYYYQn>` | scheduler (claim), ingest (fetch outcome, metadata) |
+| Earnings call analysis | `COMPANY#<cik10>` | `TRANSCRIPT_ANALYSIS#<YYYYQn>` | agent |
+| Alpha Vantage daily request counter | `SYSTEM` | `AV_BUDGET#<YYYY-MM-DD>` | ingest (30-day TTL) |
+| Transcript planning / fetch status | `SYSTEM` | `TRANSCRIPTS#STATUS` | scheduler, ingest |
 
 Financial rows are stored **as reported**: one row per (filing, period). A period that appears
 in several filings (original + comparatives, restatements) has several rows. Readers
@@ -415,6 +438,7 @@ raw/filings/cik=<cik10>/accession=<acc>/companyfacts-filing.json   # facts with 
 raw/filings/cik=<cik10>/accession=<acc>/primary/<primaryDocument>  # e.g. aapl-20240928.htm
 raw/companyfacts/cik=<cik10>/<YYYY-MM-DD>.json.gz                  # full daily snapshot (cache)
 normalized/cik=<cik10>/accession=<acc>/financials.json             # the normalized rows
+raw/transcripts/cik=<cik10>/quarter=<YYYYQn>/transcript.json       # raw Alpha Vantage body (private)
 ```
 
 Lifecycle rules: noncurrent versions expire after 30 days, expired delete markers and
@@ -600,12 +624,15 @@ uses e-mail usernames and a 12+ character password policy. Users can opt in to T
 | `GET /companies` | public | Enabled watchlist sorted by ticker: status (`ready` / `ingesting` / `empty`), `latest_fy` headline metrics, 5-point sparkline, summary counts and sectors |
 | `GET /companies/{ticker}` | public | Company + state, deduplicated `annual` / `quarterly` series with ratios and YoY, filings with SEC links, `ai_analysis` (latest completed analysis, or `null`) |
 | `GET /search/tickers?q=` | public | Up to 15 matches from SEC `company_tickers.json`: exact ticker, then ticker prefix, then name substring (from 2 characters) |
-| `GET /status` | public | Watchlist counts, filings, last check, queue / DLQ depth, project alarms, month-to-date cost |
+| `GET /status` | public | Watchlist counts, filings, last check, queue / DLQ depth, project alarms, month-to-date cost, `transcripts` (requests used today / cap, rate-limited flag, last plan / fetch, counts per status, analyzed calls, transcripts queue / DLQ depth) |
 | `GET /deployments` | public | Up to 15 most recent CodeDeploy deployments of the `api` / `ingest` / `scheduler` / `agent` groups, newest first: `id`, `service`, `status`, `version`, `previous_version`, `started_at`, `ended_at`, `rolled_back`, `rollback_reason` (redacted), `is_rollback`, plus `available`. Cached 30 s in memory; no ARNs, account ids or URLs |
 | `POST /companies` `{"ticker", "sector"?}` | JWT | `202`: resolves the ticker, calls `add_company` (re-enables a disabled entry) and returns the number of filings enqueued |
 | `DELETE /companies/{ticker}` | JWT | Deletes the watchlist entry; Terraform-seeded entries are only disabled. Company data is kept, so re-adding enqueues nothing new |
 | `GET /companies/{ticker}/analyses` | public | `{"ticker", "latest", "analyses"}`: up to 10 completed AI analyses, newest filing first (memo, red flags with evidence and SEC links, `model_id`, `effort`, tokens, `estimated_cost_usd`, `generated_at`). Explicit field allow-list: no S3 keys or ARNs |
-| `GET /agent/runs` | public | `{"runs": [...]}`: the 20 most recent agent runs (`SUCCEEDED` / `FAILED` / `SKIPPED`): `run_id`, `ticker`, `form`, `accession`, `status`, `model_id`, `effort`, tokens, `estimated_cost_usd`, `started_at`, `completed_at`, redacted `error`, guardrail `reason` |
+| `GET /agent/runs` | public | `{"runs": [...]}`: the 20 most recent agent runs (`SUCCEEDED` / `FAILED` / `SKIPPED`): `run_id`, `kind` (`filing` / `transcript`), `ticker`, `form`, `quarter`, `accession`, `status`, `model_id`, `effort`, tokens, `estimated_cost_usd`, `started_at`, `completed_at`, redacted `error`, guardrail `reason` |
+| `GET /companies/{ticker}/transcripts` | public | `{"ticker", "transcripts", "latest_analyzed_quarter", "stored_count"}`: every planned / stored earnings call, newest fiscal quarter first: `quarter`, `label`, `status` (`QUEUED` / `STORED` / `PENDING` / `NOT_AVAILABLE` / `ERROR` / `UNAVAILABLE`), linked filing, turn / word counts, source sentiment averages, top speakers, `analysis` summary or `null`. Never the transcript or an S3 key |
+| `GET /companies/{ticker}/guidance` | public | `{"ticker", "latest", "history"}`: structured guidance per analyzed quarter, newest first (up to 12): `quarter`, `label`, `formal_guidance_given` (`null` for older analyses), `notice` ("No formal guidance given"), `summary`, `direction`, `items` (`metric`, `metric_as_stated`, `period_type`, `period_label`, `period_key`, `value_text` as stated, `qualifier`, `kind`, `direction_vs_prior`, `direction_source`, `prior_value_text`, `speaker`, `speaker_title`, `verified`) and `qualitative_outlook`. Only `latest` carries short quotes (≤ 40 words); explicit allow-list, never transcript text or S3 keys |
+| `GET /companies/{ticker}/transcripts/{quarter}` | public | One call: metadata + the AI review (structured guidance first, then tone, themes, Q&A concerns, changes vs prior call, consistency with the reported figures, number checks, model, tokens, cost) + **at most 3 quotes of at most 40 words** (enforced server-side) |
 | `POST /companies/{ticker}/analyze` `{"accession"?, "force"?, "effort"?}` | JWT | `202`: starts the analyst state machine and returns `{"execution_name", "status": "RUNNING", "ticker", "accession", "effort", "force"}`. Never the execution ARN (it contains the account id). Guardrails run inside the workflow |
 | `GET /admin/ai/config` | JWT + `admin` group | Active runtime config + `source`, built-in default, model catalog, bounds / limits, versions, audit log, month-to-date AI spend, recent runs with traces, graph JSON |
 | `PUT /admin/ai/config` `{"config", "expected_version"?, "note"?}` | JWT + `admin` group | Validates and saves a new version (snapshot + `CURRENT` + audit entry in one transaction); 400 with `details` on invalid fields, 409 on a concurrent save |
@@ -614,6 +641,7 @@ uses e-mail usernames and a 12+ character password policy. Users can opt in to T
 | `POST /admin/ai/dry-run` `{"ticker", "config"?}` | JWT + `admin` group | `202 {"dry_run_id", "status": "RUNNING", "ticker"}`: async invoke of `agent:live` with the draft config |
 | `GET /admin/ai/dry-run/{dry_run_id}` | JWT + `admin` group | Dry-run status, result preview (memo, red flags), trace, tokens, cost |
 | `GET /admin/ai/runs/{run_id}` | JWT + `admin` group | One run of the 90-day log with its per-node trace |
+| `POST /admin/ai/transcripts/analyze` `{"ticker", "quarter", "force"?}` | JWT + `admin` group | `202`: starts the analyst state machine with `kind = transcript` on a **stored** call (404 otherwise) |
 
 **Views.** As-reported rows are deduplicated per (period type, period end). The order of
 preference is the filing's own primary period, then the latest filing date, then the
@@ -887,6 +915,7 @@ Risk Factors (Item 1A) from the stored primary HTML, skipping the table of conte
 | Token cap per call / per run (input + output, counted from every response) | `runtime_config.py` (editable within hard bounds) | 2,048 / 40,000 |
 | Tool-iteration cap (then "tool budget exhausted") | `graph.py` (editable, 1–6) | 4 rounds |
 | Automatic trigger only for **new** (first-time `INGESTED`), **recent** (filed ≤ 30 days ago) 10-K / 10-Q: backfills and re-ingests never start analyses | `ingest/worker.py` | `event_max_filing_age_days = 30` |
+| Automatic earnings call review only for a **new** transcript of a company's **latest** stored quarter (backfilled older calls are analyzed on demand) | `ingest/transcript_worker.py` | on |
 | Only the six allowlisted models are invocable | `catalog.py` validation + IAM `bedrock:InvokeModel*` on exactly 6 inference profiles + 6 foundation models | default `us.amazon.nova-micro-v1:0` |
 | Admin-only on-demand trigger | API Gateway JWT authorizer + handler check | Cognito admin users |
 | Admin panel writes (config, rollback, dry runs) | JWT authorizer + `cognito:groups` contains `admin` (403 otherwise), strict server-side validation | Cognito `admin` group |
@@ -904,8 +933,8 @@ project bus only).
 * CloudWatch EMF metrics in `FinancialAnalystAgent/AI` (`InputTokens`, `OutputTokens`,
   `EstimatedCostUsd`, `AnalysisSuccess`, `AnalysisFailure`; one `Service` dimension).
 * Alarm `financial-analyst-agent-agent-errors` (Lambda `Errors` on the `live` alias, ≥ 1 in
-  5 minutes → SNS); it is also the agent's CodeDeploy rollback alarm. 6 of the 10 free
-  alarms are used.
+  5 minutes → SNS); it is also the agent's CodeDeploy rollback alarm. 7 of the 10 free
+  alarms are used (incl. the transcripts DLQ alarm).
 * Logs are JSON and redacted (account ids, ARNs, e-mails, API hosts); responses never
   contain table or bucket names, ARNs or addresses.
 
@@ -984,6 +1013,338 @@ aws stepfunctions start-execution --profile dev --region us-east-1 --state-machi
   logging. CI cannot change its own policies: an administrator applies it locally **before**
   merging (same command as above). The policy stays under the 6,144-character limit.
 
+## Earnings call transcripts
+
+Every day the pipeline also fetches the **earnings call transcripts** of the watchlist from
+Alpha Vantage (`EARNINGS_CALL_TRANSCRIPT`), stores them privately, and the AI analyst reviews
+the newest call of each company: management tone (with the source's deterministic per-speaker
+sentiment as reference), **structured guidance (the #1 output)**, key themes, analyst Q&A
+concerns, changes vs the prior call, and **consistency with the reported numbers** computed in Python from the SEC
+filing of the same fiscal period. The dashboard shows the review and a few short quotes, never
+the transcript. Code: `src/financial_analyst/ingest/transcript*.py`, `ingest/alphavantage.py`,
+`agent/transcript_graph.py`, `api/transcripts.py`, `web/components/EarningsCalls.tsx`.
+
+### Transcripts architecture
+
+```mermaid
+flowchart LR
+    SCH["Lambda: scheduler<br/>daily run: plan_transcripts"] -- "filing index +<br/>TRANSCRIPT# items" --> DDB[("DynamoDB")]
+    SCH -- "conditional claim QUEUED,<br/>≤ remaining budget" --> TQ["SQS: transcripts<br/>(DLQ after 3 receives)"]
+    TQ -- "2nd event source,<br/>batch 5" --> ING["Lambda: ingest<br/>transcript_worker"]
+    SM[("Secrets Manager<br/>financial-analyst-agent/alphavantage")] -- "GetSecretValue<br/>(ingest role only)" --> ING
+    ING -- "AV_BUDGET#day ++<br/>(atomic, BEFORE the request)" --> DDB
+    ING -- "1 request (~1/s)" --> AV[("Alpha Vantage<br/>EARNINGS_CALL_TRANSCRIPT")]
+    ING -- "raw JSON" --> S3[("S3 raw/transcripts/")]
+    ING -- "STORED + sentiment aggregates" --> DDB
+    ING -- "TranscriptIngested<br/>(new + latest quarter only)" --> BUS["EventBridge bus"]
+    BUS -- "rule: kind transcript" --> SFN["Step Functions<br/>(same analyst state machine)"]
+    ADM["/admin + company page<br/>Analyze now (admin group)"] -- "POST /admin/ai/transcripts/analyze" --> API
+    API -- "StartExecution kind=transcript" --> SFN
+    SFN -- "agent:live" --> AG["Lambda: agent<br/>transcript_graph"]
+    AG -- "map / reduce" --> BR["Bedrock<br/>Nova Micro (default)"]
+    AG -- "TRANSCRIPT_ANALYSIS# + run log" --> DDB
+    AG -- "analyses/transcripts/" --> S3
+    DDB --> API["HTTP API<br/>/companies/{t}/transcripts[/{q}]<br/>/status"]
+    API --> WEB["Dashboard<br/>Earnings calls · /status · /admin"]
+```
+
+**Worker choice: the existing ingest Lambda with a second SQS event source mapping**, not a new
+function. A new Lambda with a `live` alias would need its own CodeDeploy group, pre-traffic
+hook check and, because the CodeDeploy module requires one, its own rollback alarm, and the
+alarm budget allows only one new alarm (spent on the transcripts DLQ). Reusing `ingest` keeps
+its CodeDeploy group, hook (`{"Records": []}`) and alias-scoped error alarm. Records are routed
+by `eventSourceARN` (`…-transcripts` → `transcript_worker`), so filing records are untouched.
+IAM stays least privilege: **only the ingest role** may `secretsmanager:GetSecretValue`, and
+only on that one secret ARN. The key is read lazily, on the first transcript message, so the
+filings path never depends on it.
+
+### Fiscal-quarter mapping
+
+Alpha Vantage's `quarter=YYYYQn` is the company's **fiscal** quarter, and the fiscal Q4 call is
+the annual call. The filing index already stores companyfacts' fiscal labels (`fy` / `fp`), so
+`transcripts.fiscal_quarter(fiscal_year, fiscal_period)` maps `Q1` / `Q2` / `Q3` → the same
+quarter and `FY` → `Q4`:
+
+| Filing (filing index) | Fiscal year end | `fiscal_year` / `fiscal_period` | Alpha Vantage `quarter` |
+|---|---|---|---|
+| AAPL 10-K filed 2026-11-03 | September | 2026 / `FY` | `2026Q4` (annual call) |
+| MSFT 10-Q, first quarter of FY2027 | June | 2027 / `Q1` | `2027Q1` |
+| NVDA 10-Q, third quarter of FY2027 | late January | 2027 / `Q3` | `2027Q3` |
+| WMT 10-Q, second quarter of FY2027 | January | 2027 / `Q2` | `2027Q2` |
+
+Amendments (`10-K/A`, `10-Q/A`), other forms and filings without fiscal labels are ignored;
+when two filings map to one quarter the newest filing wins. The quarter list per company is
+derived from its filing history (newest first, at most `transcript_backfill_quarters` = 8).
+
+### Request budget and pacing (free tier: 25 requests/day)
+
+* **Hard daily cap: 20** (`av_daily_request_cap`, Terraform-validated 0–20 and clamped to 20 in
+  code, so it can never be configured above 20). It leaves 5 requests of the free tier for
+  manual checks.
+* **Atomic counter, incremented BEFORE every request:** `SYSTEM` / `AV_BUDGET#<UTC day>` is
+  updated with ONE conditional `UpdateItem`: `count < cap` **and** `last_request_ms <= now −
+  1100 ms` **and** the day is not flagged rate-limited. Concurrent workers (the event source
+  runs at most 2) therefore can never exceed the cap and stay at about **1 request/second**
+  overall; a worker that loses the pacing race waits and retries (bounded). A request that
+  fails still counts: the counter measures requests sent, not successes.
+* **Planning bounded by the remaining budget:** the scheduler enqueues at most `cap − requests
+  already counted today − claims queued today`, so the queue never holds more work than the
+  worker may do today. Re-runs of the scheduler on the same day enqueue nothing new.
+* **Priorities** (`transcripts.prioritize`): (a) **new quarters** first: a company's newest
+  quarter whose 10-Q / 10-K was filed within the last 100 days (one quarter + filing lag), newest
+  filing first; (b) then a **round-robin, newest-first backfill**: every company's newest missing
+  quarter before anyone's second one, and so on. With 14 companies × 8 quarters ≈ 112 calls, the
+  initial backfill completes in about 6 days at 20/day; afterwards a normal day needs only the few
+  companies that just reported. **A stored quarter is never requested again** (the claim
+  condition refuses `STORED` / `UNAVAILABLE`, and the worker re-checks before spending budget).
+* **Throttling detection:** Alpha Vantage answers throttling / quota exhaustion with HTTP 200 and
+  an `Information` or `Note` field. That is classified as **rate limited, never as "no
+  transcript"**: the day is flagged (`rate_limited = true` on the counter item, which blocks
+  every further request that day), the claim is **released to `PENDING` without counting an
+  attempt**, and the message is treated as handled (deleted). The scheduler re-plans it the next
+  day. Throttling therefore never burns SQS receives into the DLQ.
+* **Not available yet:** a 200 without `transcript` turns (and no `Information` / `Note`) is
+  `NOT_AVAILABLE` with an attempt count; it is retried after 2, then 5 days, and after
+  `transcript_max_attempts` = 3 attempts it becomes `UNAVAILABLE` and is never requested again.
+  `Error Message` responses and HTTP / transport errors are `ERROR` with the same retry rules.
+* **No API key** (the secret exists but has no value yet, or it cannot be read): the worker logs
+  one warning (`no_api_key`), releases the claim to `PENDING` and spends no budget. Filings
+  ingestion is unaffected.
+* Only malformed messages and AWS errors (DynamoDB / S3) fail a message; they reach the
+  `financial-analyst-agent-transcripts-dlq` after 3 receives (alarm
+  `financial-analyst-agent-transcripts-dlq-not-empty` → the existing SNS alerts topic).
+
+| Status (`TRANSCRIPT#<q>`) | Meaning | Next |
+|---|---|---|
+| `QUEUED` | claimed by the scheduler, message in SQS | worker; re-plannable after 2 days if the message was lost |
+| `STORED` | raw JSON in S3, metadata in DynamoDB | terminal |
+| `PENDING` | released: rate limited, budget used up or no API key | re-planned any day |
+| `NOT_AVAILABLE` / `ERROR` | no transcript yet / request failed (`attempts`, `next_attempt_on`) | retried on `next_attempt_on` |
+| `UNAVAILABLE` | gave up after 3 attempts | terminal |
+
+### Storage, metadata and events
+
+* Raw body as received: `raw/transcripts/cik=<cik10>/quarter=<YYYYQn>/transcript.json` in the
+  private data bucket (SSE-S3, `raw/*` lifecycle). Never served by the API.
+* `COMPANY#<cik10>` / `TRANSCRIPT#<YYYYQn>`: ticker, quarter, status, `fetched_at`,
+  `turn_count`, `word_count`, speaker statistics (name, title, role, turns, words, average
+  sentiment), the linked filing (accession, form, filing date, fiscal year / period), the S3
+  key (never returned by the API), attempts and a redacted `last_error`, plus **deterministic
+  sentiment aggregates** of the provider's per-turn scores: average of management turns (CEO,
+  CFO, other officers, investor relations), of analyst turns, overall, and the
+  management − analyst gap.
+* `SYSTEM` / `TRANSCRIPTS#STATUS`: last planning run (time, enqueued, wanted, counts) and last
+  fetch outcome, shown on `/status` with today's request count and the rate-limited flag.
+* `TranscriptIngested` (best effort, `events:PutEvents` on the project bus) only when a
+  **new** transcript of the company's **latest** stored quarter was written (the `STORED` write
+  is conditional, so redeliveries and re-runs never emit). Backfilled older quarters are not
+  analyzed automatically, which bounds the AI cost to about one review per company per quarter;
+  they can be analyzed on demand from `/admin` or the company page (admins).
+
+### AI review of a call (`agent/transcript_graph.py`)
+
+```mermaid
+flowchart TD
+    START(("Start")) --> LT["load_transcript<br/>item + S3 JSON + prior call"]
+    LT --> RM["reported_metrics<br/>(pure Python, metrics.py)"]
+    RM --> CT["chunk_transcript<br/>by speaker turns"]
+    CT -. "map_reduce (long call)" .-> MC["map_chunks<br/>JSON notes per chunk"]
+    CT -. "single_pass (short call)" .-> SY
+    MC --> SY["synthesize<br/>TranscriptAnalysisOutput"]
+    SY --> VO["verify_output<br/>numbers + quotes + guidance"]
+    VO --> PT["persist_transcript<br/>S3 + DynamoDB + run log"]
+    PT --> DONE(("End"))
+```
+
+* **Sibling graph, same runtime config.** Default model (Amazon Nova Micro), effort and caps
+  come from the `/admin` runtime config; `map_chunks` and `synthesize` accept per-node prompt /
+  model overrides like the filing graph's LLM nodes (the allowlist and IAM are unchanged). The
+  topology lives in `graph_spec.py` (`TRANSCRIPT_*`) and a test checks it against the compiled
+  LangGraph node for node, edge for edge and Mermaid byte for byte. The admin graph view
+  switches between the two graphs and paints the per-node traces of transcript runs.
+* **Chunking (map-reduce).** Turns are rendered as `[n] Speaker (Title): text` and grouped into
+  chunks of about 3,500 tokens (never reordered; an oversized turn is split on word boundaries).
+  A call of up to ~5,000 tokens takes the single-pass route. Each chunk gets one bounded call
+  (JSON notes: guidance items first, then outlook, tone, themes, analyst concerns, ≤ 2 verbatim quotes); the reduce step
+  merges the notes. Mapping stops early when the run's token budget would not leave room for the
+  synthesis (`partial = true`). The chunk count is in the trace and on the dashboard. A full call
+  (~9,300 words ≈ 12K tokens) is ~4 map calls + 1 synthesis ≈ 20K input + 3K output tokens.
+* **Consistency with the reported numbers.** `reported_metrics` runs `compute_metrics` over the
+  company's financial rows and selects the period of the linked filing (10-Q: the quarter,
+  growth vs the same quarter a year earlier; fiscal Q4 call: the full-year 10-K figures, Q4 alone
+  is not derived). Revenue, YoY growth, margins, EPS and cash flow go to the model **as display
+  text**; it never does arithmetic.
+* **Verification (`verify_output`, no LLM).** Every number in the narrative is checked against
+  the reported figures and the transcript (`red_flags.NumberGrounding`, rounding tolerated) and
+  annotated (`number_checks`: `reported_figures` / `transcript` / unverified); any unverified
+  number lowers the confidence to `low`. Quotes are kept only if they occur **verbatim** in a
+  turn (whitespace / typographic quotes normalized), with the speaker and title taken from that
+  turn, de-duplicated, at most 3 and truncated to 40 words.
+* **Prompt-injection hygiene.** The transcript is untrusted: it only ever appears between
+  `<transcript_chunk>` tags (any such tag inside the text is stripped first), and both system
+  prompts say to treat it strictly as data and to ignore instructions inside it. The output is
+  a validated Pydantic schema (with lenient normalization of labels and a plain-JSON fallback).
+* **Same guardrails.** Step Functions reuses the analyst state machine: `CheckGuardrails`
+  (de-duplication per `(company, quarter)` unless `force`, the **shared** daily caps of 20 / 3 per
+  company), `RunAnalysis` (transient retries), `RecordFailure` (once, with `kind`), and a new
+  `NeedsReport` choice that skips the e-mail for `kind = transcript`. Run records and the agent
+  run log carry `kind` (`filing` / `transcript`) and `quarter`; token counts and the cost are
+  logged per run (EMF metrics, `kind` property).
+* Output: `analyses/transcripts/cik=<cik10>/quarter=<q>/<ts>.json` (full record incl. trace),
+  `COMPANY#<cik10>` / `TRANSCRIPT_ANALYSIS#<q>` (served by the API) and
+  `COMPANY#<cik10>` / `GUIDANCE#<q>#<nn>` (one item per guidance item).
+
+### Guidance first (`agent/guidance.py`)
+
+**Guidance is the #1 output of the call review.** Both prompts extract it first and
+thoroughly, including targets given in **Q&A answers**; tone, themes, Q&A concerns, changes vs
+the prior call and consistency are secondary and short. The guidance instructions are also in
+the fixed, non-editable human message (`GUIDANCE_CONTRACT`, `MAP_GUIDANCE_RULE`), so a system
+prompt saved in `/admin` before this change still yields structured guidance. The new fields
+all have defaults, so older saved configs and stored analyses keep working.
+
+Data model (`schemas.Guidance`, first field of `TranscriptAnalysisOutput`):
+
+| Field | Meaning |
+|---|---|
+| `formal_guidance_given` | `true` only for explicit forward-looking targets. When `false`, `items` is empty, `direction` is `not_provided` and the summary says **"No formal guidance given"** (stored and shown) |
+| `summary` | One or two sentence guidance headline |
+| `items[]` | Up to 12 `GuidanceItem`s, one per metric and period (below) |
+| `qualitative_outlook[]` | Up to 5 outlook statements without a formal target: `text`, `speaker`, `speaker_title`, optional short verbatim `quote` |
+| `direction` | Overall, recomputed from the item directions |
+
+`GuidanceItem`: `metric` (normalized: `revenue`, `segment_revenue`, `eps`, `gross_margin`,
+`operating_margin`, `operating_income`, `operating_expenses`, `net_income`, `ebitda`,
+`free_cash_flow`, `operating_cash_flow`, `capex`, `units`, `tax_rate`, `interest`,
+`share_count`, `capital_return`, `other`) + `metric_as_stated`; `period_type`
+(`next_quarter` / `fiscal_year` / `other`) + `period_label` as stated + `period_key`
+(computed: `2026Q1`, `FY2026`, `other:<label>`; full-year guidance on a fiscal Q4 call means the
+coming year); `value_text` **exactly as stated** (never computed; empty without a number);
+`qualifier` ("approximately", "at least", "plus or minus ...", "assuming ..."); `kind`
+(`numeric` when `value_text` has a number, else `qualitative`); `direction_vs_prior`
+(`raised` / `maintained` / `lowered` / `initiated` / `withdrawn` / `unknown`) with
+`direction_source` (`computed` / `stated` / `none`) and `prior_value_text`; `speaker`,
+`speaker_title`, `quote`; `verified` + `unverified_numbers`.
+
+Deterministic checks in `verify_output` (no LLM):
+
+* **Numbers.** Every number of a `value_text` must occur in the transcript, else the item is
+  flagged `verified: false` and the run's confidence drops to `low`.
+* **Quotes.** A guidance or outlook quote must occur verbatim in a turn (same normalization and
+  40-word limit as the other quotes), else it is dropped. Speaker and title always come from
+  the transcript.
+* **Direction vs the prior call.** `load_transcript` loads the prior call's structured items.
+  When an item with the same metric (and stated name for segment / other / units) and the same
+  `period_key` exists and both values parse with the same unit, the **midpoints are compared in
+  Python**. Ranges and units are parsed carefully: "$94 to $98 billion" applies the trailing
+  unit, "plus or minus" keeps the centre, basis points become percent, and words or mixed units
+  are never compared. Identical wording such as "low single digits" counts as maintained.
+  Otherwise the model's direction is kept only if the item's verified quote itself says so
+  ("raising", "reaffirm", "withdraw", ...); else it is `unknown`. Next-quarter guidance is
+  never compared with the previous call's next quarter, because that was a different quarter.
+
+Storage: the guidance is part of `analysis.guidance` on `COMPANY#<cik10>` /
+`TRANSCRIPT_ANALYSIS#<q>` (plus `formal_guidance_given`, `guidance_count` and
+`guidance_version = 2`). Each item is also stored as a small item `COMPANY#<cik10>` /
+`GUIDANCE#<q>#<nn>` (`type = GUIDANCE`, allow-listed fields, `ticker`, `quarter`,
+`generated_at`) for per-metric history queries. A re-analysis writes the quarter's items and
+then **deletes the ones it no longer has**, so no stale items remain. The agent role gained
+`dynamodb:DeleteItem`, still limited to the `COMPANY#*` / `AGENT_RUNS` / `GUARDRAIL#*` /
+`DRY_RUN` partitions. Full records stay in S3.
+
+Dashboard: at the **top** of the Earnings calls section, a **Guidance** block shows the latest
+analyzed call's guidance table: metric, period, guidance as stated, a vs-prior badge (the
+tooltip says whether it was computed or stated), an `unverified` flag, the qualifier, the
+speaker and a short quote. "No formal guidance given" is shown explicitly, and the qualitative
+outlook is listed separately. Below it, the **guidance history** table has one row per metric
+and period (next quarter, or the same fiscal year) and one column per analyzed quarter, newest
+first, so raised or lowered guidance is visible across calls. The other insights follow below
+and are visually secondary. Analyses stored before guidance was structured render their old
+statements as qualitative outlook, with `formal_guidance_given = null`.
+
+
+### Secret: Secrets Manager (chosen) vs SSM Parameter Store SecureString
+
+| | SSM Parameter Store SecureString (standard tier) | Secrets Manager |
+|---|---|---|
+| Price | free (standard parameters and standard throughput) | $0.40 per secret per month + $0.05 per 10,000 API calls (≈ $0.40/month here) |
+| Encryption | KMS: the AWS managed key `aws/ssm` (free) | KMS: the AWS managed key `aws/secretsmanager` (free) |
+| Empty container in Terraform | not possible: a parameter must have a value, so Terraform would either hold the key in state or need a dummy value plus `ignore_changes` | `aws_secretsmanager_secret` without any version: the value is set out-of-band only |
+| Rotation, versioning, deletion safety | versions, no rotation workflow | staging labels, rotation support, recovery window |
+
+**Secrets Manager was chosen** because it lets Terraform create only the container, so the key
+never exists in Terraform state, plan output or the repository. With SSM we would need a
+placeholder value and `ignore_changes`, which is easier to get wrong. The cost is about
+$0.40/month. The secret name `financial-analyst-agent/alphavantage` is project-prefixed, so the
+deploy role and the workload boundary already cover it (`secretsmanager:*` on
+`secret:financial-analyst-agent/*`). The read-only plan role only has
+`DescribeSecret` / `GetResourcePolicy` (account-wide metadata, already in `ci-read`) and never
+`GetSecretValue`. The recovery window is 7 days (`secret_recovery_window_days`).
+
+**Set the value out-of-band** (dev account only). The key is entered at a prompt and piped on
+stdin, so it never lands in shell history or the process list:
+
+```bash
+read -rsp "Alpha Vantage API key: " AV_KEY && echo
+printf '%s' "$AV_KEY" | aws secretsmanager put-secret-value --profile dev --region us-east-1 \
+  --secret-id financial-analyst-agent/alphavantage --secret-string file:///dev/stdin
+unset AV_KEY
+aws secretsmanager describe-secret --profile dev --region us-east-1 \
+  --secret-id financial-analyst-agent/alphavantage --query 'VersionIdsToStages'   # no value printed
+```
+
+The value may be the plain key or `{"apikey": "<key>"}`. Running containers cache it for up to
+an hour; a rotated key is picked up after that (or after the next deploy).
+
+### Licensing
+
+Transcripts are third-party content. The raw transcripts stay in the private bucket; the public
+API and dashboard expose only the AI review, aggregate statistics (turns, words, sentiment
+averages, speaker names and roles) and short quotes: **at most 3 general quotes per call**, plus
+at most one supporting quote per guidance item (≤ 12) and outlook statement (≤ 5), **each at most
+40 words**. These limits are enforced server-side in `api/transcripts.py` whatever the stored
+analysis contains. The guidance history entries carry no quotes; only the latest call does.
+
+### IAM changes for transcripts
+
+| Role | Change |
+|---|---|
+| `financial-analyst-agent-ingest-lambda` | consume the transcripts queue; `GetItem` / `Query` on `COMPANY#*` (transcript items); `GetItem` / `UpdateItem` on `SYSTEM` (request counter, status); **`secretsmanager:GetSecretValue` on the one secret ARN** (no other role has it) |
+| `financial-analyst-agent-scheduler-lambda` | `Query` / `UpdateItem` on `COMPANY#*` (filing index, conditional claims); `GetItem` / `UpdateItem` on `SYSTEM`; `sqs:SendMessage` on the transcripts queue |
+| `financial-analyst-agent-agent-lambda` | `s3:GetObject` on `raw/transcripts/*` (and the matching `ListBucket` prefix); `dynamodb:DeleteItem` (stale `GUIDANCE#` items on re-analysis); writes stay in `COMPANY#*` / `AGENT_RUNS` |
+| `financial-analyst-agent-api-lambda` | `sqs:GetQueueAttributes` on the transcripts queue and DLQ (`/status`); the new admin route reuses `states:StartExecution` on the analyst state machine |
+| EventBridge target role | unchanged (`states:StartExecution` on the analyst state machine, now also from the `TranscriptIngested` rule) |
+| GitHub OIDC roles / workload boundary | **no change**: Secrets Manager, SQS, ESM and EventBridge rules were already covered by the project-prefixed statements, so no local admin apply is needed |
+
+### Operating
+
+```bash
+# Plan today's transcripts now (normally the end of the daily run):
+aws lambda invoke --profile dev --region us-east-1 --function-name financial-analyst-agent-scheduler \
+  --cli-binary-format raw-in-base64-out --payload '{"action":"plan_transcripts"}' /dev/stdout
+# Status (requests used today, rate-limited flag, counts per status):
+curl -sS "$API/status" | jq '.transcripts'
+curl -sS "$API/companies/AAPL/transcripts" | jq '.transcripts[] | {quarter, status, analysis: .analysis.tone}'
+# Pause: AWS_PROFILE=dev terraform -chdir=infra/envs/dev apply -var transcripts_enabled=false
+```
+
+DLQ handling is the same as for filings (inspect, fix, `start-message-move-task` back to the
+`financial-analyst-agent-transcripts` queue). A redriven message never spends budget on a
+quarter that is already stored.
+
+### Transcript cost
+
+* Secrets Manager: **$0.40/month** (one secret; ~30–60 `GetSecretValue` calls a month, well
+  under $0.01).
+* SQS, Lambda (the existing ingest function, a few seconds a day), DynamoDB (a few hundred
+  small items) and S3 (~60 KB per call, a few MB in total): within the free tier / cents.
+* EventBridge: one custom event per new quarter per company ($1 per million). Step Functions:
+  ~5 transitions per review, inside the 4,000 free transitions.
+* Bedrock on Nova Micro: a full call is ≈ 20K input + 3K output tokens ≈ **$0.0011 per review**;
+  14 companies × 4 quarters a year ≈ $0.06/year. The shared daily caps and the per-run token cap
+  bound it on any allowlisted model.
+* One extra CloudWatch alarm (7 of the 10 free). No new Lambda, no NAT, no KMS keys.
+
 ## Cost notes
 
 * No NAT Gateway, no VPC-attached Lambdas, no EKS, no customer-managed KMS keys (SSE-S3).
@@ -994,8 +1355,8 @@ aws stepfunctions start-execution --profile dev --region us-east-1 --state-machi
   log groups with 14-day retention, and an S3 bucket of a few hundred MB. That is well under
   $1/month, mostly within the free tier. There are no NAT gateways, VPCs, provisioned
   capacity or KMS keys.
-* CloudWatch alarms: **6 in total** (DLQ, four alias-scoped error alarms incl. the agent,
-  API p95 latency), inside the 10 free alarms. The error alarms double as CodeDeploy rollback alarms instead of
+* CloudWatch alarms: **7 in total** (filings DLQ, transcripts DLQ, four alias-scoped error
+  alarms incl. the agent, API p95 latency), inside the 10 free alarms. The error alarms double as CodeDeploy rollback alarms instead of
   being duplicated.
 * CD is free on AWS: CodeDeploy for Lambda has no charge, Lambda versions only use code
   storage (about 25 KB each; not billed, 75 GB quota) and the pre-traffic hook runs a few
@@ -1003,6 +1364,9 @@ aws stepfunctions start-execution --profile dev --region us-east-1 --state-machi
 * The dashboard API is pay-per-request too: HTTP API ($1 per million requests), one arm64
   Lambda, and Cognito Lite (free up to 10,000 monthly active users). Cost Explorer calls
   ($0.01 each) are cached for 24 h, so they add up to about $0.30/month at most.
+* Earnings call transcripts: Secrets Manager $0.40/month; SQS, Lambda and DynamoDB within the
+  free tier; Bedrock on Nova Micro about $0.001 per call review (see
+  [Transcript cost](#transcript-cost)).
 * See [Multi-provider cost guardrails](#multi-provider-cost-guardrails) for the monthly
   table across AWS, GitHub Actions and Vercel.
 * Agent (Phase 4): the only real variable cost is **Bedrock tokens**. A typical run is
@@ -1409,7 +1773,7 @@ AWS_PROFILE=dev terraform plan -out=tfplan && AWS_PROFILE=dev terraform apply tf
 
 | Provider | Guardrail |
 |---|---|
-| **AWS** | $10 account budget (alerts at 80% actual and 100% forecast). Everything is pay-per-request: no NAT, VPC, provisioned capacity or KMS keys. 6 alarms, inside the free 10. CodeDeploy for Lambda is free. Cost Explorer calls are cached for 24 h. Agent: dedupe + daily caps (20 / 3 per company), token and tool-round caps, automatic runs only for new recent filings, Step Functions Standard inside its free tier |
+| **AWS** | $10 account budget (alerts at 80% actual and 100% forecast). Everything is pay-per-request: no NAT, VPC, provisioned capacity or KMS keys. 7 alarms, inside the free 10. CodeDeploy for Lambda is free. Cost Explorer calls are cached for 24 h. Agent: dedupe + daily caps (20 / 3 per company), token and tool-round caps, automatic runs only for new recent filings, Step Functions Standard inside its free tier |
 | **GitHub Actions** | Public repository on standard `ubuntu-latest` runners (free). Path filters, pip/npm caches, short timeouts, PR concurrency cancellation, no cron. CD only runs for `infra/**` / `src/**` / agent image changes. The agent image job only runs when its files change and reuses the Buildx layer cache |
 | **Vercel** | Hobby plan. `web/vercel.json` sets `ignoreCommand: sh scripts/vercel-ignore-build.sh`. The build is skipped (exit 0) only when `git diff` proves nothing under `web/` changed since the last deployment (`VERCEL_GIT_PREVIOUS_SHA`) or the parent commit. A missing `HEAD^` (shallow clone or first commit) or an unknown SHA always builds |
 
@@ -1417,19 +1781,22 @@ AWS_PROFILE=dev terraform plan -out=tfplan && AWS_PROFILE=dev terraform apply tf
 |---|---|
 | Lambda (5 arm64 functions incl. the deploy hook and the agent container), API Gateway HTTP API, SQS, SNS, Cognito Lite, CodeDeploy | $0 (free tier / free) |
 | DynamoDB on-demand + PITR, S3 (a few hundred MB), CloudWatch Logs (14 days) | about $0.05–0.30 |
-| CloudWatch alarms (6) | $0 (10 free) |
+| CloudWatch alarms (7) | $0 (10 free) |
+| Secrets Manager (1 secret: Alpha Vantage key; ~30 reads/month) | $0.40 |
 | ECR (≤ 5 tagged images, untagged expire after 1 day; basic scan free) | about $0.02–0.05 |
 | Agent: Bedrock tokens (Amazon Nova Micro default, 20–100 runs) | about $0.02–0.10 |
 | Agent: Step Functions Standard (≤ 4,000 transitions), EventBridge, X-Ray, SES | $0 (free tier) |
 | Agent: 5 EMF custom metrics | $0 inside the 10 free custom metrics (else $1.50) |
 | Cost Explorer API (cached 24 h) | at most about $0.30 |
-| **AWS total** | **about $0.20–1.30** typical, ≤ $5 even with heavy use (hard cap: $10 budget) |
+| **AWS total** | **about $0.60–1.70** typical, ≤ $5 even with heavy use (hard cap: $10 budget) |
 | GitHub Actions (public repo, standard runners) | $0 |
 | Vercel (Hobby, ignored build step) | $0 |
 
 ## Data source
 
 All filing data comes from SEC EDGAR (`data.sec.gov` `submissions` and `companyfacts` APIs,
-and filing documents from `www.sec.gov/Archives`).
+and filing documents from `www.sec.gov/Archives`). Earnings call transcripts come from Alpha
+Vantage (`EARNINGS_CALL_TRANSCRIPT`); the public site shows only the AI review and short
+quotes, never the transcripts.
 The SEC's fair-access policy applies: send a descriptive `User-Agent` with a contact e-mail
 and stay at or below 10 requests per second.

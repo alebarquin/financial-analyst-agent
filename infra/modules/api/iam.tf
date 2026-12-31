@@ -147,7 +147,7 @@ data "aws_iam_policy_document" "api" {
     sid       = "QueueDepth"
     effect    = "Allow"
     actions   = ["sqs:GetQueueAttributes"]
-    resources = [var.queue_arn, var.dlq_arn]
+    resources = compact([var.queue_arn, var.dlq_arn, var.transcripts_queue_arn, var.transcripts_dlq_arn])
   }
 
   statement {

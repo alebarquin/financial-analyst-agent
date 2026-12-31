@@ -3,7 +3,9 @@
 Routes (see infra/modules/api):
 
 * public:        GET /health, /companies, /companies/{ticker}, /search/tickers, /status,
-                 /deployments, /companies/{ticker}/analyses, /agent/runs
+                 /deployments, /companies/{ticker}/analyses, /agent/runs,
+                 /companies/{ticker}/transcripts, /companies/{ticker}/transcripts/{quarter},
+                 /companies/{ticker}/guidance
 * JWT (Cognito): POST /companies, DELETE /companies/{ticker},
                  POST /companies/{ticker}/analyze (starts the AI analyst)
 * JWT + admin group: /admin/ai/* (admin panel, see ``admin.py``)
@@ -32,7 +34,7 @@ from functools import lru_cache
 from typing import Any
 
 from financial_analyst import config
-from financial_analyst.api import admin, service
+from financial_analyst.api import admin, service, transcripts
 from financial_analyst.api.service import ApiDeps, ApiError
 from financial_analyst.ingest.runtime import Settings
 from financial_analyst.ingest.store import Store, json_default
@@ -133,6 +135,18 @@ def _agent_runs(deps, event, params):
     return 200, service.list_agent_runs(deps)
 
 
+def _list_transcripts(deps, event, params):
+    return 200, transcripts.list_transcripts(deps, params["ticker"])
+
+
+def _get_transcript(deps, event, params):
+    return 200, transcripts.get_transcript(deps, params["ticker"], params["quarter"])
+
+
+def _guidance(deps, event, params):
+    return 200, transcripts.guidance_history(deps, params["ticker"])
+
+
 # --- admin panel (JWT + admin group on every route) ---------------------------
 def _admin_body(event: dict[str, Any]) -> Any:
     return _body(event, admin.ADMIN_MAX_BODY_BYTES)
@@ -173,6 +187,11 @@ def _admin_get_run(deps, event, params):
     return 200, admin.get_run(deps, params["run_id"])
 
 
+def _admin_analyze_transcript(deps, event, params):
+    actor = admin.require_admin(event)
+    return 202, admin.start_transcript_analysis(deps, _body(event), actor)
+
+
 ROUTES: list[tuple[str, re.Pattern[str], Handler]] = [
     ("GET", re.compile(r"^/health$"), _health),
     ("GET", re.compile(r"^/companies$"), _list_companies),
@@ -181,6 +200,13 @@ ROUTES: list[tuple[str, re.Pattern[str], Handler]] = [
     ("DELETE", re.compile(r"^/companies/(?P<ticker>[^/]+)$"), _delete_company),
     ("GET", re.compile(r"^/companies/(?P<ticker>[^/]+)/analyses$"), _list_analyses),
     ("POST", re.compile(r"^/companies/(?P<ticker>[^/]+)/analyze$"), _analyze),
+    ("GET", re.compile(r"^/companies/(?P<ticker>[^/]+)/transcripts$"), _list_transcripts),
+    (
+        "GET",
+        re.compile(r"^/companies/(?P<ticker>[^/]+)/transcripts/(?P<quarter>[^/]+)$"),
+        _get_transcript,
+    ),
+    ("GET", re.compile(r"^/companies/(?P<ticker>[^/]+)/guidance$"), _guidance),
     ("GET", re.compile(r"^/agent/runs$"), _agent_runs),
     ("GET", re.compile(r"^/search/tickers$"), _search),
     ("GET", re.compile(r"^/status$"), _status),
@@ -192,6 +218,7 @@ ROUTES: list[tuple[str, re.Pattern[str], Handler]] = [
     ("POST", re.compile(r"^/admin/ai/dry-run$"), _admin_start_dry_run),
     ("GET", re.compile(r"^/admin/ai/dry-run/(?P<dry_run_id>[^/]+)$"), _admin_get_dry_run),
     ("GET", re.compile(r"^/admin/ai/runs/(?P<run_id>[^/]+)$"), _admin_get_run),
+    ("POST", re.compile(r"^/admin/ai/transcripts/analyze$"), _admin_analyze_transcript),
 ]
 
 
@@ -306,6 +333,9 @@ def build_api_deps() -> ApiDeps:
         ),
         bedrock_factory=lambda: _bedrock_client(env),
         lambda_factory=lambda: boto3.client("lambda"),
+        transcripts_queue_url=env.get("TRANSCRIPTS_QUEUE_URL", ""),
+        transcripts_dlq_url=env.get("TRANSCRIPTS_DLQ_URL", ""),
+        av_daily_cap=int(_env_number(env, "AV_DAILY_REQUEST_CAP", 20, 0, 20)),
     )
 
 

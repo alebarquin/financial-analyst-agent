@@ -9,9 +9,17 @@ New items (same table, see ``ingest/store.py`` for the existing ones):
 * ``GUARDRAIL#DAILY#<YYYY-MM-DD>`` / ``GLOBAL`` | ``COMPANY#<ticker>``  daily
   counters (``guardrails.py``, 7-day TTL)
 
+* ``COMPANY#<cik10>`` / ``TRANSCRIPT_ANALYSIS#<YYYYQn>``  earnings call analysis
+  (``TRANSCRIPT#<YYYYQn>`` items are written by the ingest worker); the structured
+  guidance is part of its ``analysis.guidance``
+* ``COMPANY#<cik10>`` / ``GUIDANCE#<YYYYQn>#<nn>``  one small item per guidance item
+  of that call (``nn`` = 00, 01, ...; per-metric history queries). A re-analysis
+  rewrites the quarter's items and deletes the ones it no longer has.
+
 New S3 keys:
 
 * ``analyses/cik=<cik10>/accession=<acc>/<YYYYMMDDTHHMMSSZ>.json``  full record
+* ``analyses/transcripts/cik=<cik10>/quarter=<YYYYQn>/<YYYYMMDDTHHMMSSZ>.json``
 """
 
 from __future__ import annotations
@@ -24,6 +32,7 @@ from typing import Any
 from boto3.dynamodb.conditions import Key
 
 from financial_analyst.api.service import sec_filing_url
+from financial_analyst.ingest import transcripts as tr
 from financial_analyst.ingest.store import Store, company_pk, filing_prefix, json_default
 from financial_analyst.ingest.tickers import InvalidTickerError, normalize_ticker
 
@@ -32,6 +41,27 @@ ANALYSIS_PREFIX = "ANALYSIS#"
 ANALYZABLE_FORMS = ("10-K", "10-Q")
 ANALYZABLE_STATUSES = frozenset({"INGESTED"})
 RUN_TTL_DAYS = 90
+TRANSCRIPT_ANALYSIS_PREFIX = "TRANSCRIPT_ANALYSIS#"
+TRANSCRIPT_KEY_PREFIX = "raw/transcripts/"
+GUIDANCE_PREFIX = "GUIDANCE#"
+GUIDANCE_ITEM_FIELDS = (
+    "metric",
+    "metric_as_stated",
+    "period_type",
+    "period_label",
+    "period_key",
+    "value_text",
+    "qualifier",
+    "kind",
+    "direction_vs_prior",
+    "direction_source",
+    "prior_value_text",
+    "speaker",
+    "speaker_title",
+    "quote",
+    "verified",
+    "unverified_numbers",
+)
 
 
 class TargetNotFoundError(LookupError):
@@ -45,6 +75,32 @@ def analysis_sk(filing_date: str, accession: str) -> str:
 def analysis_s3_key(cik: str, accession: str, generated_at: datetime) -> str:
     stamp = generated_at.strftime("%Y%m%dT%H%M%SZ")
     return f"analyses/cik={cik}/accession={accession}/{stamp}.json"
+
+
+def transcript_analysis_sk(quarter: str) -> str:
+    return f"{TRANSCRIPT_ANALYSIS_PREFIX}{quarter}"
+
+
+def transcript_analysis_s3_key(cik: str, quarter: str, generated_at: datetime) -> str:
+    stamp = generated_at.strftime("%Y%m%dT%H%M%SZ")
+    return f"analyses/transcripts/cik={cik}/quarter={quarter}/{stamp}.json"
+
+
+def guidance_prefix(quarter: str) -> str:
+    return f"{GUIDANCE_PREFIX}{quarter}#"
+
+
+def guidance_item_sk(quarter: str, index: int) -> str:
+    return f"{guidance_prefix(quarter)}{index:02d}"
+
+
+def guidance_item_view(item: dict[str, Any], ticker: str, generated_at: str) -> dict[str, Any]:
+    """Allow-listed attributes of one ``GUIDANCE#`` item (small: no transcript text)."""
+    return {
+        **{k: item.get(k) for k in GUIDANCE_ITEM_FIELDS},
+        "ticker": ticker,
+        "generated_at": generated_at,
+    }
 
 
 def to_dynamo(value: Any) -> Any:
@@ -152,6 +208,88 @@ class AgentRepository:
     def get_record_json(self, key: str) -> dict[str, Any] | None:
         raw = self.store.get_object(key)
         return json.loads(raw) if raw else None
+
+    # -- earnings call transcripts ------------------------------------------
+    def transcript_item(self, cik: str, quarter: str) -> dict[str, Any] | None:
+        return self.table.get_item(
+            Key={"PK": company_pk(cik), "SK": tr.transcript_sk(quarter)}
+        ).get("Item")
+
+    def resolve_transcript(self, cik: str, quarter: str | None = None) -> dict[str, Any]:
+        """The requested stored call, else the newest stored one."""
+        if quarter:
+            item = self.transcript_item(cik, quarter)
+            if not item:
+                raise TargetNotFoundError(f"no earnings call transcript for {quarter}")
+            if item.get("status") != tr.STORED:
+                raise TargetNotFoundError(
+                    f"the {quarter} transcript is not stored (status {item.get('status')})"
+                )
+            return item
+        resp = self.table.query(
+            KeyConditionExpression=Key("PK").eq(company_pk(cik))
+            & Key("SK").begins_with(tr.TRANSCRIPT_PREFIX),
+            ScanIndexForward=False,  # TRANSCRIPT#<YYYYQn>: newest quarter first
+        )
+        for item in resp.get("Items", []):
+            if item.get("status") == tr.STORED:
+                return item
+        raise TargetNotFoundError("no stored earnings call transcript to analyze")
+
+    def transcript_document(self, item: dict[str, Any]) -> dict[str, Any] | None:
+        key = item.get("s3_key")
+        if not isinstance(key, str) or not key.startswith(TRANSCRIPT_KEY_PREFIX):
+            return None
+        raw = self.store.get_object(key)
+        return json.loads(raw) if raw else None
+
+    def get_transcript_analysis(self, cik: str, quarter: str) -> dict[str, Any] | None:
+        return self.table.get_item(
+            Key={"PK": company_pk(cik), "SK": transcript_analysis_sk(quarter)}
+        ).get("Item")
+
+    def put_transcript_analysis(self, cik: str, quarter: str, item: dict[str, Any]) -> None:
+        self.table.put_item(
+            Item={
+                **to_dynamo(item),
+                "PK": company_pk(cik),
+                "SK": transcript_analysis_sk(quarter),
+                "type": "TRANSCRIPT_ANALYSIS",
+            }
+        )
+
+    def guidance_items(self, cik: str, quarter: str) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        kwargs: dict[str, Any] = {
+            "KeyConditionExpression": Key("PK").eq(company_pk(cik))
+            & Key("SK").begins_with(guidance_prefix(quarter)),
+        }
+        while True:
+            resp = self.table.query(**kwargs)
+            items.extend(resp.get("Items", []))
+            if "LastEvaluatedKey" not in resp:
+                return items
+            kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
+
+    def replace_guidance_items(self, cik: str, quarter: str, items: list[dict[str, Any]]) -> None:
+        """Write the quarter's guidance items, then delete stale ones (no gap, no leftovers)."""
+        existing = {str(i["SK"]) for i in self.guidance_items(cik, quarter)}
+        keep = set()
+        for index, item in enumerate(items):
+            sk = guidance_item_sk(quarter, index)
+            keep.add(sk)
+            self.table.put_item(
+                Item={
+                    **to_dynamo(item),
+                    "PK": company_pk(cik),
+                    "SK": sk,
+                    "type": "GUIDANCE",
+                    "quarter": quarter,
+                    "index": index,
+                }
+            )
+        for sk in sorted(existing - keep):
+            self.table.delete_item(Key={"PK": company_pk(cik), "SK": sk})
 
     # -- run log -----------------------------------------------------------
     def put_run(self, started_at: str, run_id: str, attrs: dict[str, Any], now_epoch: int) -> None:

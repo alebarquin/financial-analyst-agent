@@ -82,6 +82,7 @@ def test_every_admin_route_is_deployed_with_the_jwt_authorizer():
         "POST /admin/ai/dry-run",
         "GET /admin/ai/dry-run/{dry_run_id}",
         "GET /admin/ai/runs/{run_id}",
+        "POST /admin/ai/transcripts/analyze",
     }
     for route in admin_routes:
         assert deployed.get(route) == "true", route
