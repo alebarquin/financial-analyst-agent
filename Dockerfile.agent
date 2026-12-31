@@ -5,23 +5,25 @@
 FROM public.ecr.aws/lambda/python:3.13
 
 # OS security fixes released after the base image was built (AL2023: dnf or
-# microdnf depending on the image flavor). Keeps Trivy at 0 fixable HIGH/CRITICAL.
+# microdnf depending on the image flavor). AL2023 locks the package manager to
+# the image's release, so --releasever=latest is required to pick up fixes.
+# Keeps Trivy at 0 fixable HIGH/CRITICAL.
 RUN set -eux; \
     if command -v dnf >/dev/null 2>&1; then \
-        dnf -y upgrade --refresh && dnf clean all; \
+        dnf -y upgrade --releasever=latest --refresh && dnf clean all; \
     else \
-        microdnf -y upgrade && microdnf clean all; \
+        microdnf --releasever=latest -y upgrade && microdnf clean all; \
     fi; \
     rm -rf /var/cache/dnf /var/cache/yum
 
 # Wheels only (no compilers in the image); no pip cache in the layer. The
-# image's own pip/setuptools are upgraded so their CVEs do not ship either.
+# image's own pip/setuptools are upgraded (setuptools>=78.1.1 for
+# CVE-2025-47273) and any stale bundled setuptools 70.3.0 wheel/dist-info is
+# removed so Trivy does not flag it.
 COPY requirements-agent.txt /tmp/requirements-agent.txt
 RUN set -eux; \
-    python -m pip install --no-cache-dir --upgrade pip; \
-    if python -m pip show setuptools >/dev/null 2>&1; then \
-        python -m pip install --no-cache-dir --upgrade setuptools; \
-    fi; \
+    python -m pip install --no-cache-dir --upgrade pip 'setuptools>=78.1.1'; \
+    find /var/lang /usr -depth -name 'setuptools-70.3.0*' -exec rm -rf {} +; \
     python -m pip install --no-cache-dir --only-binary=:all: \
         --target "${LAMBDA_TASK_ROOT}" -r /tmp/requirements-agent.txt; \
     rm -f /tmp/requirements-agent.txt
