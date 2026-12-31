@@ -837,12 +837,22 @@ def reset_deployments_cache() -> None:
     _deployments_memory.clear()
 
 
+# Matches the description written by scripts/deploy_lambdas.py:
+# "CD: {service} v{current} -> v{target}".
+DEPLOYMENT_DESCRIPTION_RE = re.compile(r"\bv(\d+)\s*->\s*v(\d+)\b")
+
+
 def _appspec_versions(info: dict[str, Any]) -> tuple[str | None, str | None]:
+    """``(version, previous_version)`` of a deployment.
+
+    GetDeployment / BatchGetDeployments only return the AppSpec ``sha256``
+    (never ``content``), so the deployment description is the fallback.
+    """
     content = ((info.get("revision") or {}).get("appSpecContent") or {}).get("content")
     try:
         spec = json.loads(content) if content else {}
     except (TypeError, ValueError):
-        return None, None
+        spec = {}
     for entry in spec.get("Resources") or [] if isinstance(spec, dict) else []:
         for resource in entry.values() if isinstance(entry, dict) else []:
             if isinstance(resource, dict) and resource.get("Type") == "AWS::Lambda::Function":
@@ -852,6 +862,9 @@ def _appspec_versions(info: dict[str, Any]) -> tuple[str | None, str | None]:
                     str(target) if target not in (None, "") else None,
                     str(current) if current not in (None, "") else None,
                 )
+    match = DEPLOYMENT_DESCRIPTION_RE.search(str(info.get("description") or ""))
+    if match:
+        return match.group(2), match.group(1)
     return None, None
 
 
