@@ -89,7 +89,7 @@ resource "aws_iam_policy" "ci_guardrails" {
 ###############################################################################
 resource "aws_iam_role" "deploy" {
   name                 = local.deploy_role_name
-  description          = "GitHub Actions deploy role for ${local.p} (main branch only)."
+  description          = "GitHub Actions deploy role for ${local.p} (main branch and the dev environment only)."
   assume_role_policy   = data.aws_iam_policy_document.trust_deploy.json
   max_session_duration = var.max_session_duration
 }

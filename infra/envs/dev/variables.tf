@@ -167,3 +167,18 @@ variable "cors_allowed_origins" {
   default = ["http://localhost:3000", "https://financial-analyst-agent-tau.vercel.app",
   "https://financial-analyst-agent.vercel.app"]
 }
+
+###############################################################################
+# Continuous delivery (CodeDeploy demos)
+###############################################################################
+variable "app_release" {
+  description = "Release label returned by GET /health. Bump it for a harmless change that publishes a new API version (canary demo)."
+  type        = string
+  default     = "1"
+}
+
+variable "api_force_health_fail" {
+  description = "Forced-rollback demo: GET /health returns 500, the pre-traffic hook fails and CodeDeploy keeps the current version. Keep false."
+  type        = bool
+  default     = false
+}

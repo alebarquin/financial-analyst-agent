@@ -11,6 +11,7 @@ from typing import Any
 import boto3
 import pytest
 
+import financial_analyst
 from financial_analyst import config
 from financial_analyst.api import handler as api_handler
 from financial_analyst.api import service
@@ -58,8 +59,10 @@ class FakeCostExplorer:
 @pytest.fixture(autouse=True)
 def _reset_caches():
     service.reset_ticker_cache()
+    service.reset_deployments_cache()
     yield
     service.reset_ticker_cache()
+    service.reset_deployments_cache()
 
 
 @pytest.fixture
@@ -314,11 +317,41 @@ def msft_history() -> list[dict]:
 # ---------------------------------------------------------------------------
 # Routing / plumbing
 # ---------------------------------------------------------------------------
-def test_health(api):
+def test_health(api, monkeypatch):
+    monkeypatch.delenv("FORCE_HEALTH_FAIL", raising=False)
+    monkeypatch.delenv("APP_RELEASE", raising=False)
     assert call(api, "GET", "/health") == (
         200,
-        {"status": "ok", "service": "financial-analyst-agent-api"},
+        {
+            "status": "ok",
+            "service": "financial-analyst-agent-api",
+            "version": financial_analyst.__version__,
+            "release": "1",
+        },
     )
+
+
+def test_health_reports_release(api, monkeypatch):
+    monkeypatch.setenv("APP_RELEASE", "2026.12.31-canary")
+    monkeypatch.setenv("FORCE_HEALTH_FAIL", "false")
+    code, body = call(api, "GET", "/health")
+    assert code == 200 and body["release"] == "2026.12.31-canary"
+
+
+@pytest.mark.parametrize("value", ["true", "TRUE", "1", "yes"])
+def test_force_health_fail(api, monkeypatch, value):
+    monkeypatch.setenv("FORCE_HEALTH_FAIL", value)
+    code, body = call(api, "GET", "/health")
+    assert code == 500
+    assert body["status"] == "error" and body["reason"] == "forced_failure"
+    # Only /health is affected.
+    assert call(api, "GET", "/companies")[0] == 200
+
+
+@pytest.mark.parametrize("value", ["false", "", "0", "no"])
+def test_force_health_fail_off(api, monkeypatch, value):
+    monkeypatch.setenv("FORCE_HEALTH_FAIL", value)
+    assert call(api, "GET", "/health")[0] == 200
 
 
 @pytest.mark.parametrize(
@@ -1147,3 +1180,189 @@ def test_scheduler_add_company_sector_and_reenable(api, aws, fake_sec):
     again = scheduler.add_company(deps, "MSFT", TODAY, reenable=True)
     assert again["status"] == "reenabled" and again["backfill"]["enqueued"] == 0
     assert api.store.get_watchlist_item(MSFT)["enabled"] is True
+
+
+# ---------------------------------------------------------------------------
+# GET /deployments
+# ---------------------------------------------------------------------------
+class _ClientError(Exception):
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.response = {"Error": {"Code": code}}
+
+
+def _appspec(current: str, target: str) -> str:
+    return json.dumps(
+        {
+            "version": 0.0,
+            "Resources": [
+                {
+                    "x": {
+                        "Type": "AWS::Lambda::Function",
+                        "Properties": {
+                            "Name": "financial-analyst-agent-api",
+                            "Alias": "live",
+                            "CurrentVersion": current,
+                            "TargetVersion": target,
+                        },
+                    }
+                }
+            ],
+        }
+    )
+
+
+def _info(deployment_id, group, status, minute, current="1", target="2", **extra):
+    started = datetime(2026, 12, 31, 10, minute, tzinfo=UTC)
+    return {
+        "deploymentId": deployment_id,
+        "applicationName": "financial-analyst-agent-lambdas",
+        "deploymentGroupName": group,
+        "status": status,
+        "createTime": started,
+        "startTime": started,
+        "completeTime": started + timedelta(minutes=6) if status != "InProgress" else None,
+        "creator": extra.pop("creator", "user"),
+        "revision": {
+            "revisionType": "AppSpecContent",
+            "appSpecContent": {"content": _appspec(current, target)},
+        },
+        **extra,
+    }
+
+
+class FakeCodeDeploy:
+    def __init__(self, infos: list[dict[str, Any]], missing_groups=(), fail=False) -> None:
+        self.infos = {i["deploymentId"]: i for i in infos}
+        self.missing_groups = set(missing_groups)
+        self.fail = fail
+        self.calls: list[tuple[str, Any]] = []
+
+    def list_deployments(self, applicationName, deploymentGroupName):
+        self.calls.append(("list", deploymentGroupName))
+        assert applicationName == "financial-analyst-agent-lambdas"
+        if self.fail:
+            raise RuntimeError("AccessDenied arn:aws:iam::123456789012:role/x")
+        if deploymentGroupName in self.missing_groups:
+            raise _ClientError("DeploymentGroupDoesNotExistException")
+        ids = [
+            i["deploymentId"]
+            for i in sorted(self.infos.values(), key=lambda i: i["createTime"], reverse=True)
+            if i["deploymentGroupName"] == deploymentGroupName
+        ]
+        return {"deployments": ids}
+
+    def batch_get_deployments(self, deploymentIds):
+        self.calls.append(("batch", len(deploymentIds)))
+        assert len(deploymentIds) <= 25
+        return {"deploymentsInfo": [self.infos[i] for i in deploymentIds]}
+
+
+def with_codedeploy(api: ApiDeps, fake: FakeCodeDeploy) -> ApiDeps:
+    api.codedeploy = fake
+    api.codedeploy_app = "financial-analyst-agent-lambdas"
+    return api
+
+
+def test_deployments_clean_view_newest_first(api):
+    rollback_msg = (
+        "Deployment failed: lifecycle hook arn:aws:lambda:us-east-1:123456789012:function:"
+        "financial-analyst-agent-deploy-hook failed; rolled back"
+    )
+    fake = FakeCodeDeploy(
+        [
+            _info("d-OLD", "ingest", "Succeeded", 1, "3", "4"),
+            _info(
+                "d-FAIL",
+                "api",
+                "Stopped",
+                20,
+                "7",
+                "8",
+                errorInformation={"code": "HOOK_FAILED", "message": rollback_msg},
+                rollbackInfo={"rollbackDeploymentId": "d-RB"},
+            ),
+            _info("d-RB", "api", "Succeeded", 25, "8", "7", creator="codeDeployRollback"),
+            _info("d-NEW", "scheduler", "InProgress", 30, "1", "2"),
+        ]
+    )
+    code, body = call(with_codedeploy(api, fake), "GET", "/deployments")
+    assert code == 200 and body["available"] is True
+    assert [d["id"] for d in body["deployments"]] == ["d-NEW", "d-RB", "d-FAIL", "d-OLD"]
+    failed = body["deployments"][2]
+    assert failed == {
+        "id": "d-FAIL",
+        "service": "api",
+        "status": "Stopped",
+        "version": "8",
+        "previous_version": "7",
+        "started_at": "2026-12-31T10:20:00Z",
+        "ended_at": "2026-12-31T10:26:00Z",
+        "rolled_back": True,
+        "rollback_reason": (
+            "Deployment failed: lifecycle hook function:financial-analyst-agent-deploy-hook "
+            "failed; rolled back"
+        ),
+        "is_rollback": False,
+    }
+    newest = body["deployments"][0]
+    assert newest["ended_at"] is None and newest["rolled_back"] is False
+    assert newest["rollback_reason"] is None
+    assert body["deployments"][1]["is_rollback"] is True
+    raw = json.dumps(body)
+    assert "123456789012" not in raw and "arn:" not in raw
+
+
+def test_deployments_limit_15_and_batches(api):
+    infos = [
+        _info(f"d-{g}{n:02d}", g, "Succeeded", n)
+        for g in ("api", "ingest", "scheduler")
+        for n in range(20)
+    ]
+    fake = FakeCodeDeploy(infos)
+    body = service.list_deployments(with_codedeploy(api, fake))
+    assert len(body["deployments"]) == 15
+    starts = [d["started_at"] for d in body["deployments"]]
+    assert starts == sorted(starts, reverse=True)
+    # 15 ids per group (45) -> two BatchGetDeployments calls (max 25 ids each).
+    assert [c for c in fake.calls if c[0] == "batch"] == [("batch", 25), ("batch", 20)]
+
+
+def test_deployments_empty_and_missing_groups(api):
+    fake = FakeCodeDeploy([], missing_groups={"ingest", "scheduler"})
+    assert service.list_deployments(with_codedeploy(api, fake)) == {
+        "deployments": [],
+        "available": True,
+    }
+
+
+def test_deployments_unavailable_on_error(api):
+    body = service.list_deployments(with_codedeploy(api, FakeCodeDeploy([], fail=True)))
+    assert body == {"deployments": [], "available": False}
+
+
+def test_deployments_unavailable_without_client(api):
+    assert call(api, "GET", "/deployments") == (200, {"deployments": [], "available": False})
+
+
+def test_deployments_are_cached_briefly(api, monkeypatch):
+    fake = FakeCodeDeploy([_info("d-1", "api", "Succeeded", 1)])
+    with_codedeploy(api, fake)
+    clock = {"t": 1000.0}
+    monkeypatch.setattr(service.time, "monotonic", lambda: clock["t"])
+    service.list_deployments(api)
+    calls = len(fake.calls)
+    clock["t"] += 10
+    service.list_deployments(api)
+    assert len(fake.calls) == calls  # served from memory
+    clock["t"] += 60
+    service.list_deployments(api)
+    assert len(fake.calls) > calls
+
+
+def test_deployment_view_tolerates_missing_appspec():
+    view = service.deployment_view(
+        {"deploymentId": "d-X", "deploymentGroupName": "api", "status": "Failed"}
+    )
+    assert (view["version"], view["previous_version"], view["started_at"]) == (None, None, None)
+    assert view["rolled_back"] is False

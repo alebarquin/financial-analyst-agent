@@ -16,14 +16,16 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from financial_analyst import config
+from financial_analyst import __version__, config
 from financial_analyst.ingest import scheduler
 from financial_analyst.ingest.runtime import Deps, Settings
 from financial_analyst.ingest.sec_client import SecError
@@ -34,6 +36,7 @@ from financial_analyst.ingest.tickers import (
     normalize_ticker,
 )
 from financial_analyst.ingest.xbrl import ANNUAL, QUARTERLY, STORED_METRICS
+from financial_analyst.redact import redact
 
 log = logging.getLogger(__name__)
 
@@ -155,6 +158,8 @@ class ApiDeps:
     ce: Any = None
     dlq_url: str = ""
     project_prefix: str = f"{config.PROJECT}-"
+    codedeploy: Any = None
+    codedeploy_app: str = ""
     _sec: Any = field(default=None, repr=False)
 
     def sec(self) -> Any:
@@ -786,5 +791,146 @@ def get_status(deps: ApiDeps) -> dict[str, Any]:
     }
 
 
-def health() -> dict[str, Any]:
-    return {"status": "ok", "service": SERVICE_NAME}
+# ---------------------------------------------------------------------------
+# Health
+# ---------------------------------------------------------------------------
+FORCE_HEALTH_FAIL_ENV = "FORCE_HEALTH_FAIL"
+APP_RELEASE_ENV = "APP_RELEASE"
+
+
+def _flag(value: Any) -> bool:
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def health(env: Mapping[str, str] | None = None) -> tuple[int, dict[str, Any]]:
+    """``GET /health``: 200 ``ok``, or 500 when FORCE_HEALTH_FAIL is set.
+
+    FORCE_HEALTH_FAIL (Terraform ``api_force_health_fail``) exists only to
+    demonstrate the CodeDeploy pre-traffic hook failing and rolling back.
+    ``release`` (Terraform ``app_release``) lets a harmless change publish a new
+    Lambda version for the canary demo.
+    """
+    env = os.environ if env is None else env
+    base = {
+        "service": SERVICE_NAME,
+        "version": __version__,
+        "release": env.get(APP_RELEASE_ENV) or "1",
+    }
+    if _flag(env.get(FORCE_HEALTH_FAIL_ENV)):
+        return 500, {"status": "error", "reason": "forced_failure", **base}
+    return 200, {"status": "ok", **base}
+
+
+# ---------------------------------------------------------------------------
+# Deployments (CodeDeploy blue/green history of the three Lambdas)
+# ---------------------------------------------------------------------------
+DEPLOYMENT_GROUPS = ("api", "ingest", "scheduler")
+DEPLOYMENTS_LIMIT = 15
+DEPLOYMENTS_TTL_SECONDS = 30.0
+BATCH_GET_MAX = 25  # BatchGetDeployments limit
+FAILED_STATUSES = frozenset({"Failed", "Stopped"})
+
+_deployments_memory: dict[str, Any] = {}
+
+
+def reset_deployments_cache() -> None:
+    _deployments_memory.clear()
+
+
+def _appspec_versions(info: dict[str, Any]) -> tuple[str | None, str | None]:
+    content = ((info.get("revision") or {}).get("appSpecContent") or {}).get("content")
+    try:
+        spec = json.loads(content) if content else {}
+    except (TypeError, ValueError):
+        return None, None
+    for entry in spec.get("Resources") or [] if isinstance(spec, dict) else []:
+        for resource in entry.values() if isinstance(entry, dict) else []:
+            if isinstance(resource, dict) and resource.get("Type") == "AWS::Lambda::Function":
+                props = resource.get("Properties") or {}
+                current, target = props.get("CurrentVersion"), props.get("TargetVersion")
+                return (
+                    str(target) if target not in (None, "") else None,
+                    str(current) if current not in (None, "") else None,
+                )
+    return None, None
+
+
+def _ts(value: Any) -> str | None:
+    return _iso(value) if isinstance(value, datetime) else None
+
+
+def deployment_view(info: dict[str, Any]) -> dict[str, Any]:
+    """One deployment without ARNs, account ids or internal URLs."""
+    version, previous = _appspec_versions(info)
+    rollback = info.get("rollbackInfo") or {}
+    error = info.get("errorInformation") or {}
+    status = info.get("status")
+    rolled_back = bool(rollback.get("rollbackDeploymentId")) or (
+        status in FAILED_STATUSES and "roll" in str(rollback.get("rollbackMessage") or "").lower()
+    )
+    reason = error.get("message") or rollback.get("rollbackMessage")
+    if status not in FAILED_STATUSES and not rolled_back:
+        reason = None
+    started = info.get("startTime") or info.get("createTime")
+    return {
+        "id": info.get("deploymentId"),
+        "service": info.get("deploymentGroupName"),
+        "status": status,
+        "version": version,
+        "previous_version": previous,
+        "started_at": _ts(started),
+        "ended_at": _ts(info.get("completeTime")),
+        "rolled_back": rolled_back,
+        "rollback_reason": redact(reason, 300) if reason else None,
+        "is_rollback": info.get("creator") == "codeDeployRollback",
+        "_sort": started if isinstance(started, datetime) else None,
+    }
+
+
+def _recent_deployment_ids(deps: ApiDeps) -> list[str]:
+    ids: list[str] = []
+    for group in DEPLOYMENT_GROUPS:
+        try:
+            # Newest first; the first page is plenty for the 15 most recent.
+            resp = deps.codedeploy.list_deployments(
+                applicationName=deps.codedeploy_app, deploymentGroupName=group
+            )
+        except Exception as exc:
+            code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
+            if code in {"DeploymentGroupDoesNotExistException", "ApplicationDoesNotExistException"}:
+                continue  # not created yet: simply no history
+            raise
+        ids.extend(resp.get("deployments", [])[:DEPLOYMENTS_LIMIT])
+    return ids
+
+
+def list_deployments(deps: ApiDeps) -> dict[str, Any]:
+    """``GET /deployments``: up to 15 most recent deployments, newest first.
+
+    Cached in memory for 30 s (the endpoint is public). Never raises: CodeDeploy
+    errors return ``available: false``.
+    """
+    if deps.codedeploy is None or not deps.codedeploy_app:
+        return {"deployments": [], "available": False}
+    cached = _deployments_memory.get("entry")
+    if cached and time.monotonic() - cached[0] < DEPLOYMENTS_TTL_SECONDS:
+        return cached[1]
+    try:
+        ids = _recent_deployment_ids(deps)
+        infos: list[dict[str, Any]] = []
+        for start in range(0, len(ids), BATCH_GET_MAX):
+            resp = deps.codedeploy.batch_get_deployments(
+                deploymentIds=ids[start : start + BATCH_GET_MAX]
+            )
+            infos.extend(resp.get("deploymentsInfo", []))
+    except Exception:
+        log.warning("CodeDeploy deployment history unavailable", exc_info=True)
+        return {"deployments": [], "available": False}
+    views = [deployment_view(i) for i in infos if i.get("deploymentGroupName") in DEPLOYMENT_GROUPS]
+    epoch = datetime.min.replace(tzinfo=UTC)
+    views.sort(key=lambda v: (v["_sort"] or epoch, v["id"] or ""), reverse=True)
+    for view in views:
+        view.pop("_sort")
+    result = {"deployments": views[:DEPLOYMENTS_LIMIT], "available": True}
+    _deployments_memory["entry"] = (time.monotonic(), result)
+    return result

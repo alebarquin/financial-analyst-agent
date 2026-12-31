@@ -183,10 +183,11 @@ resource "aws_iam_role" "schedule_invoke" {
 
 data "aws_iam_policy_document" "schedule_invoke" {
   statement {
-    sid       = "InvokeSchedulerLambda"
-    effect    = "Allow"
-    actions   = ["lambda:InvokeFunction"]
-    resources = [aws_lambda_function.scheduler.arn]
+    sid     = "InvokeSchedulerLambda"
+    effect  = "Allow"
+    actions = ["lambda:InvokeFunction"]
+    # The schedule targets the live alias; a qualified ARN needs its own grant.
+    resources = [aws_lambda_alias.scheduler_live.arn]
   }
 }
 

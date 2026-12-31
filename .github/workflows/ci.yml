@@ -2,6 +2,8 @@ name: ci
 
 # Never use pull_request_target: PR code must never run with repository secrets
 # or write tokens. Fork PRs get no OIDC token, so their plan job is skipped.
+# Lean by design: standard ubuntu-latest runners, short timeouts, pip/npm
+# caches, path filters (the `changes` job), superseded PR runs cancelled, no cron.
 on:
   pull_request:
   push:
@@ -34,6 +36,54 @@ env:
 # falls back to pattern checks only.
 
 jobs:
+  # Path filters computed with git diff (no third-party action). Every filter
+  # also matches this workflow file. Unknown ranges (new branch, force push,
+  # first commit) run everything.
+  changes:
+    name: changes (path filters)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      python: ${{ steps.filter.outputs.python }}
+      web: ${{ steps.filter.outputs.web }}
+      infra: ${{ steps.filter.outputs.infra }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compute path filters
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_AFTER: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          all=false
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            range="${PR_BASE}...${PR_HEAD}"
+          else
+            range="${PUSH_BEFORE}..${PUSH_AFTER}"
+          fi
+          if ! files="$(git diff --name-only "${range}" 2>/dev/null)"; then
+            echo "::notice::Could not diff ${range}; running every job."
+            all=true
+          fi
+          match() {
+            if [ "${all}" = true ] || grep -qE "$1" <<<"${files}"; then echo true; else echo false; fi
+          }
+          {
+            # web/scripts + web/vercel.json: tests/test_vercel_ignore.py covers them.
+            echo "python=$(match '^(src/|tests/|scripts/|web/scripts/|web/vercel\.json$|pyproject\.toml$|requirements-dev\.txt$|\.github/workflows/ci\.yml$)')"
+            echo "web=$(match '^(web/|\.github/workflows/ci\.yml$)')"
+            echo "infra=$(match '^(infra/|src/|\.github/workflows/ci\.yml$)')"
+          } | tee -a "$GITHUB_OUTPUT"
+
+  # Always runs (no path filter): secrets can hide in any file.
   secret-scan:
     name: secret scan (gitleaks + identifiers)
     runs-on: ubuntu-latest
@@ -95,6 +145,8 @@ jobs:
 
   python:
     name: python (ruff + pytest)
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -124,6 +176,8 @@ jobs:
 
   web:
     name: web (lint + typecheck + build)
+    needs: changes
+    if: needs.changes.outputs.web == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     defaults:
@@ -161,6 +215,8 @@ jobs:
 
   terraform-static:
     name: terraform (fmt + validate)
+    needs: changes
+    if: needs.changes.outputs.infra == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -188,17 +244,20 @@ jobs:
 
   terraform-plan:
     name: terraform plan (envs/dev)
-    needs: terraform-static
-    # Skip for fork PRs and Dependabot: they never receive OIDC credentials.
+    needs: [changes, terraform-static]
+    # Only when infra (or the Lambda source it packages) changed. Skip for fork
+    # PRs and Dependabot: they never receive OIDC credentials.
     if: >-
-      github.event_name == 'push' ||
-      (github.event.pull_request.head.repo.full_name == github.repository &&
-       github.actor != 'dependabot[bot]')
+      needs.changes.outputs.infra == 'true' &&
+      (github.event_name == 'push' ||
+       (github.event.pull_request.head.repo.full_name == github.repository &&
+        github.actor != 'dependabot[bot]'))
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     permissions:
       contents: read
       id-token: write # OIDC token for AWS STS
+      pull-requests: write # the single plan comment (this job only)
     env:
       # push to main -> deploy role (trusts main only)
       # pull_request  -> read-only plan role (trusts pull_request only)
@@ -286,33 +345,72 @@ jobs:
           -backend-config="bucket=financial-analyst-agent-tfstate-${EXPECTED_AWS_ACCOUNT_ID}"
 
       # -lock=false: CI never applies, and the plan role is strictly read-only
-      # (it cannot write the S3 lock file). Logs are masked by GitHub; the job
-      # summary is redacted explicitly before it is written.
+      # (it cannot write the S3 lock file). Raw Terraform output never reaches
+      # the log: plan/show output goes to files and only the redacted version
+      # (scripts/redact_tf_output.py: account id, e-mails, execute-api hosts,
+      # Cognito ids, ARNs/ids/URLs) is printed, summarized and commented.
       - name: terraform plan
         if: steps.role.outputs.configured == 'true'
         working-directory: infra/envs/dev
+        env:
+          REDACT: >-
+            python3 ../../../scripts/redact_tf_output.py
+            --secret-env EXPECTED_AWS_ACCOUNT_ID --secret-env ALERT_EMAIL
+            --secret-env BUDGET_ALERT_EMAIL --secret-env SEC_CONTACT_EMAIL
         run: |
           set -euo pipefail
-          terraform plan -lock=false -no-color -out=tfplan
-          terraform show -no-color tfplan > "${RUNNER_TEMP}/plan.txt"
-          python3 - "${RUNNER_TEMP}/plan.txt" <<'PY'
-          import os, re, sys
-          path = sys.argv[1]
-          text = open(path, encoding="utf-8").read()
-          for name in ("EXPECTED_AWS_ACCOUNT_ID", "ALERT_EMAIL", "BUDGET_ALERT_EMAIL", "SEC_CONTACT_EMAIL"):
-              value = os.environ.get(name, "")
-              if value:
-                  text = re.sub(re.escape(value), f"<{name.lower()}>", text, flags=re.IGNORECASE)
-          text = re.sub(r"(?<![0-9])[0-9]{12}(?![0-9])", "<account-id>", text)
-          open(path, "w", encoding="utf-8").write(text)
-          PY
+          raw="${RUNNER_TEMP}/plan-raw.txt"
+          if ! terraform plan -lock=false -no-color -input=false -out=tfplan > "${raw}" 2>&1; then
+            ${REDACT} < "${raw}"
+            echo "::error::terraform plan failed (redacted output above)."
+            exit 1
+          fi
+          terraform show -no-color tfplan > "${raw}"
+          ${REDACT} < "${raw}" > "${RUNNER_TEMP}/plan.txt"
+          ${REDACT} --summary < "${raw}" > "${RUNNER_TEMP}/plan-summary.txt"
+          rm -f "${raw}"
+          echo "::group::terraform plan (redacted)"
+          cat "${RUNNER_TEMP}/plan.txt"
+          echo "::endgroup::"
           {
+            echo '<!-- terraform-plan:envs/dev -->'
             echo "### terraform plan (infra/envs/dev)"
-            echo '<details><summary>Show plan</summary>'
+            echo
+            echo "Commit \`${GITHUB_SHA::7}\` · redacted (no account ids, e-mails, ARNs, ids or URLs)"
             echo
             echo '```'
-            head -c 60000 "${RUNNER_TEMP}/plan.txt"
+            cat "${RUNNER_TEMP}/plan-summary.txt"
+            echo '```'
+            echo
+            echo '<details><summary>Show full plan (redacted)</summary>'
+            echo
+            echo '```'
+            head -c 50000 "${RUNNER_TEMP}/plan.txt"
             echo
             echo '```'
             echo '</details>'
-          } >> "$GITHUB_STEP_SUMMARY"
+          } > "${RUNNER_TEMP}/plan-comment.md"
+          cat "${RUNNER_TEMP}/plan-comment.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # One comment per PR, found by its marker and updated in place.
+      - name: Post or update the PR plan comment
+        if: steps.role.outputs.configured == 'true' && github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          marker='<!-- terraform-plan:envs/dev -->'
+          comment_id="$(gh api --paginate "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+            --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"${marker}\"))) | .id" \
+            | sed -n 1p)" # sed reads all input: no SIGPIPE under pipefail
+          if [ -n "${comment_id}" ]; then
+            gh api -X PATCH "repos/${REPO}/issues/comments/${comment_id}" \
+              -F "body=@${RUNNER_TEMP}/plan-comment.md" > /dev/null
+            echo "Updated the plan comment."
+          else
+            gh api -X POST "repos/${REPO}/issues/${PR_NUMBER}/comments" \
+              -F "body=@${RUNNER_TEMP}/plan-comment.md" > /dev/null
+            echo "Posted the plan comment."
+          fi

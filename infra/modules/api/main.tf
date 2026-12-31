@@ -14,6 +14,7 @@ locals {
     "GET /companies/{ticker}"    = false
     "GET /search/tickers"        = false
     "GET /status"                = false
+    "GET /deployments"           = false
     "POST /companies"            = true
     "DELETE /companies/{ticker}" = true
   }
@@ -103,9 +104,10 @@ resource "aws_apigatewayv2_authorizer" "cognito" {
 }
 
 resource "aws_apigatewayv2_integration" "lambda" {
-  api_id                 = aws_apigatewayv2_api.this.id
-  integration_type       = "AWS_PROXY"
-  integration_uri        = aws_lambda_function.api.invoke_arn
+  api_id           = aws_apigatewayv2_api.this.id
+  integration_type = "AWS_PROXY"
+  # The live alias, never $LATEST: CodeDeploy shifts the alias between versions.
+  integration_uri        = aws_lambda_alias.api_live.invoke_arn
   payload_format_version = "2.0"
   timeout_milliseconds   = 30000
 }
@@ -132,10 +134,13 @@ resource "aws_apigatewayv2_stage" "default" {
   }
 }
 
+# Scoped to the live alias: API Gateway can invoke neither $LATEST nor a
+# specific version directly.
 resource "aws_lambda_permission" "apigateway" {
   statement_id  = "AllowHttpApiInvoke"
   action        = "lambda:InvokeFunction"
   function_name = aws_lambda_function.api.function_name
+  qualifier     = aws_lambda_alias.api_live.name
   principal     = "apigateway.amazonaws.com"
   source_arn    = "${aws_apigatewayv2_api.this.execution_arn}/*/*"
 }
@@ -160,6 +165,10 @@ resource "aws_lambda_function" "api" {
   timeout          = var.timeout
   memory_size      = var.memory_size
 
+  # Every code or configuration change publishes a new immutable version;
+  # CodeDeploy then shifts the live alias to it (canary, see modules/codedeploy).
+  publish = true
+
   environment {
     variables = {
       DATA_TABLE_NAME   = var.table_name
@@ -171,6 +180,11 @@ resource "aws_lambda_function" "api" {
       PROJECT_PREFIX    = "${var.project_name}-"
       BACKFILL_YEARS    = tostring(var.backfill_years)
       TRACKED_FORMS     = join(",", var.tracked_forms)
+      # CD demo switches: a new release publishes a new version (canary demo);
+      # FORCE_HEALTH_FAIL makes GET /health return 500 (forced-rollback demo).
+      APP_RELEASE         = var.app_release
+      FORCE_HEALTH_FAIL   = var.force_health_fail ? "true" : "false"
+      CODEDEPLOY_APP_NAME = var.codedeploy_app_name
     }
   }
 
@@ -189,14 +203,36 @@ resource "aws_lambda_function" "api" {
 }
 
 ###############################################################################
-# Alarm -> SNS
+# live alias: created by Terraform once, then owned by CodeDeploy.
+# Terraform must not move it back (ignore_changes), otherwise every apply would
+# fight the traffic shifting (and undo a canary or a rollback).
+###############################################################################
+resource "aws_lambda_alias" "api_live" {
+  name             = "live"
+  description      = "Production traffic. Version shifts are owned by CodeDeploy."
+  function_name    = aws_lambda_function.api.function_name
+  function_version = aws_lambda_function.api.version
+
+  lifecycle {
+    ignore_changes = [function_version, routing_config]
+  }
+}
+
+###############################################################################
+# Alarms -> SNS. Scoped to the live alias (Resource = "<function>:live"), so they
+# measure real traffic and double as CodeDeploy rollback alarms. Direct
+# invocations of $LATEST or of a version (e.g. by the pre-traffic hook) are not
+# counted.
 ###############################################################################
 resource "aws_cloudwatch_metric_alarm" "api_errors" {
   alarm_name        = "${var.project_name}-api-errors"
-  alarm_description = "The ${local.function_name} Lambda reported invocation errors (unhandled exceptions return 500 without counting; see its logs)."
+  alarm_description = "The ${local.function_name} Lambda (live alias) reported invocation errors (unhandled exceptions return 500 without counting; see its logs). Also rolls back CodeDeploy deployments."
   namespace         = "AWS/Lambda"
   metric_name       = "Errors"
-  dimensions        = { FunctionName = aws_lambda_function.api.function_name }
+  dimensions = {
+    FunctionName = aws_lambda_function.api.function_name
+    Resource     = "${aws_lambda_function.api.function_name}:${aws_lambda_alias.api_live.name}"
+  }
 
   statistic           = "Sum"
   period              = 300
@@ -204,6 +240,27 @@ resource "aws_cloudwatch_metric_alarm" "api_errors" {
   threshold           = 0
   comparison_operator = "GreaterThanThreshold"
   treat_missing_data  = "notBreaching"
+
+  alarm_actions = [var.alerts_topic_arn]
+  ok_actions    = [var.alerts_topic_arn]
+}
+
+resource "aws_cloudwatch_metric_alarm" "api_latency_p95" {
+  alarm_name          = "${var.project_name}-api-latency-p95"
+  alarm_description   = "p95 duration of the ${local.function_name} Lambda (live alias) is above ${var.latency_p95_threshold_ms} ms for 2 minutes. Also rolls back CodeDeploy deployments."
+  namespace           = "AWS/Lambda"
+  metric_name         = "Duration"
+  extended_statistic  = "p95"
+  period              = 60
+  evaluation_periods  = 2
+  threshold           = var.latency_p95_threshold_ms
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+
+  dimensions = {
+    FunctionName = aws_lambda_function.api.function_name
+    Resource     = "${aws_lambda_function.api.function_name}:${aws_lambda_alias.api_live.name}"
+  }
 
   alarm_actions = [var.alerts_topic_arn]
   ok_actions    = [var.alerts_topic_arn]

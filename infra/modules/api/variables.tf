@@ -137,3 +137,34 @@ variable "throttling_rate_limit" {
   type        = number
   default     = 25
 }
+
+###############################################################################
+# Continuous delivery
+###############################################################################
+variable "codedeploy_app_name" {
+  description = "CodeDeploy application of the project Lambdas (GET /deployments reads its history)."
+  type        = string
+}
+
+variable "app_release" {
+  description = "Release label returned by GET /health (APP_RELEASE). Changing it publishes a new Lambda version: a harmless change for the canary demo."
+  type        = string
+  default     = "1"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9._-]{1,32}$", var.app_release))
+    error_message = "app_release must be 1-32 characters: letters, digits, '.', '_' or '-'."
+  }
+}
+
+variable "force_health_fail" {
+  description = "Make GET /health return HTTP 500 (FORCE_HEALTH_FAIL). Only for the forced-rollback demo: the pre-traffic hook then fails and CodeDeploy keeps the old version."
+  type        = bool
+  default     = false
+}
+
+variable "latency_p95_threshold_ms" {
+  description = "p95 duration (ms) of the live alias above which the latency alarm fires (and rolls back a deployment)."
+  type        = number
+  default     = 3000
+}

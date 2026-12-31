@@ -10,6 +10,9 @@ Invocation payloads (``event``):
 * ``{"action": "reingest_company", "ticker": "XYZ"}``: re-enqueue every filing of
   a watchlist company in the backfill window, even if already ingested (e.g.
   after changing the tag-equivalence table). Ingest is idempotent.
+* ``{"action": "healthcheck"}``: validates the configuration and returns
+  ``{"action": "healthcheck", "ok": True, "status": "ok"}`` without any SEC,
+  SQS or DynamoDB call (CodeDeploy pre-traffic smoke test of a new version).
 
 Per company the scheduler keeps a cursor (``COMPANY#<cik>`` / ``STATE``) with the
 acceptance time of the newest 10-K/10-Q it has seen. First run (no cursor): only
@@ -26,8 +29,9 @@ import logging
 from datetime import UTC, date, datetime
 from typing import Any
 
+from financial_analyst import config
 from financial_analyst.ingest import filings as fl
-from financial_analyst.ingest.runtime import Deps, build_deps
+from financial_analyst.ingest.runtime import Deps, Settings, build_deps
 from financial_analyst.ingest.store import now_iso
 from financial_analyst.ingest.tickers import (
     InvalidTickerError,
@@ -220,9 +224,31 @@ def reingest_company(deps: Deps, ticker: str, today: date | None = None) -> dict
     }
 
 
-def handle(event: Any, deps: Deps, today: date | None = None) -> dict[str, Any]:
+HEALTHCHECK_ACTION = "healthcheck"
+
+
+def healthcheck(env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Configuration check only: no SEC, SQS or DynamoDB request is made.
+
+    Raises (an invocation error) when the settings or the SEC contact are invalid,
+    which fails the CodeDeploy pre-traffic hook before the version gets traffic.
+    """
+    Settings.from_env(env)
+    config.sec_contact_email(env)
+    return {"action": HEALTHCHECK_ACTION, "ok": True, "status": "ok"}
+
+
+def _is_healthcheck(event: Any) -> bool:
+    return isinstance(event, dict) and event.get("action") == HEALTHCHECK_ACTION
+
+
+def handle(event: Any, deps: Deps | None, today: date | None = None) -> dict[str, Any]:
     event = event if isinstance(event, dict) else {}
     action = event.get("action", "run")
+    if action == HEALTHCHECK_ACTION:
+        return healthcheck()
+    if deps is None:
+        raise ValueError("dependencies are required for this action")
     if action == "run":
         return run_daily(deps, today)
     actions = {"add_company": add_company, "reingest_company": reingest_company}
@@ -244,4 +270,6 @@ def handle(event: Any, deps: Deps, today: date | None = None) -> dict[str, Any]:
 
 
 def handler(event: Any, context: Any) -> dict[str, Any]:  # Lambda entry point
+    if _is_healthcheck(event):
+        return handle(event, None)  # no AWS clients, no SEC client
     return handle(event, build_deps())

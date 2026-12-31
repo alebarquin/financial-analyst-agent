@@ -24,4 +24,9 @@ module "api" {
 
   backfill_years    = var.backfill_years
   sec_contact_email = var.sec_contact_email
+
+  # Continuous delivery (see codedeploy.tf).
+  codedeploy_app_name = local.codedeploy_app_name
+  app_release         = var.app_release
+  force_health_fail   = var.api_force_health_fail
 }

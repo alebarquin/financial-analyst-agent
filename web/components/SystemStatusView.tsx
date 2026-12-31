@@ -10,10 +10,11 @@ import {
   Inbox,
   LoaderCircle,
   RefreshCw,
+  Rocket,
   Siren,
   TriangleAlert,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import {
   formatCount,
@@ -24,7 +25,7 @@ import {
   friendlyAlarmName,
 } from "@/lib/format";
 import { useAsync, useNow } from "@/lib/hooks";
-import type { AlarmView, StatusResponse } from "@/lib/types";
+import type { AlarmView, DeploymentsResponse, DeploymentView, StatusResponse } from "@/lib/types";
 import { ErrorState, Skeleton, StatusDot } from "./ui";
 
 const AUTO_REFRESH_MS = 60_000;
@@ -64,7 +65,17 @@ function overallHealth(s: StatusResponse): { level: Health; title: string; detai
 
 export function SystemStatusView() {
   const status = useAsync((signal) => api.status(signal), "status");
-  const { reload } = status;
+  // Separate request: deployment history never blocks the pipeline status.
+  const deployments = useAsync((signal) => api.deployments(signal), "deployments");
+  const { reload: reloadStatus } = status;
+  const { reload: reloadDeployments } = deployments;
+  const reload = useCallback(
+    (silent?: boolean) => {
+      reloadStatus(silent);
+      reloadDeployments(silent);
+    },
+    [reloadStatus, reloadDeployments],
+  );
   const now = useNow(10_000);
   const [loadedAt, setLoadedAt] = useState<number | null>(null);
 
@@ -88,7 +99,7 @@ export function SystemStatusView() {
       <div>
         <h1 className="page-title">System status</h1>
         <p className="page-sub">
-          Live view of the ingestion pipeline.
+          Live view of the ingestion pipeline and its deployments.
           {loadedAt && <> Updated {formatRelative(new Date(loadedAt).toISOString(), now)}.</>}
         </p>
       </div>
@@ -234,7 +245,116 @@ export function SystemStatusView() {
           </div>
         )}
       </section>
+
+      <DeploymentsPanel
+        data={deployments.data}
+        error={deployments.error}
+        now={now}
+      />
     </>
+  );
+}
+
+const SERVICE_LABELS: Record<string, string> = { api: "API", ingest: "Ingest", scheduler: "Scheduler" };
+
+function deploymentTone(d: DeploymentView): "ok" | "warn" | "danger" {
+  if (d.status === "Succeeded") return d.rolled_back ? "danger" : "ok";
+  if (d.status === "Failed" || d.status === "Stopped") return "danger";
+  return "warn";
+}
+
+function DeploymentsPanel({
+  data,
+  error,
+  now,
+}: {
+  data: DeploymentsResponse | null;
+  error: Error | null;
+  now: number;
+}) {
+  const list = data?.deployments ?? [];
+  const rolledBack = list.filter((d) => d.rolled_back).length;
+  return (
+    <section className="card panel">
+      <div className="panel-head">
+        <h2 className="panel-title">
+          <Rocket size={17} /> Deployments
+        </h2>
+        {data?.available && list.length > 0 && (
+          <span className="muted" style={{ fontSize: "0.8rem" }}>
+            CodeDeploy blue/green · last {list.length}
+            {rolledBack > 0 ? ` · ${rolledBack} rolled back` : ""}
+          </span>
+        )}
+      </div>
+      {!data && !error ? (
+        <Skeleton height={80} />
+      ) : !data || !data.available ? (
+        <div className="notice notice-warn">
+          <TriangleAlert size={16} /> Deployment history is unavailable right now.
+        </div>
+      ) : list.length === 0 ? (
+        <div className="chart-empty" style={{ height: 80 }}>
+          No deployments yet
+        </div>
+      ) : (
+        <div className="alarm-grid">
+          {list.map((d, i) => (
+            <DeploymentCard key={d.id ?? `deployment-${i}`} deployment={d} now={now} />
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function DeploymentCard({ deployment: d, now }: { deployment: DeploymentView; now: number }) {
+  const tone = deploymentTone(d);
+  const status = d.status ?? "Unknown";
+  const service = SERVICE_LABELS[d.service ?? ""] ?? d.service ?? "Unknown";
+  const versions =
+    d.previous_version || d.version ? `v${d.previous_version ?? "?"} → v${d.version ?? "?"}` : "—";
+  return (
+    <div className={`alarm-card${tone === "danger" ? " alarm" : ""}`} title={d.rollback_reason ?? undefined}>
+      <div className="row" style={{ justifyContent: "space-between", gap: "0.5rem" }}>
+        <span className="row">
+          <StatusDot status={tone} title={status} />
+          <strong style={{ fontSize: "0.9rem" }}>
+            {service}
+            {d.is_rollback ? " (rollback)" : ""}
+          </strong>
+        </span>
+        <span className={`pill pill-${tone === "ok" ? "ok" : tone === "danger" ? "danger" : "warn"}`}>{status}</span>
+      </div>
+      <span className="pill pill-mono" style={{ alignSelf: "flex-start" }}>
+        {versions}
+      </span>
+      <span className="muted" style={{ fontSize: "0.78rem" }}>
+        Started {formatDateTime(d.started_at)} ({formatRelative(d.started_at, now)})
+      </span>
+      <span className="muted" style={{ fontSize: "0.78rem" }}>
+        {d.ended_at ? `Ended ${formatDateTime(d.ended_at)}` : "In progress"}
+      </span>
+      <span
+        style={{
+          fontSize: "0.82rem",
+          color: d.rolled_back ? "var(--danger)" : undefined,
+        }}
+        className={d.rolled_back ? undefined : "muted"}
+      >
+        Rolled back: {d.rolled_back ? "yes" : "no"}
+      </span>
+      {d.rolled_back && d.rollback_reason && (
+        <span className="muted" style={{ fontSize: "0.75rem" }}>
+          {d.rollback_reason}
+        </span>
+      )}
+      {d.id && (
+        <span className="muted pill-mono" style={{ fontSize: "0.72rem" }}>
+          {d.id}
+        </span>
+      )}
+    </div>
   );
 }
 

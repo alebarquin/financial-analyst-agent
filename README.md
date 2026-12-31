@@ -10,8 +10,9 @@ This is a public DevOps / platform-engineering portfolio project. It is built
 Step Functions, EventBridge, SQS/SNS, SES, DynamoDB, S3, CloudWatch, CodeDeploy, Bedrock,
 GitHub Actions with OIDC, and LangGraph / LangChain.
 
-> **Status:** Phase 1 (foundation) and Phase 2 (ingestion) are implemented. Everything after
-> that is **planned**.
+> **Status:** Phase 1 (foundation), Phase 2 (ingestion), the dashboard (API + web) and
+> automatic CD with CodeDeploy blue/green / canary and automatic rollback are implemented.
+> Everything else is **planned**.
 
 ## Architecture
 
@@ -71,7 +72,7 @@ flowchart LR
 | 2 | Ingest: EventBridge Scheduler → scheduler Lambda → SQS (+ DLQ) → ingest Lambda → SEC EDGAR `submissions` + `companyfacts` + primary document → S3 / DynamoDB; XBRL normalization; `add_company`; alarms → SNS | **Done** |
 | 3 | Agent: Step Functions + LangGraph on Bedrock: ratios, period comparison, red flags, MD&A / risk factors, SES report | Planned |
 | 4 | Quality and supply chain: wider pytest coverage, Trivy (IaC + dependencies), packaging of Lambda artifacts | Planned |
-| 5 | Delivery: CodeDeploy canary / blue-green for Lambda aliases with CloudWatch-alarm rollback, gated apply from GitHub Actions | Planned |
+| 5 | Delivery: CodeDeploy canary / blue-green for Lambda aliases with CloudWatch-alarm rollback, gated apply from GitHub Actions | **Done** (see [CI/CD](#cicd-githubworkflows)) |
 | 6 | Observability and secrets: OpenTelemetry → CloudWatch / X-Ray, dashboards and alarms, Secrets Manager / SSM | Planned |
 | 7 | AI operations: on-call triage agent, plus a Claude Agent SDK remediation agent that opens PRs | Planned |
 
@@ -88,16 +89,24 @@ infra/
     alerts/             # SNS alert topic + e-mail subscription
     ingestion/          # SQS + DLQ, scheduler / ingest Lambdas, IAM, schedule, alarms
     api/                # Dashboard HTTP API: Cognito, API Gateway (HTTP API), API Lambda
+    codedeploy/         # CodeDeploy app + deployment groups, pre-traffic hook Lambda, service role
 src/financial_analyst/
   config.py             # SEC endpoints, User-Agent, defaults
   ingest/               # sec_client, filings, xbrl (normalization), store, scheduler, worker
   api/                  # dashboard API: service (views, ratios, caches) + handler (routing)
+  deploy/hook.py        # CodeDeploy BeforeAllowTraffic smoke-test hook
+  redact.py             # strips account ids / ARN prefixes / e-mails from user-facing text
   agent/                # placeholder (phase 3)
 scripts/
   resolve_ciks.py       # ticker -> CIK from SEC company_tickers.json (watchlist seed)
   inspect_ingestion.py  # read-only end-to-end check (DynamoDB / S3 / SQS)
+  deploy_lambdas.py     # CD: shift the live aliases through CodeDeploy, wait, report
+  redact_tf_output.py   # CI/CD: redact Terraform output for public logs / PR comments
 tests/                  # pytest + moto, no network
-.github/workflows/ci.yml
+web/                    # Next.js dashboard (Vercel); vercel.json = ignored build step
+.github/workflows/
+  ci.yml                # PR / push checks with path filters, PR plan comment
+  cd.yml                # push to main: checks -> apply -> CodeDeploy -> live smoke test
 ```
 
 ## Phase 1 details
@@ -132,11 +141,12 @@ tag filter would then silently report $0.
 
 | Role | Trusted subjects | Permissions | Used by |
 |---|---|---|---|
-| `financial-analyst-agent-github-deploy` | `…:ref:refs/heads/main` | read + manage `financial-analyst-agent-*` resources + state read/write, with guardrails | pushes to `main` (plan today, deploy in later phases) |
+| `financial-analyst-agent-github-deploy` | `…:ref:refs/heads/main`, `…:environment:dev` | read + manage `financial-analyst-agent-*` resources + state read/write + CodeDeploy deployments, with guardrails | CI plan on pushes to `main`; the CD `deploy` job (GitHub Environment `dev`, restricted to `main`) |
 | `financial-analyst-agent-github-plan` | `…:pull_request` | **read-only** metadata + read of `envs/` state | pull requests |
 
 **Why two roles:** the repository is public. Workflows triggered by a PR run whatever code is
-on the PR branch, so PRs get only a read-only role. The deploy role trusts `main` only. Fork
+on the PR branch, so PRs get only a read-only role. The deploy role trusts only `main` and the `dev`
+environment, which only `main` may deploy to. Fork
 PRs never receive an OIDC token, so CI skips their plan job.
 
 #### Least privilege and escalation guardrails
@@ -571,11 +581,12 @@ uses e-mail usernames and a 12+ character password policy. Users can opt in to T
 
 | Route | Auth | Returns |
 |---|---|---|
-| `GET /health` | public | `{"status": "ok", "service": "financial-analyst-agent-api"}` |
+| `GET /health` | public | `{"status": "ok", "service": "financial-analyst-agent-api", "version": "0.1.0", "release": "1"}`; HTTP 500 `{"status": "error", "reason": "forced_failure", ...}` when `FORCE_HEALTH_FAIL=true` (Terraform `api_force_health_fail`, rollback demo only) |
 | `GET /companies` | public | Enabled watchlist sorted by ticker: status (`ready` / `ingesting` / `empty`), `latest_fy` headline metrics, 5-point sparkline, summary counts and sectors |
 | `GET /companies/{ticker}` | public | Company + state, deduplicated `annual` / `quarterly` series with ratios and YoY, filings with SEC links, `ai_analysis` placeholder |
 | `GET /search/tickers?q=` | public | Up to 15 matches from SEC `company_tickers.json`: exact ticker, then ticker prefix, then name substring (from 2 characters) |
 | `GET /status` | public | Watchlist counts, filings, last check, queue / DLQ depth, project alarms, month-to-date cost |
+| `GET /deployments` | public | Up to 15 most recent CodeDeploy deployments of the `api` / `ingest` / `scheduler` groups, newest first: `id`, `service`, `status`, `version`, `previous_version`, `started_at`, `ended_at`, `rolled_back`, `rollback_reason` (redacted), `is_rollback`, plus `available`. Cached 30 s in memory; no ARNs, account ids or URLs |
 | `POST /companies` `{"ticker", "sector"?}` | JWT | `202`: resolves the ticker, calls `add_company` (re-enables a disabled entry) and returns the number of filings enqueued |
 | `DELETE /companies/{ticker}` | JWT | Deletes the watchlist entry; Terraform-seeded entries are only disabled. Company data is kept, so re-adding enqueues nothing new |
 
@@ -600,7 +611,10 @@ fails because of Cost Explorer, CloudWatch or SQS errors.
 `COMPANY#*` (`PutItem`/`DeleteItem`: state and filing claims for the backfill) and `SYSTEM`
 (`PutItem`); `sqs:SendMessage` on the filings queue; `GetQueueAttributes` on the queue and
 the DLQ; `s3:GetObject`/`PutObject` on `cache/sec/*`; `cloudwatch:DescribeAlarms`; and
-`ce:GetCostAndUsage`. The last two cannot be name-scoped, so they apply to `*`. For this, the
+`ce:GetCostAndUsage`. The last two cannot be name-scoped, so they apply to `*`. For
+`GET /deployments` it can `codedeploy:ListDeployments` / `BatchGetDeployments` on
+`deploymentgroup:financial-analyst-agent-lambdas/*` only (both actions support only the
+deployment-group resource type). For this, the
 boundary gains `cloudwatch:DescribeAlarms` and `ce:GetCostAndUsage` (read-only), and
 `project_resources` gains `cognito-idp:*` on `userpool/*`. User pools have generated ids, so
 this is account- and region-wide, in both the deploy role and the boundary. The deploy role
@@ -634,12 +648,20 @@ aws cognito-idp admin-create-user --profile dev --region us-east-1 \
   $0. The first two AWS Budgets are free.
 * Phase 2 is pay-per-request only: two arm64 Lambdas running for a few seconds a day,
   on-demand DynamoDB (PITR enabled; the table is a few MB), SQS with SSE-SQS, SNS e-mail,
-  4 CloudWatch alarms (5 with the API; within the 10 free alarms), log groups with 14-day retention, and an
-  S3 bucket of a few hundred MB. That is well under $1/month, mostly within the free tier.
-  There are no NAT gateways, VPCs, provisioned capacity or KMS keys.
+  log groups with 14-day retention, and an S3 bucket of a few hundred MB. That is well under
+  $1/month, mostly within the free tier. There are no NAT gateways, VPCs, provisioned
+  capacity or KMS keys.
+* CloudWatch alarms: **5 in total** (DLQ, three alias-scoped error alarms, API p95 latency),
+  inside the 10 free alarms. The error alarms double as CodeDeploy rollback alarms instead of
+  being duplicated.
+* CD is free on AWS: CodeDeploy for Lambda has no charge, Lambda versions only use code
+  storage (about 25 KB each; not billed, 75 GB quota) and the pre-traffic hook runs a few
+  seconds per deployment.
 * The dashboard API is pay-per-request too: HTTP API ($1 per million requests), one arm64
   Lambda, and Cognito Lite (free up to 10,000 monthly active users). Cost Explorer calls
   ($0.01 each) are cached for 24 h, so they add up to about $0.30/month at most.
+* See [Multi-provider cost guardrails](#multi-provider-cost-guardrails) for the monthly
+  table across AWS, GitHub Actions and Vercel.
 * Later phases use pay-per-request services (Step Functions Standard at low volume, SES). The main variable cost will be **Bedrock tokens**. The
   $10 budget alerts protect against surprises.
 
@@ -701,7 +723,9 @@ The `.terraform.lock.hcl` files are committed and include hashes for `linux_amd6
 
 ## Deploying (admin, from a workstation)
 
-CI only plans. These steps are run by an administrator with `AWS_PROFILE=dev`.
+CD (`.github/workflows/cd.yml`) applies `envs/dev` automatically on pushes to `main`. These
+steps are the initial setup and the IAM changes CD cannot make itself; they are run by an
+administrator with `AWS_PROFILE=dev`.
 
 ### 0. Local configuration (git-ignored, never committed)
 
@@ -819,21 +843,206 @@ gh secret set SEC_CONTACT_EMAIL --repo alebarquin/financial-analyst-agent   # <y
 
 The CI values must match `infra/envs/dev/terraform.tfvars`, or the CI plan shows a diff.
 
-## CI (`.github/workflows/ci.yml`)
+## CI/CD (`.github/workflows`)
 
-Every pull request and every push to `main` runs the secret-scan, Python and Terraform checks.
+**Checks.** `ci.yml` runs on every pull request and on every push to `main`. It never uses
+`pull_request_target`. A fast `changes` job uses `git diff` to work out which areas
+changed, and only the matching jobs run. `secret-scan` always runs. `cd.yml` runs on
+pushes to `main` that touch `infra/**`, `src/**` or `cd.yml` itself, and can also be started
+manually (`workflow_dispatch`). It repeats the checks, then applies and deploys.
 
-It runs on `pull_request` and on `push` to `main`. It never uses `pull_request_target`.
+```mermaid
+flowchart TD
+    PR["Pull request"] --> CH{"changes<br/>(git diff path filters)"}
+    CH -->|always| SS["secret-scan<br/>gitleaks + identifiers"]
+    CH -->|python| PY["ruff + pytest"]
+    CH -->|web| WEB["lint + typecheck + build"]
+    CH -->|infra| TFS["terraform fmt + validate"]
+    TFS --> PLAN["terraform plan<br/>(read-only plan role)"]
+    PLAN --> CMT["single PR comment<br/>(redacted plan summary)"]
 
-| Job | What it does |
+    PR -->|merge| MAIN["push to main<br/>(infra/** or src/**)"]
+    MAIN --> CHK["cd: checks<br/>secret-scan, ruff, pytest, fmt, validate"]
+    CHK --> ENV["environment: dev<br/>(OIDC sub …:environment:dev,<br/>main only, optional reviewers)"]
+    ENV --> APPLY["terraform apply<br/>(S3 state lock) publishes<br/>new Lambda versions"]
+    APPLY --> DL["scripts/deploy_lambdas.py<br/>latest version ≠ live alias?"]
+    DL -->|no| SMOKE
+    DL -->|yes| CD["CodeDeploy deployment<br/>(inline AppSpec)"]
+    CD --> HOOK{"BeforeAllowTraffic hook<br/>smoke-tests fn:TargetVersion"}
+    HOOK -->|Failed| RB["automatic rollback<br/>live stays on the old version"]
+    HOOK -->|Succeeded| SHIFT["api: canary 10% for 5 min<br/>ingest / scheduler: all at once"]
+    SHIFT --> ALARM{"alias-scoped alarms<br/>errors, API p95 latency"}
+    ALARM -->|ALARM| RB
+    ALARM -->|OK| DONE["live alias = new version"]
+    DONE --> SMOKE["live smoke test<br/>GET /health, GET /companies"]
+    RB --> FAIL["CD job fails (exit 1)"]
+```
+
+| Workflow / job | What it does |
 |---|---|
-| `secret-scan` | Runs on every PR (forks included). `gitleaks` (pinned version, SHA-256 verified) scans the full git history; then a check fails if any tracked file contains an account id in an ARN or bucket name (other than the fake `123456789012`) or the value of the `AWS_ACCOUNT_ID` / e-mail secrets (fork PRs get no secrets, so only the pattern check runs there). |
-| `python` | `ruff check`, `ruff format --check`, `pytest` (moto for AWS, sockets blocked: no network) |
-| `terraform-static` | `terraform fmt -check -recursive`, then `init -backend=false` + `validate` for `bootstrap` and `envs/dev` |
-| `terraform-plan` | Refuses any role ARN outside the dev account (`AWS_ACCOUNT_ID` secret), assumes the role through OIDC (`AWS_DEPLOY_ROLE_ARN` on `main`, `AWS_PLAN_ROLE_ARN` on PRs), verifies with STS that the credentials are in that account, then runs `terraform init -backend-config="bucket=..."` and `terraform plan -lock=false` for `envs/dev` with `TF_VAR_*` from secrets. The Lambda zip is built from the checkout by `archive_file` during the plan, so no separate build step is needed. The plan goes to the job summary with the account id and e-mails redacted. Skipped for fork and Dependabot PRs, and with a notice when the variable is unset. |
+| `ci` / `changes` | Diffs the PR base against its head, or `before..after` on a push. Outputs `python` (`src/`, `tests/`, `scripts/`, `web/scripts/`, `web/vercel.json`, `pyproject.toml`, `requirements-dev.txt`), `web` (`web/`) and `infra` (`infra/`, `src/`); every filter also matches `ci.yml`. If the range cannot be diffed (a new branch, a force push), every job runs. |
+| `ci` / `secret-scan` | **Always runs**, forks included. `gitleaks` (pinned version, SHA-256 verified) scans the full git history. Then a check fails if any tracked file contains an account id in an ARN or bucket name (other than the fake `123456789012`) or the value of the `AWS_ACCOUNT_ID` / e-mail secrets. Fork PRs get no secrets, so only the pattern check runs there. |
+| `ci` / `python` | `ruff check`, `ruff format --check`, `pytest` (moto for AWS, sockets blocked: no network). Only when `python` changed. |
+| `ci` / `web` | `npm ci`, `lint`, `typecheck`, `build` with placeholder public config. Only when `web` changed. |
+| `ci` / `terraform-static` | `terraform fmt -check -recursive`, then `init -backend=false` + `validate` for `bootstrap` and `envs/dev`. Only when `infra` changed. |
+| `ci` / `terraform-plan` | Only when `infra` changed. Refuses any role ARN outside the dev account, assumes the role through OIDC (`AWS_DEPLOY_ROLE_ARN` on `main`, `AWS_PLAN_ROLE_ARN` on PRs), checks with STS that the credentials are in that account, then runs `terraform plan -lock=false`. Raw output never reaches the log. `scripts/redact_tf_output.py` removes the account id, e-mails, execute-api hosts, Cognito ids, and every id / ARN / URL / endpoint attribute value. On a same-repo PR it **creates or updates one comment**, found by a `<!-- terraform-plan:envs/dev -->` marker, with the resource summary and the redacted plan. `pull-requests: write` is granted to this job only. Skipped for fork and Dependabot PRs. |
+| `cd` / `checks` | One runner: gitleaks + identifier check, ruff, pytest, terraform fmt + validate. |
+| `cd` / `deploy` | Runs in `environment: dev` with `contents: read` and `id-token: write`. Checks the role ARN and the STS account against the `AWS_ACCOUNT_ID` secret, runs `terraform init` (bucket from the secret), then `terraform apply -auto-approve`. The apply holds the S3 native state lock (`-lock-timeout=5m`, never `-lock=false`) and its output is redacted before it reaches the log and the job summary. Next it runs `scripts/deploy_lambdas.py` and a live smoke test. The smoke test reads `api_endpoint`, masks it with `::add-mask::` straight away, and calls `GET /health` (expects 200 and `status: ok`) and `GET /companies` (expects 200 and a `companies` list). The URL is never printed. |
 
-The workflow token is `contents: read`. Only the plan job gets `id-token: write`. Actions are
-pinned to commit SHAs. Concurrency cancels superseded PR runs. **CI never applies.**
+**Lean by design.** All jobs use standard `ubuntu-latest` runners with short `timeout-minutes`:
+5 for `changes`, 10 for checks and plans, 20 for deploy. Jobs use pip and npm caches.
+Concurrency cancels superseded PR runs (`ci`), and there is no cron. `cd` uses
+`concurrency: cd-dev` with `cancel-in-progress: false`: deploys never overlap, and an apply
+or a traffic shift is never cancelled halfway. GitHub keeps at most one run pending; a newer
+push replaces it, which deploys the newer `main`. Skipped path-filtered jobs report
+"skipped", which satisfies required status checks. Actions are pinned to commit SHAs. The
+default token is `contents: read`.
+
+### Blue/green and canary with CodeDeploy (`infra/modules/codedeploy`)
+
+* **Versions and aliases.** All three Lambdas (`api`, `ingest`, `scheduler`) have
+  `publish = true`. Every code or configuration change publishes an immutable version. Each
+  function has a `live` alias, and every trigger points at that alias, never `$LATEST`:
+  the HTTP API integration (`lambda:InvokeFunction` permission with `qualifier = live`), the
+  SQS event source mapping, and the EventBridge Scheduler target (its role may invoke only
+  the alias ARN). The scheduler's async retry config is also set on the alias.
+* **Who owns the alias.** Terraform creates each alias once, pointing at the version
+  published then, with `lifecycle { ignore_changes = [function_version, routing_config] }`.
+  After that **CodeDeploy owns the traffic**. `terraform apply` publishes new versions but
+  never moves an alias, so Terraform can never undo a canary or a rollback. The first apply
+  of this change creates the aliases on the newly published versions, so no CodeDeploy
+  deployment is needed for it.
+* **Deployments.** `scripts/deploy_lambdas.py` compares each function's latest published
+  version with its `live` alias. If they differ, it creates a CodeDeploy deployment in
+  application `financial-analyst-agent-lambdas` (deployment group = service). The deployment
+  uses an inline AppSpec (`CurrentVersion` → `TargetVersion`, hook `BeforeAllowTraffic:
+  financial-analyst-agent-deploy-hook`). The script polls every deployment until it ends,
+  and waits for the rollback too if there is one. It prints deployment ids, services,
+  versions, statuses and redacted reasons, never ARNs or account ids, and exits 1 if
+  anything failed, was stopped, rolled back or timed out. In CI it uses the OIDC
+  credentials. Locally it needs `--profile dev` or `AWS_PROFILE=dev`, refuses every other
+  profile, and always checks the STS account against `EXPECTED_AWS_ACCOUNT_ID` /
+  `terraform.tfvars`. Use `--dry-run` to only compare versions.
+* **Strategies.**
+
+  | Group | Deployment config | Why |
+  |---|---|---|
+  | `api` | `CodeDeployDefault.LambdaCanary10Percent5Minutes` | 10% of real HTTP traffic for 5 minutes, watched by the error and p95 latency alarms, then 100% |
+  | `ingest` | `CodeDeployDefault.LambdaAllAtOnce` | Asynchronous SQS worker with no user-facing latency. A canary would only split queue batches between versions. The pre-traffic hook already proves the new version starts and handles a batch, and the alias-scoped error alarm rolls it back, so deploys stay fast with no mixed-version window |
+  | `scheduler` | `CodeDeployDefault.LambdaAllAtOnce` | Runs once a day, so a canary would see no traffic. The hook's `healthcheck` invocation is the real test |
+
+  Every group uses `BLUE_GREEN` + `WITH_TRAFFIC_CONTROL`, with automatic rollback on
+  `DEPLOYMENT_FAILURE` and `DEPLOYMENT_STOP_ON_ALARM`.
+* **Automatic rollback, layer 1: the pre-traffic hook.** `src/financial_analyst/deploy/hook.py`
+  (Python 3.13, arm64, 128 MB, 14-day logs) reads the AppSpec with
+  `codedeploy:GetDeployment`. It then invokes `Name:TargetVersion` directly while the alias
+  still serves the old version, so users never see the new one. For `api`, it sends
+  synthetic HTTP API v2.0 events: `GET /health` must return 200 with `status == "ok"`, and
+  `GET /companies` must return 200 with a `companies` list. For `ingest`, it sends an empty
+  SQS batch `{"Records": []}`, which must return `{"batchItemFailures": []}`. For
+  `scheduler`, it sends `{"action": "healthcheck"}`, which validates the configuration
+  without SEC, SQS or DynamoDB calls. The hook always reports `Succeeded` or `Failed` with
+  `PutLifecycleEventHookExecutionStatus`, `Failed` on any exception, so CodeDeploy never
+  waits for a timeout.
+* **Automatic rollback, layer 2: CloudWatch alarms.** The three existing error alarms are
+  scoped to the alias (`FunctionName` + `Resource = "<function>:live"`), so they double as
+  rollback alarms instead of being duplicated. One new alarm,
+  `financial-analyst-agent-api-latency-p95`, watches `Duration` p95 on the API alias (more
+  than 3000 ms for 2 × 60 s, missing data = not breaching). The API group watches errors +
+  p95; ingest and scheduler watch their error alarms. A firing alarm stops the deployment
+  and shifts the alias back. Invocations of `$LATEST` or of a specific version (such as the
+  hook's smoke tests) are no longer counted by these alarms.
+* **Demos.** Bump `app_release` (e.g. `-var app_release=2` or in `terraform.tfvars`/CI) to
+  publish a harmless new API version and watch the canary. Set `api_force_health_fail = true`
+  to make the new version's `GET /health` return 500. The hook fails, CodeDeploy rolls back,
+  `live` stays on the old version and the CD job fails. Set it back to `false` afterwards.
+  The dashboard's **System status → Deployments** panel (`GET /deployments`) shows each
+  deployment's status, version change, start and end times and whether it was rolled back.
+
+### GitHub Environment `dev` (required for CD)
+
+The deploy job runs in the GitHub Environment `dev`. Its OIDC subject is
+`repo:<owner>@<owner-id>/<repo>@<repo-id>:environment:dev` (plus the legacy
+`repo:<owner>/<repo>:environment:dev`), and the deploy role trusts exactly that, plus
+`:ref:refs/heads/main` for the CI plan on `main`. Create the environment and allow only
+`main` to deploy to it:
+
+```bash
+gh api -X PUT repos/alebarquin/financial-analyst-agent/environments/dev \
+  -F "deployment_branch_policy[protected_branches]=false" \
+  -F "deployment_branch_policy[custom_branch_policies]=true"
+gh api -X POST repos/alebarquin/financial-analyst-agent/environments/dev/deployment-branch-policies \
+  -f name=main -f type=branch
+```
+
+**Required reviewers (optional manual gate):** in *Settings → Environments → dev*, tick
+*Required reviewers* and add up to six people or teams. With the API:
+
+```bash
+gh api -X PUT repos/alebarquin/financial-analyst-agent/environments/dev \
+  -F "deployment_branch_policy[protected_branches]=false" \
+  -F "deployment_branch_policy[custom_branch_policies]=true" \
+  -F "reviewers[][type]=User" -F "reviewers[][id]=<github-user-id>"
+```
+
+Each `cd` run then waits for approval before the deploy job gets OIDC credentials. A wait
+does not use runner minutes. Environment secrets are not needed: the job uses the existing
+repository variable `AWS_DEPLOY_ROLE_ARN` and the repository secrets.
+
+### IAM changes for CD (local admin apply required)
+
+CI cannot change its own roles, policies or the boundary (explicit deny), so an
+administrator applies these from a workstation **before** merging the CD change:
+
+* **Deploy role trust** (`infra/envs/dev/main.tf`): `deploy_subjects` now also trusts
+  `…:environment:dev`, with both the immutable and the legacy prefixes.
+* **`ci-deploy-services`** gains explicit CodeDeploy statements:
+  `CreateDeployment` / `GetDeployment` / `RegisterApplicationRevision` /
+  `GetApplicationRevision` on project application and deployment group ARNs (already
+  covered by `codedeploy:*` on project ARNs), `GetDeploymentConfig` on
+  `deploymentconfig:CodeDeployDefault.*` (the predefined configs are not project-prefixed),
+  and `StopDeployment` on `*`. The Service Authorization Reference lists no resource type
+  for `StopDeployment`, and it is part of the `CreateDeployment` authorization. This is
+  account-wide.
+* **Workload boundary** gains `codedeploy:PutLifecycleEventHookExecutionStatus` on `*`.
+  The action has no resource types, so it cannot be scoped. Only the hook role has it in its
+  identity policy. `GetDeployment` (deployment group ARNs) and `lambda:InvokeFunction`
+  (project functions, including `:<version>` qualifiers) were already allowed by the
+  project-scoped boundary statements.
+* **New workload roles**, created by Terraform with the boundary:
+  `financial-analyst-agent-codedeploy` (trusts `codedeploy.amazonaws.com` for this account
+  only, uses `AWSCodeDeployRoleForLambda`, and has an inline grant to invoke only the hook)
+  and `financial-analyst-agent-deploy-hook-lambda` (logs, `GetDeployment` on the three
+  groups, the hook status call, and `lambda:InvokeFunction` on the three functions and their
+  versions).
+
+```bash
+export AWS_PROFILE=dev
+cd infra/envs/dev
+AWS_PROFILE=dev terraform plan -out=tfplan && AWS_PROFILE=dev terraform apply tfplan
+```
+
+After that, every later `cd` apply finds the IAM in sync. `api_endpoint`,
+`cognito_user_pool_id` and `cognito_client_id` are **sensitive outputs** now, so plan and
+apply logs never print them. Read them with `terraform output -raw <name>`.
+
+### Multi-provider cost guardrails
+
+| Provider | Guardrail |
+|---|---|
+| **AWS** | $10 account budget (alerts at 80% actual and 100% forecast). Everything is pay-per-request: no NAT, VPC, provisioned capacity or KMS keys. 5 alarms, inside the free 10. CodeDeploy for Lambda is free. Cost Explorer calls are cached for 24 h |
+| **GitHub Actions** | Public repository on standard `ubuntu-latest` runners (free). Path filters, pip/npm caches, short timeouts, PR concurrency cancellation, no cron. CD only runs for `infra/**` / `src/**` changes |
+| **Vercel** | Hobby plan. `web/vercel.json` sets `ignoreCommand: sh scripts/vercel-ignore-build.sh`. The build is skipped (exit 0) only when `git diff` proves nothing under `web/` changed since the last deployment (`VERCEL_GIT_PREVIOUS_SHA`) or the parent commit. A missing `HEAD^` (shallow clone or first commit) or an unknown SHA always builds |
+
+| Item (dev, typical month) | Estimate |
+|---|---|
+| Lambda (4 arm64 functions incl. the deploy hook), API Gateway HTTP API, SQS, SNS, Cognito Lite, CodeDeploy | $0 (free tier / free) |
+| DynamoDB on-demand + PITR, S3 (a few hundred MB), CloudWatch Logs (14 days) | about $0.05–0.30 |
+| CloudWatch alarms (5) | $0 (10 free) |
+| Cost Explorer API (cached 24 h) | at most about $0.30 |
+| **AWS total** | **about $0.10–0.60** (target ≤ $5, hard cap $10 budget) |
+| GitHub Actions (public repo, standard runners) | $0 |
+| Vercel (Hobby, ignored build step) | $0 |
 
 ## Data source
 

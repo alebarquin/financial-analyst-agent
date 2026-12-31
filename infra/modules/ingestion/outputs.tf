@@ -34,3 +34,29 @@ output "sec_worst_case_rps" {
 output "schedule_group_name" {
   value = aws_scheduler_schedule_group.ingest.name
 }
+
+output "scheduler_function_arn" {
+  value = aws_lambda_function.scheduler.arn
+}
+
+output "ingest_function_arn" {
+  value = aws_lambda_function.ingest.arn
+}
+
+output "scheduler_alias_name" {
+  value = aws_lambda_alias.scheduler_live.name
+}
+
+output "ingest_alias_name" {
+  value = aws_lambda_alias.ingest_live.name
+}
+
+output "scheduler_rollback_alarm_names" {
+  description = "Alias-scoped alarms that roll back a scheduler deployment."
+  value       = [aws_cloudwatch_metric_alarm.lambda_errors["scheduler"].alarm_name]
+}
+
+output "ingest_rollback_alarm_names" {
+  description = "Alias-scoped alarms that roll back an ingest deployment."
+  value       = [aws_cloudwatch_metric_alarm.lambda_errors["ingest"].alarm_name]
+}

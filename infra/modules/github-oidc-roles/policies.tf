@@ -250,6 +250,40 @@ data "aws_iam_policy_document" "ci_deploy_services" {
     resources = ["*"]
   }
 
+  # CD: scripts/deploy_lambdas.py creates and monitors CodeDeploy deployments.
+  # Project application / deployment group ARNs are already covered by
+  # codedeploy:* in project_resources; listed explicitly for reviewability.
+  statement {
+    sid    = "CodeDeployProjectDeployments"
+    effect = "Allow"
+    actions = [
+      "codedeploy:CreateDeployment",
+      "codedeploy:GetApplicationRevision",
+      "codedeploy:GetDeployment",
+      "codedeploy:RegisterApplicationRevision",
+    ]
+    resources = local.project_arns.codedeploy
+  }
+
+  # CreateDeployment also authorizes GetDeploymentConfig on the deployment
+  # configuration in use: the AWS predefined ones are named CodeDeployDefault.*.
+  statement {
+    sid       = "CodeDeployDeploymentConfigs"
+    effect    = "Allow"
+    actions   = ["codedeploy:GetDeploymentConfig"]
+    resources = ["arn:aws:codedeploy:${local.r}:${local.a}:deploymentconfig:CodeDeployDefault.*"]
+  }
+
+  # StopDeployment supports no resource-level permissions (Service Authorization
+  # Reference: no resource types) and is part of the CreateDeployment
+  # authorization, so it needs "*". Account-wide; documented in the README.
+  statement {
+    sid       = "CodeDeployStopDeployment"
+    effect    = "Allow"
+    actions   = ["codedeploy:StopDeployment"]
+    resources = ["*"]
+  }
+
   statement {
     sid       = "ProjectBudgets"
     effect    = "Allow"
@@ -444,6 +478,18 @@ data "aws_iam_policy_document" "workload_boundary" {
       "ce:GetCostAndUsage",
       "cloudwatch:DescribeAlarms",
     ]
+    resources = ["*"]
+  }
+
+  # CodeDeploy pre-traffic hook (financial-analyst-agent-deploy-hook): reporting
+  # the hook result supports no resource-level permissions (Service
+  # Authorization Reference: no resource types), so it can only be "*".
+  # GetDeployment and lambda:InvokeFunction on project ARNs are already covered
+  # by project_resources.
+  statement {
+    sid       = "CodeDeployHookStatus"
+    effect    = "Allow"
+    actions   = ["codedeploy:PutLifecycleEventHookExecutionStatus"]
     resources = ["*"]
   }
 

@@ -6,7 +6,7 @@ Next.js 15 frontend for the dashboard HTTP API (`src/financial_analyst/api`).
 |---|---|
 | `/` | Watchlist: cards or table, filter, sector pills, sort, add / remove (admin) |
 | `/company/[ticker]` | Annual / quarterly KPIs, charts, normalized line items, SEC filings |
-| `/status` | Scheduler, queue / DLQ depth, alarms, month-to-date cost |
+| `/status` | Scheduler, queue / DLQ depth, alarms, month-to-date cost, CodeDeploy deployments |
 | `/about` | Interactive architecture diagram and stack |
 
 ## Run locally
@@ -47,3 +47,10 @@ npm run build
 ```
 
 CI runs the same three in the `web` job.
+
+## Vercel ignored build step
+
+`vercel.json` runs `scripts/vercel-ignore-build.sh` before every Vercel build. It exits 0
+(skip) only when `git diff` proves nothing under `web/` changed since the last deployment
+(`VERCEL_GIT_PREVIOUS_SHA`) or, failing that, since `HEAD^`. In a shallow clone or on the
+first commit it always builds. `tests/test_vercel_ignore.py` covers the script.

@@ -4,6 +4,7 @@ import type {
   AddCompanyResponse,
   CompaniesResponse,
   CompanyDetailResponse,
+  DeploymentsResponse,
   HealthResponse,
   RemoveCompanyResponse,
   StatusResponse,
@@ -80,6 +81,7 @@ export const api = {
   searchTickers: (q: string, signal?: AbortSignal) =>
     request<TickerSearchResponse>(`/search/tickers?q=${enc(q)}`, { signal }),
   status: (signal?: AbortSignal) => request<StatusResponse>("/status", { signal }),
+  deployments: (signal?: AbortSignal) => request<DeploymentsResponse>("/deployments", { signal }),
   addCompany: (body: AddCompanyRequest, token: string) =>
     request<AddCompanyResponse>("/companies", { method: "POST", body, token }),
   removeCompany: (ticker: string, token: string) =>

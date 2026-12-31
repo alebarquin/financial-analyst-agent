@@ -82,6 +82,9 @@ resource "aws_lambda_function" "scheduler" {
   timeout          = var.scheduler_timeout
   memory_size      = var.scheduler_memory
 
+  # New immutable version on every change; CodeDeploy moves the live alias.
+  publish = true
+
   environment {
     variables = merge(local.common_env, {
       QUEUE_URL   = aws_sqs_queue.filings.url
@@ -103,6 +106,7 @@ resource "aws_lambda_function" "scheduler" {
 # is idempotent) and avoids hammering the SEC on a persistent failure.
 resource "aws_lambda_function_event_invoke_config" "scheduler" {
   function_name                = aws_lambda_function.scheduler.function_name
+  qualifier                    = aws_lambda_alias.scheduler_live.name # the schedule invokes the alias
   maximum_retry_attempts       = 1
   maximum_event_age_in_seconds = 3600
 }
@@ -118,6 +122,9 @@ resource "aws_lambda_function" "ingest" {
   source_code_hash = var.package_hash
   timeout          = var.ingest_timeout
   memory_size      = var.ingest_memory
+
+  # New immutable version on every change; CodeDeploy moves the live alias.
+  publish = true
 
   environment {
     variables = merge(local.common_env, {
@@ -146,7 +153,7 @@ resource "aws_lambda_function" "ingest" {
 
 resource "aws_lambda_event_source_mapping" "ingest" {
   event_source_arn                   = aws_sqs_queue.filings.arn
-  function_name                      = aws_lambda_function.ingest.arn
+  function_name                      = aws_lambda_alias.ingest_live.arn # never $LATEST
   batch_size                         = var.ingest_batch_size
   maximum_batching_window_in_seconds = 5
   function_response_types            = ["ReportBatchItemFailures"]
@@ -158,6 +165,33 @@ resource "aws_lambda_event_source_mapping" "ingest" {
   }
 
   depends_on = [aws_iam_role_policy.ingest]
+}
+
+###############################################################################
+# live aliases: created by Terraform once, then owned by CodeDeploy (see
+# modules/codedeploy). ignore_changes keeps Terraform from moving them back and
+# fighting a traffic shift or a rollback.
+###############################################################################
+resource "aws_lambda_alias" "scheduler_live" {
+  name             = "live"
+  description      = "Invoked by EventBridge Scheduler. Version shifts are owned by CodeDeploy."
+  function_name    = aws_lambda_function.scheduler.function_name
+  function_version = aws_lambda_function.scheduler.version
+
+  lifecycle {
+    ignore_changes = [function_version, routing_config]
+  }
+}
+
+resource "aws_lambda_alias" "ingest_live" {
+  name             = "live"
+  description      = "Invoked by the SQS event source mapping. Version shifts are owned by CodeDeploy."
+  function_name    = aws_lambda_function.ingest.function_name
+  function_version = aws_lambda_function.ingest.version
+
+  lifecycle {
+    ignore_changes = [function_version, routing_config]
+  }
 }
 
 ###############################################################################
@@ -181,7 +215,7 @@ resource "aws_scheduler_schedule" "daily" {
   }
 
   target {
-    arn      = aws_lambda_function.scheduler.arn
+    arn      = aws_lambda_alias.scheduler_live.arn # never $LATEST
     role_arn = aws_iam_role.schedule_invoke.arn
     input    = jsonencode({ action = "run", source = "eventbridge-scheduler" })
 
@@ -213,17 +247,22 @@ resource "aws_cloudwatch_metric_alarm" "dlq_not_empty" {
   ok_actions    = [var.alarm_topic_arn]
 }
 
+# Scoped to the live alias (Resource = "<function>:live"): real traffic only, and
+# reused as the CodeDeploy rollback alarm (no duplicate alarms to pay for).
 resource "aws_cloudwatch_metric_alarm" "lambda_errors" {
   for_each = {
-    scheduler = aws_lambda_function.scheduler.function_name
-    ingest    = aws_lambda_function.ingest.function_name
+    scheduler = aws_lambda_alias.scheduler_live
+    ingest    = aws_lambda_alias.ingest_live
   }
 
   alarm_name        = "${var.project}-${each.key}-errors"
-  alarm_description = "The ${each.value} Lambda reported invocation errors (partial batch failures are not counted; see the DLQ alarm)."
+  alarm_description = "The ${each.value.function_name} Lambda (live alias) reported invocation errors (partial batch failures are not counted; see the DLQ alarm). Also rolls back CodeDeploy deployments."
   namespace         = "AWS/Lambda"
   metric_name       = "Errors"
-  dimensions        = { FunctionName = each.value }
+  dimensions = {
+    FunctionName = each.value.function_name
+    Resource     = "${each.value.function_name}:${each.value.name}"
+  }
 
   statistic           = "Sum"
   period              = 300
