@@ -4,7 +4,13 @@
 #
 # DynamoDB access is partitioned with dynamodb:LeadingKeys:
 #   WATCHLIST     -> scheduler only (read; conditional create for add_company)
-#   COMPANY#<cik> -> scheduler (state + filing claims) and ingest (rows + status)
+#   COMPANY#<cik> -> scheduler (state + filing / transcript claims) and ingest
+#                    (rows + status, transcript metadata)
+#   SYSTEM        -> scheduler and ingest: Alpha Vantage daily request counter
+#                    (AV_BUDGET#<day>) and the transcript status item
+#
+# The Alpha Vantage secret: GetSecretValue for the ingest role only, on that
+# one secret ARN.
 ###############################################################################
 data "aws_iam_policy_document" "lambda_trust" {
   statement {
@@ -47,10 +53,18 @@ data "aws_iam_policy_document" "scheduler" {
     }
   }
 
+  # Query + UpdateItem: transcript planning (filing index, transcript items,
+  # conditional QUEUED claims).
   statement {
-    sid       = "CompanyStateAndFilingClaims"
-    effect    = "Allow"
-    actions   = ["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:DeleteItem"]
+    sid    = "CompanyStateAndFilingClaims"
+    effect = "Allow"
+    actions = [
+      "dynamodb:GetItem",
+      "dynamodb:PutItem",
+      "dynamodb:DeleteItem",
+      "dynamodb:Query",
+      "dynamodb:UpdateItem",
+    ]
     resources = [var.table_arn]
 
     condition {
@@ -61,10 +75,23 @@ data "aws_iam_policy_document" "scheduler" {
   }
 
   statement {
+    sid       = "TranscriptBudgetAndStatus"
+    effect    = "Allow"
+    actions   = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
+    resources = [var.table_arn]
+
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["SYSTEM"]
+    }
+  }
+
+  statement {
     sid       = "EnqueueFilings"
     effect    = "Allow"
     actions   = ["sqs:SendMessage"]
-    resources = [aws_sqs_queue.filings.arn]
+    resources = [aws_sqs_queue.filings.arn, aws_sqs_queue.transcripts.arn]
   }
 }
 
@@ -99,13 +126,21 @@ data "aws_iam_policy_document" "ingest" {
       "sqs:ChangeMessageVisibility",
       "sqs:GetQueueAttributes",
     ]
-    resources = [aws_sqs_queue.filings.arn]
+    resources = [aws_sqs_queue.filings.arn, aws_sqs_queue.transcripts.arn]
   }
 
+  # GetItem / Query: transcript items (skip stored quarters, "latest quarter"
+  # check before emitting TranscriptIngested).
   statement {
-    sid       = "CompanyItems"
-    effect    = "Allow"
-    actions   = ["dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:BatchWriteItem"]
+    sid    = "CompanyItems"
+    effect = "Allow"
+    actions = [
+      "dynamodb:PutItem",
+      "dynamodb:UpdateItem",
+      "dynamodb:BatchWriteItem",
+      "dynamodb:GetItem",
+      "dynamodb:Query",
+    ]
     resources = [var.table_arn]
 
     condition {
@@ -113,6 +148,28 @@ data "aws_iam_policy_document" "ingest" {
       variable = "dynamodb:LeadingKeys"
       values   = ["COMPANY#*"]
     }
+  }
+
+  # Atomic daily Alpha Vantage request counter + transcript status item.
+  statement {
+    sid       = "TranscriptBudgetAndStatus"
+    effect    = "Allow"
+    actions   = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
+    resources = [var.table_arn]
+
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["SYSTEM"]
+    }
+  }
+
+  # The only role that can read the Alpha Vantage key, and only that secret.
+  statement {
+    sid       = "ReadAlphaVantageKey"
+    effect    = "Allow"
+    actions   = ["secretsmanager:GetSecretValue"]
+    resources = [aws_secretsmanager_secret.alphavantage.arn]
   }
 
   statement {

@@ -136,3 +136,17 @@ output "agent_email_identity_created" {
   description = "An SES identity exists for the report e-mail: confirm its verification e-mail, then set enable_email_reports = true."
   value       = module.agent.email_identity_created
 }
+
+output "transcripts_queue_url" {
+  description = "Earnings call transcripts queue (one message per wanted fiscal quarter)."
+  value       = module.ingestion.transcripts_queue_url
+}
+
+output "transcripts_dlq_url" {
+  value = module.ingestion.transcripts_dlq_url
+}
+
+output "alphavantage_secret_name" {
+  description = "Set its value out-of-band: aws secretsmanager put-secret-value --secret-id <name> (README)."
+  value       = module.ingestion.alphavantage_secret_name
+}

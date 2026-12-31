@@ -829,6 +829,7 @@ def build_graph(
             state["started_at"],
             state["run_id"],
             {
+                "kind": "filing",
                 "status": "SUCCEEDED",
                 "ticker": record.ticker,
                 "cik": record.cik,

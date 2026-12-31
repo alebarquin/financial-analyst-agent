@@ -60,3 +60,28 @@ output "ingest_rollback_alarm_names" {
   description = "Alias-scoped alarms that roll back an ingest deployment."
   value       = [aws_cloudwatch_metric_alarm.lambda_errors["ingest"].alarm_name]
 }
+
+output "transcripts_queue_url" {
+  value = aws_sqs_queue.transcripts.url
+}
+
+output "transcripts_queue_arn" {
+  value = aws_sqs_queue.transcripts.arn
+}
+
+output "transcripts_dlq_url" {
+  value = aws_sqs_queue.transcripts_dlq.url
+}
+
+output "transcripts_dlq_arn" {
+  value = aws_sqs_queue.transcripts_dlq.arn
+}
+
+output "alphavantage_secret_name" {
+  description = "Secrets Manager secret holding the Alpha Vantage API key (value set out-of-band)."
+  value       = aws_secretsmanager_secret.alphavantage.name
+}
+
+output "av_daily_request_cap" {
+  value = var.av_daily_request_cap
+}

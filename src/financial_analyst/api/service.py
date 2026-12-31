@@ -177,6 +177,10 @@ class ApiDeps:
     max_analyses_per_company_per_day: int = 3
     bedrock_factory: Callable[[], Any] | None = field(default=None, repr=False)
     lambda_factory: Callable[[], Any] | None = field(default=None, repr=False)
+    # Earnings call transcripts (GET /status): queue depths and the daily cap.
+    transcripts_queue_url: str = field(default="", repr=False)
+    transcripts_dlq_url: str = field(default="", repr=False)
+    av_daily_cap: int = 20
     _sec: Any = field(default=None, repr=False)
     _bedrock: Any = field(default=None, repr=False)
     _lambda: Any = field(default=None, repr=False)
@@ -577,6 +581,7 @@ _RUN_FIELDS = (
     "status",
     "ticker",
     "form",
+    "quarter",
     "accession",
     "model_id",
     "effort",
@@ -677,6 +682,9 @@ def trace_view(trace: Any) -> list[dict[str, Any]]:
 
 def run_view(item: dict[str, Any]) -> dict[str, Any]:
     view = {k: _plain(item.get(k)) for k in _RUN_FIELDS}
+    # "filing" (10-K / 10-Q memo) or "transcript" (earnings call review); runs
+    # logged before transcripts existed have no kind and are filing runs.
+    view["kind"] = "transcript" if item.get("kind") == "transcript" else "filing"
     view["completed_at"] = item.get("finished_at")
     error = item.get("error")
     view["error"] = redact(str(error), 300) if error else None
@@ -1036,6 +1044,8 @@ def cost_mtd(deps: ApiDeps) -> dict[str, Any]:
 
 
 def get_status(deps: ApiDeps) -> dict[str, Any]:
+    from financial_analyst.api.transcripts import transcript_status
+
     listing = list_companies(deps)
     companies = listing["companies"]
     checks = [c["last_checked_at"] for c in companies if c.get("last_checked_at")]
@@ -1050,6 +1060,7 @@ def get_status(deps: ApiDeps) -> dict[str, Any]:
         "alarms": alarms,
         "alarms_available": alarms_available,
         "cost_mtd": cost_mtd(deps),
+        "transcripts": transcript_status(deps, companies),
     }
 
 

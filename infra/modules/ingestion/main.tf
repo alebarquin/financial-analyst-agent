@@ -3,7 +3,13 @@ locals {
   ingest_name    = "${var.project}-ingest"
   queue_name     = "${var.project}-filings"
   dlq_name       = "${var.project}-filings-dlq"
-  schedule_name  = "${var.project}-daily-ingest"
+  # Earnings call transcripts (Alpha Vantage): same ingest Lambda, second queue.
+  transcripts_queue_name = "${var.project}-transcripts"
+  transcripts_dlq_name   = "${var.project}-transcripts-dlq"
+  # Project-prefixed, so the deploy role and the workload boundary already cover
+  # it (secretsmanager:* on secret:<project>/*). Only the NAME is ever passed on.
+  alphavantage_secret_name = "${var.project}/alphavantage"
+  schedule_name            = "${var.project}-daily-ingest"
   # Dedicated group: the account's "default" group is shared with other projects,
   # and Scheduler identifies itself with the GROUP ARN (aws:SourceArn), never the
   # schedule ARN, so the group is the narrowest scope the trust policy can use.
@@ -55,6 +61,53 @@ resource "aws_sqs_queue_redrive_allow_policy" "dlq" {
 }
 
 ###############################################################################
+# Earnings call transcripts: one message per wanted (company, fiscal quarter),
+# DLQ after transcripts_max_receive_count receives. Throttling (Alpha Vantage
+# "Information" / "Note") never fails a message: the worker releases the claim
+# and the scheduler re-plans it the next day, so only malformed messages and
+# AWS errors reach the DLQ.
+###############################################################################
+resource "aws_sqs_queue" "transcripts_dlq" {
+  name                      = local.transcripts_dlq_name
+  message_retention_seconds = 1209600 # 14 days (maximum)
+  sqs_managed_sse_enabled   = true
+}
+
+resource "aws_sqs_queue" "transcripts" {
+  name                       = local.transcripts_queue_name
+  visibility_timeout_seconds = 6 * var.ingest_timeout
+  message_retention_seconds  = 172800 # 2 days: planned again daily anyway
+  receive_wait_time_seconds  = 20
+  sqs_managed_sse_enabled    = true
+
+  redrive_policy = jsonencode({
+    deadLetterTargetArn = aws_sqs_queue.transcripts_dlq.arn
+    maxReceiveCount     = var.transcripts_max_receive_count
+  })
+}
+
+resource "aws_sqs_queue_redrive_allow_policy" "transcripts_dlq" {
+  queue_url = aws_sqs_queue.transcripts_dlq.id
+
+  redrive_allow_policy = jsonencode({
+    redrivePermission = "byQueue"
+    sourceQueueArns   = [aws_sqs_queue.transcripts.arn]
+  })
+}
+
+###############################################################################
+# Alpha Vantage API key: ONLY the secret container. No secret version is managed
+# here on purpose, so the value never lands in Terraform state or the repo: the
+# operator sets it out-of-band (aws secretsmanager put-secret-value, see README).
+# Until then the transcript worker logs a warning and skips fetching.
+###############################################################################
+resource "aws_secretsmanager_secret" "alphavantage" {
+  name                    = local.alphavantage_secret_name
+  description             = "Alpha Vantage API key for earnings call transcripts (value set out-of-band, never by Terraform)."
+  recovery_window_in_days = var.secret_recovery_window_days
+}
+
+###############################################################################
 # Log groups (explicit, so retention applies from the first invocation)
 ###############################################################################
 resource "aws_cloudwatch_log_group" "scheduler" {
@@ -89,6 +142,11 @@ resource "aws_lambda_function" "scheduler" {
     variables = merge(local.common_env, {
       QUEUE_URL   = aws_sqs_queue.filings.url
       SEC_MAX_RPS = tostring(var.scheduler_sec_rps)
+      # Transcript planning (end of every daily run). Empty = disabled.
+      TRANSCRIPTS_QUEUE_URL        = var.transcripts_enabled ? aws_sqs_queue.transcripts.url : ""
+      AV_DAILY_REQUEST_CAP         = tostring(var.av_daily_request_cap)
+      TRANSCRIPT_BACKFILL_QUARTERS = tostring(var.transcript_backfill_quarters)
+      TRANSCRIPT_MAX_ATTEMPTS      = tostring(var.transcript_max_attempts)
     })
   }
 
@@ -134,6 +192,11 @@ resource "aws_lambda_function" "ingest" {
       # Phase 4: FilingIngested events for new 10-K / 10-Q filings (best effort).
       EVENT_BUS_NAME            = var.event_bus_name
       EVENT_MAX_FILING_AGE_DAYS = tostring(var.event_max_filing_age_days)
+      # Transcripts: the secret NAME (the value is read at runtime, never here).
+      ALPHAVANTAGE_SECRET_ID  = aws_secretsmanager_secret.alphavantage.name
+      AV_DAILY_REQUEST_CAP    = tostring(var.av_daily_request_cap)
+      AV_MIN_INTERVAL_MS      = tostring(var.av_min_interval_ms)
+      TRANSCRIPT_MAX_ATTEMPTS = tostring(var.transcript_max_attempts)
     })
   }
 
@@ -165,6 +228,27 @@ resource "aws_lambda_event_source_mapping" "ingest" {
   # without reserved concurrency (the account limit is too small for that).
   scaling_config {
     maximum_concurrency = var.ingest_max_concurrency
+  }
+
+  depends_on = [aws_iam_role_policy.ingest]
+}
+
+# Second event source of the same ingest Lambda (records are routed by their
+# eventSourceARN, see ingest/worker.py). Reusing the function keeps the
+# CodeDeploy group, pre-traffic hook and rollback alarm of ingest; only the
+# ingest role can read the Alpha Vantage secret.
+resource "aws_lambda_event_source_mapping" "transcripts" {
+  event_source_arn                   = aws_sqs_queue.transcripts.arn
+  function_name                      = aws_lambda_alias.ingest_live.arn # never $LATEST
+  enabled                            = var.transcripts_enabled
+  batch_size                         = var.transcripts_batch_size
+  maximum_batching_window_in_seconds = 5
+  function_response_types            = ["ReportBatchItemFailures"]
+
+  # The minimum SQS allows; the shared DynamoDB pacing keeps Alpha Vantage at
+  # ~1 request/second across both workers.
+  scaling_config {
+    maximum_concurrency = 2
   }
 
   depends_on = [aws_iam_role_policy.ingest]
@@ -238,6 +322,25 @@ resource "aws_cloudwatch_metric_alarm" "dlq_not_empty" {
   namespace         = "AWS/SQS"
   metric_name       = "ApproximateNumberOfMessagesVisible"
   dimensions        = { QueueName = aws_sqs_queue.dlq.name }
+
+  statistic           = "Maximum"
+  period              = 300
+  evaluation_periods  = 1
+  threshold           = 0
+  comparison_operator = "GreaterThanThreshold"
+  treat_missing_data  = "notBreaching"
+
+  alarm_actions = [var.alarm_topic_arn]
+  ok_actions    = [var.alarm_topic_arn]
+}
+
+# The only alarm of the transcripts flow (7 of the 10 free alarms in total).
+resource "aws_cloudwatch_metric_alarm" "transcripts_dlq_not_empty" {
+  alarm_name        = "${var.project}-transcripts-dlq-not-empty"
+  alarm_description = "Transcript messages failed ${var.transcripts_max_receive_count} times (malformed or AWS errors; throttling never lands here) and are in ${local.transcripts_dlq_name}. Inspect, fix, then redrive (see README)."
+  namespace         = "AWS/SQS"
+  metric_name       = "ApproximateNumberOfMessagesVisible"
+  dimensions        = { QueueName = aws_sqs_queue.transcripts_dlq.name }
 
   statistic           = "Maximum"
   period              = 300

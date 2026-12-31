@@ -239,3 +239,36 @@ variable "max_analyses_per_company_per_day" {
   type        = number
   default     = 3
 }
+
+###############################################################################
+# Earnings call transcripts (GET /status)
+###############################################################################
+variable "transcripts_queue_url" {
+  description = "Transcripts queue URL (TRANSCRIPTS_QUEUE_URL, queue depth on /status). Empty = not shown."
+  type        = string
+  default     = ""
+}
+
+variable "transcripts_queue_arn" {
+  description = "ARN of transcripts_queue_url (sqs:GetQueueAttributes only)."
+  type        = string
+  default     = ""
+}
+
+variable "transcripts_dlq_url" {
+  description = "Transcripts DLQ URL (TRANSCRIPTS_DLQ_URL)."
+  type        = string
+  default     = ""
+}
+
+variable "transcripts_dlq_arn" {
+  description = "ARN of transcripts_dlq_url (sqs:GetQueueAttributes only)."
+  type        = string
+  default     = ""
+}
+
+variable "av_daily_request_cap" {
+  description = "Daily Alpha Vantage request cap shown on /status (the worker enforces it)."
+  type        = number
+  default     = 20
+}

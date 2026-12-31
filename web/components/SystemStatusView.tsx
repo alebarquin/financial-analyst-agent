@@ -10,6 +10,7 @@ import {
   FileText,
   Inbox,
   LoaderCircle,
+  Mic,
   RefreshCw,
   Rocket,
   Siren,
@@ -45,7 +46,7 @@ type Health = "ok" | "warn" | "danger";
 
 function overallHealth(s: StatusResponse): { level: Health; title: string; detail: string } {
   const firing = s.alarms.filter((a) => a.state === "ALARM");
-  const dlq = s.queue.dlq ?? 0;
+  const dlq = (s.queue.dlq ?? 0) + (s.transcripts?.queue.dlq ?? 0);
   const busy = (s.queue.visible ?? 0) + (s.queue.in_flight ?? 0);
   if (firing.length > 0) {
     return {
@@ -220,6 +221,8 @@ export function SystemStatusView() {
           </span>
         </div>
 
+        {s.transcripts && <TranscriptsCard t={s.transcripts} now={now} />}
+
         <div className="card tele-card">
           <span className="tele-head">
             <DollarSign size={15} /> AWS cost, month to date
@@ -312,7 +315,7 @@ function AgentRunsPanel({ data, error, now }: { data: AgentRunsResponse | null; 
         </div>
       ) : runs.length === 0 ? (
         <div className="chart-empty" style={{ height: 80 }}>
-          No analyses yet: new 10-K / 10-Q filings trigger one automatically
+          No analyses yet: new 10-K / 10-Q filings and earnings calls trigger one automatically
         </div>
       ) : (
         <div className="alarm-grid">
@@ -344,7 +347,13 @@ function AgentRunCard({ run: r, now }: { run: AgentRun; now: number }) {
           ) : (
             <strong style={{ fontSize: "0.9rem" }}>—</strong>
           )}
-          {r.form && <span className="pill pill-mono">{r.form}</span>}
+          {r.kind === "transcript" ? (
+            <span className="pill pill-violet" title="Earnings call review">
+              Call {r.quarter ?? ""}
+            </span>
+          ) : (
+            r.form && <span className="pill pill-mono">{r.form}</span>
+          )}
         </span>
         <span className={`pill pill-${tone === "ok" ? "ok" : tone === "danger" ? "danger" : "warn"}`}>{status}</span>
       </div>
@@ -471,6 +480,52 @@ function DeploymentCard({ deployment: d, now }: { deployment: DeploymentView; no
           {d.id}
         </span>
       )}
+    </div>
+  );
+}
+
+const FETCH_OUTCOMES: Record<string, string> = {
+  stored: "last fetch stored a call",
+  already_stored: "last fetch was a duplicate",
+  not_available: "last call not available yet",
+  rate_limited: "rate limited by Alpha Vantage",
+  rate_limited_today: "paused until tomorrow (rate limit)",
+  budget_exhausted: "daily budget used up",
+  no_api_key: "API key not set",
+  not_configured: "fetching not configured",
+  error: "last request failed",
+};
+
+function TranscriptsCard({ t, now }: { t: StatusResponse["transcripts"]; now: number }) {
+  const pending = t.counts.pending + t.counts.queued + t.counts.not_available + t.counts.error;
+  const foot = !t.enabled
+    ? "Transcript ingestion disabled"
+    : t.rate_limited_today
+      ? "Rate limited today: resumes tomorrow (UTC)"
+      : t.last_fetch_outcome
+        ? `${FETCH_OUTCOMES[t.last_fetch_outcome] ?? t.last_fetch_outcome} · ${formatRelative(t.last_fetch_at, now)}`
+        : `Planned ${formatRelative(t.last_plan_at, now)}`;
+  return (
+    <div className="card tele-card">
+      <span className="tele-head">
+        <Mic size={15} /> Earnings call transcripts
+      </span>
+      <span className="tele-value">
+        {formatCount(t.counts.stored)}
+        <span className="muted" style={{ fontSize: "1rem" }}>
+          {" "}
+          stored · {formatCount(t.analyzed)} analyzed
+        </span>
+      </span>
+      <div className="queue-bars">
+        <QueueCell label={`Req. / ${t.daily_cap}`} value={t.requests_today} hot={t.requests_today >= t.daily_cap} />
+        <QueueCell label="Pending" value={pending} hot={pending > 0} />
+        <QueueCell label="DLQ" value={t.queue.dlq} bad={(t.queue.dlq ?? 0) > 0} />
+      </div>
+      <span className={`tele-foot${t.rate_limited_today ? " text-warn" : ""}`}>
+        {foot}
+        {t.counts.unavailable > 0 ? ` · ${t.counts.unavailable} unavailable` : ""}
+      </span>
     </div>
   );
 }

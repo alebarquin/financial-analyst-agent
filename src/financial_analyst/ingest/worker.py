@@ -9,6 +9,10 @@ or redelivery), is a 10-K or 10-Q and was filed recently (backfills never
 trigger analyses), a ``FilingIngested`` event goes to ``EVENT_BUS_NAME``; an
 EventBridge rule starts the AI analyst state machine. Best effort: a missing
 bus or an EventBridge error is logged and never fails the ingestion.
+
+Earnings call transcripts: the same Lambda consumes the ``transcripts`` queue
+(second event source mapping); records whose ``eventSourceARN`` is that queue
+go to ``transcript_worker`` (see there). Filing records are unaffected.
 """
 
 from __future__ import annotations
@@ -21,6 +25,7 @@ from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from financial_analyst.ingest import store as st
+from financial_analyst.ingest import transcript_worker
 from financial_analyst.ingest.filings import FilingMessage
 from financial_analyst.ingest.runtime import Deps, build_deps
 from financial_analyst.ingest.xbrl import ANNUAL, QUARTERLY, YTD, base_form, normalize_filing
@@ -257,8 +262,11 @@ def handle_batch(event: Any, context: Any, deps: Deps) -> dict[str, Any]:
             failures.append({"itemIdentifier": message_id})
             continue
         try:
-            msg = FilingMessage.parse(record.get("body"))
-            process_message(deps, msg)
+            if transcript_worker.is_transcript_record(record):
+                transcript_worker.handle_record(deps, record)
+            else:
+                msg = FilingMessage.parse(record.get("body"))
+                process_message(deps, msg)
         except Exception as exc:
             log.exception(
                 "message failed",

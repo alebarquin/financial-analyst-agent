@@ -9,6 +9,7 @@ import {
   History,
   Lock,
   LoaderCircle,
+  Mic,
   Play,
   RefreshCw,
   RotateCcw,
@@ -39,6 +40,7 @@ import type {
   AnalystEffort,
   CatalogModel,
   ConfigChange,
+  AnalysisKind,
   ConfigVersion,
   DryRunView,
   EditableAIConfig,
@@ -215,10 +217,35 @@ interface WorkspaceProps {
   reload: () => void;
 }
 
-function AdminWorkspace({ data, tests, runTest, token, reload }: WorkspaceProps) {
+/**
+ * Both graphs share ONE runtime config: the config editor, diff, versions and
+ * "models used" work on the union of their nodes (runtime_config._flatten does
+ * the same server-side), while the explorer shows one graph at a time.
+ */
+function mergeGraphs(filing: GraphStructure, transcript: GraphStructure | undefined): GraphStructure {
+  if (!transcript) return filing;
+  return {
+    ...filing,
+    nodes: [...filing.nodes, ...transcript.nodes],
+    core_nodes: [...filing.core_nodes, ...transcript.core_nodes],
+    optional_nodes: [...filing.optional_nodes, ...transcript.optional_nodes],
+    llm_nodes: [...filing.llm_nodes, ...transcript.llm_nodes],
+  };
+}
+
+function AdminWorkspace({ data: raw, tests, runTest, token, reload }: WorkspaceProps) {
+  const configGraph = useMemo(() => mergeGraphs(raw.graph, raw.transcript_graph), [raw.graph, raw.transcript_graph]);
+  const data = useMemo(() => ({ ...raw, graph: configGraph }), [raw, configGraph]);
   const active = useMemo(() => editableOf(data.config), [data.config]);
   const [draft, setDraft] = useState<EditableAIConfig>(active);
   const changes = useMemo(() => diffConfigs(active, draft, data.graph), [active, draft, data.graph]);
+
+  const [graphKind, setGraphKind] = useState<AnalysisKind>("filing");
+  const shownGraph = graphKind === "transcript" && raw.transcript_graph ? raw.transcript_graph : raw.graph;
+  const shownRuns = useMemo(
+    () => data.recent_runs.filter((r) => (r.kind ?? "filing") === graphKind),
+    [data.recent_runs, graphKind],
+  );
 
   const [selection, setSelection] = useState<TraceSelection>("");
   const [runCache, setRunCache] = useState<Record<string, AdminRun>>({});
@@ -229,14 +256,29 @@ function AdminWorkspace({ data, tests, runTest, token, reload }: WorkspaceProps)
       setSelection(value);
       if (!value.startsWith("run:")) return;
       const runId = value.slice(4);
+      const known = data.recent_runs.find((r) => r.run_id === runId);
+      if (known) setGraphKind(known.kind === "transcript" ? "transcript" : "filing");
       // Recent runs already carry their trace; refetch for the latest state.
       void token()
         .then((t) => adminApi.run(runId, t))
         .then((res) => setRunCache((c) => ({ ...c, [runId]: res.run })))
         .catch(() => undefined);
     },
-    [token],
+    [token, data.recent_runs],
   );
+
+  const onTranscriptRunFinished = useCallback(
+    (runId: string) => {
+      reload();
+      selectTrace(`run:${runId}`);
+    },
+    [reload, selectTrace],
+  );
+
+  const switchGraph = (kind: AnalysisKind) => {
+    setGraphKind(kind);
+    setSelection((current) => (current === "dry-run" && kind === "filing" ? current : ""));
+  };
 
   const traceSource = useMemo<TraceSource | null>(() => {
     if (selection === "dry-run") {
@@ -275,23 +317,45 @@ function AdminWorkspace({ data, tests, runTest, token, reload }: WorkspaceProps)
           <h2 className="panel-title">
             <Workflow size={17} /> LangGraph explorer &amp; config editor
           </h2>
-          <span className="muted" style={{ fontSize: "0.8rem" }}>
-            {data.graph.nodes.length} nodes · {data.graph.edges.length} edges · topology from graph_spec.py (read-only)
-          </span>
+          <div className="row wrap" style={{ gap: "0.6rem" }}>
+            <div className="segmented" role="group" aria-label="Graph">
+              <button type="button" aria-pressed={graphKind === "filing"} onClick={() => switchGraph("filing")}>
+                Filing analyst
+              </button>
+              <button
+                type="button"
+                aria-pressed={graphKind === "transcript"}
+                disabled={!raw.transcript_graph}
+                onClick={() => switchGraph("transcript")}
+              >
+                Earnings calls
+              </button>
+            </div>
+            <span className="muted" style={{ fontSize: "0.8rem" }}>
+              {shownGraph.nodes.length} nodes · {shownGraph.edges.length} edges · topology from graph_spec.py (read-only)
+            </span>
+          </div>
         </div>
+        {graphKind === "transcript" && (
+          <p className="muted" style={{ fontSize: "0.8rem", margin: "0 0 0.6rem" }}>
+            Same runtime config as the filing analyst (default model, caps); the two LLM nodes below take their own
+            prompt and model overrides. Long calls are chunked by speaker turns (map) and merged (reduce).
+          </p>
+        )}
         <LangGraphViewer
-          graph={data.graph}
+          key={graphKind}
+          graph={shownGraph}
           catalog={data.catalog}
           bounds={data.bounds}
           limits={data.limits}
           draft={draft}
           active={active}
           onChange={setDraft}
-          runs={data.recent_runs}
+          runs={shownRuns}
           selection={selection}
           onSelect={selectTrace}
           source={traceSource}
-          dryRunAvailable={dryRun !== null}
+          dryRunAvailable={dryRun !== null && graphKind === "filing"}
         />
         <div className="grid-2 admin-pair">
           <DraftPanel
@@ -306,23 +370,31 @@ function AdminWorkspace({ data, tests, runTest, token, reload }: WorkspaceProps)
             token={token}
             reload={reload}
           />
-          <DryRunPanel
-            data={data}
-            draft={draft}
-            disabledReason={
-              capsInvalid
-                ? "Fix the caps first."
-                : blocked.length > 0
-                  ? "The draft uses a model that is not available for this account."
-                  : !data.dry_run_available
-                    ? "Dry runs are not configured on this deployment."
-                    : null
-            }
-            dryRun={dryRun}
-            setDryRun={setDryRun}
-            onStarted={() => setSelection("dry-run")}
-            token={token}
-          />
+          {graphKind === "transcript" ? (
+            <TranscriptAnalyzePanel
+              available={raw.transcript_analysis_available}
+              token={token}
+              onFinished={onTranscriptRunFinished}
+            />
+          ) : (
+            <DryRunPanel
+              data={data}
+              draft={draft}
+              disabledReason={
+                capsInvalid
+                  ? "Fix the caps first."
+                  : blocked.length > 0
+                    ? "The draft uses a model that is not available for this account."
+                    : !data.dry_run_available
+                      ? "Dry runs are not configured on this deployment."
+                      : null
+              }
+              dryRun={dryRun}
+              setDryRun={setDryRun}
+              onStarted={() => setSelection("dry-run")}
+              token={token}
+            />
+          )}
         </div>
       </section>
 
@@ -603,6 +675,11 @@ function RecentRunsTable({ runs, now, onPick }: { runs: AdminRun[]; now: number;
                     <span className="row" style={{ gap: "0.35rem" }}>
                       <strong>{r.ticker ?? "—"}</strong>
                       {runPill(r.status)}
+                      {r.kind === "transcript" && (
+                        <span className="pill pill-violet" title="Earnings call review">
+                          Call {r.quarter ?? ""}
+                        </span>
+                      )}
                     </span>
                     <span className="muted" style={{ fontSize: "0.72rem" }} title={formatDateTime(r.started_at)}>
                       {formatRelative(r.started_at, now)}
@@ -976,6 +1053,149 @@ function DryRunPanel({
               )}
             </>
           )}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------- earnings call analyze -- */
+const TRANSCRIPT_POLL_MS = 8_000;
+const QUARTER_RE = /^\d{4}Q[1-4]$/;
+
+function TranscriptAnalyzePanel({
+  available,
+  token,
+  onFinished,
+}: {
+  available: boolean;
+  token: () => Promise<string>;
+  onFinished: (runId: string) => void;
+}) {
+  const companies = useAsync((signal) => api.companies(signal), "admin-companies");
+  const tickers = useMemo(() => (companies.data?.companies ?? []).flatMap((c) => (c.ticker ? [c.ticker] : [])), [companies.data]);
+  const [ticker, setTicker] = useState("");
+  const chosen = ticker || tickers[0] || "";
+  const calls = useAsync((signal) => api.companyTranscripts(chosen, signal), chosen ? `admin-calls:${chosen}` : null);
+  const stored = useMemo(() => (calls.data?.transcripts ?? []).filter((c) => c.status === "STORED"), [calls.data]);
+  const [quarter, setQuarter] = useState("");
+  const pickedQuarter = stored.some((c) => c.quarter === quarter) ? quarter : (stored[0]?.quarter ?? "");
+  const [force, setForce] = useState(false);
+  const [runId, setRunId] = useState<string | null>(null);
+  const [status, setStatus] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
+
+  useEffect(() => {
+    if (!runId) return;
+    const controller = new AbortController();
+    const id = window.setInterval(() => {
+      api
+        .agentRuns(controller.signal)
+        .then(({ runs }) => {
+          const run = runs.find((r) => r.run_id === runId);
+          if (!run || !run.status) return;
+          setStatus(run.status);
+          if (run.status === "FAILED") setError(run.error ?? "The analysis failed.");
+          if (run.status === "SKIPPED") setError(`Skipped: ${run.reason ?? "guardrail"}.`);
+          if (run.status === "SUCCEEDED") onFinished(runId);
+          setRunId(null);
+        })
+        .catch(() => undefined);
+    }, TRANSCRIPT_POLL_MS);
+    return () => {
+      controller.abort();
+      window.clearInterval(id);
+    };
+  }, [runId, onFinished]);
+
+  const start = async () => {
+    if (!chosen || !QUARTER_RE.test(pickedQuarter)) return;
+    setStarting(true);
+    setError(null);
+    setStatus(null);
+    try {
+      const res = await adminApi.analyzeTranscript({ ticker: chosen, quarter: pickedQuarter, force }, await token());
+      setRunId(res.execution_name);
+      setStatus("RUNNING");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStarting(false);
+    }
+  };
+
+  const running = runId !== null;
+  return (
+    <div className="card panel" style={{ background: "rgba(5,6,12,0.35)" }}>
+      <div className="panel-head">
+        <h3 className="panel-title" style={{ fontSize: "0.95rem" }}>
+          <Mic size={15} /> Analyze an earnings call
+        </h3>
+        <span className="muted" style={{ fontSize: "0.74rem" }}>
+          Active config · Step Functions · persisted
+        </span>
+      </div>
+      <div className="row" style={{ flexWrap: "wrap" }}>
+        <select
+          className="select"
+          value={chosen}
+          onChange={(e) => {
+            setTicker(e.target.value);
+            setQuarter("");
+          }}
+          aria-label="Company"
+          disabled={tickers.length === 0 || running}
+        >
+          {tickers.length === 0 && <option value="">{companies.loading ? "Loading…" : "No companies"}</option>}
+          {tickers.map((t) => (
+            <option key={t} value={t}>
+              {t}
+            </option>
+          ))}
+        </select>
+        <select
+          className="select"
+          value={pickedQuarter}
+          onChange={(e) => setQuarter(e.target.value)}
+          aria-label="Fiscal quarter"
+          disabled={stored.length === 0 || running}
+        >
+          {stored.length === 0 && <option value="">{calls.loading ? "Loading…" : "No stored calls"}</option>}
+          {stored.map((c) => (
+            <option key={c.quarter} value={c.quarter}>
+              {c.label}
+              {c.analysis ? " · analyzed" : ""}
+            </option>
+          ))}
+        </select>
+        <label className="row muted" style={{ gap: "0.35rem", fontSize: "0.8rem", cursor: "pointer" }}>
+          <input type="checkbox" checked={force} disabled={running} onChange={(e) => setForce(e.target.checked)} />
+          Re-run
+        </label>
+        <button
+          type="button"
+          className="btn btn-sm btn-primary"
+          disabled={!available || !pickedQuarter || running || starting}
+          onClick={() => void start()}
+        >
+          {starting || running ? <LoaderCircle size={14} className="spin" /> : <Play size={14} />}
+          {running ? "Running…" : "Analyze now"}
+        </button>
+      </div>
+      <p className="muted" style={{ fontSize: "0.74rem", margin: "0.45rem 0 0" }}>
+        Runs the earnings call graph on the stored transcript. It spends real tokens and uses a daily analysis slot
+        (shared with filing analyses). The run appears in the trace selector when it finishes.
+      </p>
+      {!available && <p className="text-warn" style={{ fontSize: "0.78rem", margin: "0.4rem 0 0" }}>The analyst workflow is not configured on this deployment.</p>}
+      {status && !error && (
+        <p className="muted" style={{ fontSize: "0.8rem", margin: "0.4rem 0 0" }}>
+          Status: {runPill(status)}
+        </p>
+      )}
+      {error && (
+        <div className="notice notice-danger" style={{ marginTop: "0.6rem" }}>
+          <TriangleAlert size={16} /> {error}
         </div>
       )}
     </div>

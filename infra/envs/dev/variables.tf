@@ -240,3 +240,34 @@ variable "event_max_filing_age_days" {
   type        = number
   default     = 30
 }
+
+###############################################################################
+# Earnings call transcripts (Alpha Vantage)
+###############################################################################
+variable "transcripts_enabled" {
+  description = "Plan and fetch earnings call transcripts daily (the API key secret must have a value)."
+  type        = bool
+  default     = true
+}
+
+variable "av_daily_request_cap" {
+  description = "Hard cap of Alpha Vantage requests per UTC day (free tier allows 25; never above 20)."
+  type        = number
+  default     = 20
+
+  validation {
+    condition     = var.av_daily_request_cap >= 0 && var.av_daily_request_cap <= 20
+    error_message = "av_daily_request_cap must be between 0 and 20."
+  }
+}
+
+variable "transcript_backfill_quarters" {
+  description = "Latest fiscal quarters per company whose earnings call transcripts are backfilled."
+  type        = number
+  default     = 8
+
+  validation {
+    condition     = var.transcript_backfill_quarters >= 1 && var.transcript_backfill_quarters <= 12
+    error_message = "transcript_backfill_quarters must be between 1 and 12."
+  }
+}

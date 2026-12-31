@@ -17,6 +17,13 @@ Actions (``event["action"]``):
                       failures (an async error would page the error alarm).
 * ``get_graph``       graph JSON (nodes, edges, Mermaid) of the compiled graph.
 
+``kind`` (``filing`` by default, or ``transcript``) selects the workflow of
+``check_guardrails`` / ``run_analysis`` / ``record_failure`` / ``send_report``:
+``transcript`` analyzes a stored earnings call (``quarter`` = fiscal ``YYYYQn``,
+default: the newest stored call) with the sibling graph ``transcript_graph.py``.
+Both share the runtime config, the model allowlist and the daily guardrail
+slots; run records carry ``kind`` so the dashboard and admin can tell them apart.
+
 Every run loads the active runtime config (``runtime_config.py``) from
 DynamoDB, falling back to the env default (Amazon Nova Micro).
 
@@ -72,6 +79,13 @@ from financial_analyst.agent.runtime_config import (
 )
 from financial_analyst.agent.settings import AgentSettings
 from financial_analyst.agent.telemetry import emit_metrics, log_event
+from financial_analyst.agent.transcript_graph import (
+    NODES as TRANSCRIPT_NODES,
+)
+from financial_analyst.agent.transcript_graph import (
+    build_transcript_graph,
+    run_transcript_analysis,
+)
 from financial_analyst.ingest.store import Store
 from financial_analyst.redact import redact
 
@@ -81,7 +95,10 @@ RUN_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
 STARTED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 ANALYSIS_KEY_RE = re.compile(r"^analyses/cik=\d{10}/accession=\d{10}-\d{2}-\d{6}/[0-9TZ]+\.json$")
 DRY_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
+QUARTER_RE = re.compile(r"^\d{4}Q[1-4]$")
 ERROR_MAX_CHARS = 500
+FILING, TRANSCRIPT = "filing", "transcript"
+KINDS = (FILING, TRANSCRIPT)
 
 
 # Nested results of earlier Step Functions states, merged in this order.
@@ -191,9 +208,13 @@ def _active_config(rt: Runtime) -> RuntimeAIConfig:
 
 
 def _tracker(config: RuntimeAIConfig) -> RunTracker:
+    return _tracker_for(config, graph_spec.LLM_ANALYSIS)
+
+
+def _tracker_for(config: RuntimeAIConfig, node: str) -> RunTracker:
     return RunTracker(
-        model_id=config.node_model(graph_spec.LLM_ANALYSIS),
-        effort=config.node_effort(graph_spec.LLM_ANALYSIS),
+        model_id=config.node_model(node),
+        effort=config.node_effort(node),
         config_version=config.version,
     )
 
@@ -239,6 +260,24 @@ def _accession(event: dict[str, Any], required: bool = False) -> str | None:
     return accession
 
 
+def _kind(event: dict[str, Any]) -> str:
+    kind = event.get("kind")
+    if kind in (None, ""):
+        return FILING
+    if kind not in KINDS:
+        raise BadRequestError(f"kind must be one of {', '.join(KINDS)}")
+    return str(kind)
+
+
+def _quarter(event: dict[str, Any]) -> str | None:
+    quarter = event.get("quarter")
+    if quarter in (None, ""):
+        return None
+    if not isinstance(quarter, str) or not QUARTER_RE.match(quarter):
+        raise BadRequestError("quarter must be a fiscal quarter like 2026Q4")
+    return quarter
+
+
 def _run_id(event: dict[str, Any]) -> str:
     run_id = event.get("run_id")
     if run_id in (None, ""):
@@ -282,6 +321,14 @@ def healthcheck(env: dict[str, str] | None = None) -> dict[str, Any]:
         nodes = compiled["nodes"]
         if tuple(nodes) != NODES or compiled["edges"] != graph_spec.edges():
             problems.append("unexpected graph topology")
+        transcript = describe_compiled(
+            build_transcript_graph(deps, RunTracker(model_id=settings.model_id))
+        )
+        if (
+            tuple(transcript["nodes"]) != TRANSCRIPT_NODES
+            or transcript["edges"] != graph_spec.transcript_edges()
+        ):
+            problems.append("unexpected transcript graph topology")
     except Exception as exc:  # report, never raise: the hook reads the status
         nodes = []
         problems.append(f"graph compilation failed ({type(exc).__name__})")
@@ -309,6 +356,18 @@ def _resolve(repo: AgentRepository, ticker: str, accession: str | None) -> dict[
     }
 
 
+def _resolve_transcript(repo: AgentRepository, ticker: str, quarter: str | None) -> dict[str, Any]:
+    company = repo.find_company(ticker)
+    item = repo.resolve_transcript(company["cik"], quarter)
+    return {
+        "ticker": company.get("ticker"),
+        "cik": company["cik"],
+        "quarter": item.get("quarter"),
+        "accession": item.get("accession"),
+        "form": item.get("form"),
+    }
+
+
 def _record_run(rt: Runtime, started_at: str, run_id: str, attrs: dict[str, Any]) -> None:
     try:
         rt.deps.repo.put_run(started_at, run_id, attrs, int(_now().timestamp()))
@@ -316,13 +375,60 @@ def _record_run(rt: Runtime, started_at: str, run_id: str, attrs: dict[str, Any]
         log_event("run log write failed", level="WARNING", run_id=run_id, error=str(exc))
 
 
+def _transcript_guardrail_step(
+    rt: Runtime, event: dict[str, Any], base: dict[str, Any], now: datetime
+) -> dict[str, Any]:
+    """Resolve the stored call, de-duplicate, then reserve the shared daily slot."""
+    ticker, quarter = _ticker(event), _quarter(event)
+    run_id, started_at = base["run_id"], base["started_at"]
+    try:
+        target = _resolve_transcript(rt.deps.repo, ticker, quarter)
+    except TargetNotFoundError as exc:
+        log_event("transcript target not found", run_id=run_id, ticker=ticker, error=str(exc))
+        return {
+            **base,
+            "ticker": ticker,
+            "quarter": quarter,
+            "proceed": False,
+            "skip": True,
+            "reason": "not_found",
+            "detail": str(exc),
+        }
+    day = now.astimezone(UTC).strftime("%Y-%m-%d")
+    existing = rt.deps.repo.get_transcript_analysis(target["cik"], str(target["quarter"]))
+    if not base["force"] and existing and existing.get("status") == "SUCCEEDED":
+        decision = {
+            "proceed": False,
+            "reason": "already_analyzed",
+            "day": day,
+            "detail": f"the {target['quarter']} call is already analyzed (use force to re-run)",
+        }
+    else:
+        decision = reserve_slot(
+            rt.deps.repo, str(target["ticker"]), now, rt.deps.settings.limits
+        ).as_dict()
+    result = {**base, **target, **decision, "skip": not decision["proceed"]}
+    log_event("guardrails checked", **result)
+    if not decision["proceed"]:
+        _record_run(
+            rt,
+            started_at,
+            run_id,
+            {"status": "SKIPPED", "reason": decision["reason"], "kind": TRANSCRIPT, **target},
+        )
+    return result
+
+
 def _guardrail_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
     now = _now()
-    ticker, accession = _ticker(event), _accession(event)
+    kind = _kind(event)
     run_id, started_at, force = _run_id(event), _started_at(event, now), _flag(event.get("force"))
     # Validate overrides before reserving a slot; they travel with the result.
     overrides = _overrides(rt.deps.settings, event)
-    base = {"run_id": run_id, "started_at": started_at, "force": force, **overrides}
+    base = {"run_id": run_id, "started_at": started_at, "force": force, "kind": kind, **overrides}
+    if kind == TRANSCRIPT:
+        return _transcript_guardrail_step(rt, event, base, now)
+    ticker, accession = _ticker(event), _accession(event)
     try:
         target = _resolve(rt.deps.repo, ticker, accession)
     except TargetNotFoundError as exc:
@@ -352,12 +458,86 @@ def _guardrail_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
             rt,
             started_at,
             run_id,
-            {"status": "SKIPPED", "reason": decision.reason, **target},
+            {"status": "SKIPPED", "reason": decision.reason, "kind": FILING, **target},
         )
     return result
 
 
+def _run_transcript_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
+    now = _now()
+    if _flag(event.get("guardrails_reserved")):
+        ticker, quarter = _ticker(event), _quarter(event)
+        run_id, started_at = _run_id(event), _started_at(event, now)
+        force = _flag(event.get("force"))
+    else:
+        check = _guardrail_step(rt, event)
+        if not check["proceed"]:
+            return {"status": "SKIPPED", **check}
+        ticker, quarter = check["ticker"], check["quarter"]
+        run_id, started_at, force = check["run_id"], check["started_at"], check["force"]
+
+    overrides = _overrides(rt.deps.settings, event)
+    config = _active_config(rt).with_run_overrides(overrides["model_id"], overrides["effort"])
+    tracker = _tracker_for(config, graph_spec.SYNTHESIZE)
+    log_event(
+        "transcript analysis started",
+        run_id=run_id,
+        ticker=ticker,
+        quarter=quarter,
+        model_id=tracker.model_id,
+        config_version=config.version,
+    )
+    try:
+        final = run_transcript_analysis(
+            rt.deps,
+            tracker,
+            ticker=ticker,
+            quarter=quarter,
+            force=force,
+            run_id=run_id,
+            started_at=started_at,
+            config=config,
+        )
+    except Exception as exc:
+        error = _error_text(f"{type(exc).__name__}: {exc}")
+        if is_transient(exc):
+            log_event("analysis hit a transient error", level="WARNING", run_id=run_id, error=error)
+            raise TransientAgentError(error) from exc
+        log_event("transcript analysis failed", level="ERROR", run_id=run_id, error=error)
+        _record_failure(
+            rt,
+            started_at,
+            run_id,
+            ticker,
+            event.get("accession") if isinstance(event.get("accession"), str) else None,
+            error,
+            tracker,
+            {"kind": TRANSCRIPT, "quarter": quarter},
+        )
+        raise
+    record = final["record"]
+    result = {
+        "status": "SUCCEEDED",
+        "kind": TRANSCRIPT,
+        "run_id": run_id,
+        "started_at": started_at,
+        "ticker": record["ticker"],
+        "cik": record["cik"],
+        "quarter": record["quarter"],
+        "accession": record.get("accession"),
+        "form": record.get("form"),
+        "s3_key": final["s3_key"],
+        "confidence": record["analysis"]["confidence"],
+        "chunk_count": record["chunk_count"],
+        **tracker.summary(),
+    }
+    log_event("transcript analysis succeeded", **result)
+    return result
+
+
 def _run_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
+    if _kind(event) == TRANSCRIPT:
+        return _run_transcript_step(rt, event)
     now = _now()
     if _flag(event.get("guardrails_reserved")):
         ticker, accession = _ticker(event), _accession(event)
@@ -402,13 +582,21 @@ def _run_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
             raise TransientAgentError(error) from exc
         log_event("analysis failed", level="ERROR", run_id=run_id, ticker=ticker, error=error)
         _record_failure(
-            rt, started_at, run_id, ticker, accession, error, tracker, {"form": event.get("form")}
+            rt,
+            started_at,
+            run_id,
+            ticker,
+            accession,
+            error,
+            tracker,
+            {"form": event.get("form"), "kind": FILING},
         )
         raise
     record = final["record"]
     analysis = record["analysis"]
     result = {
         "status": "SUCCEEDED",
+        "kind": FILING,
         "run_id": run_id,
         "started_at": started_at,
         "ticker": record["ticker"],
@@ -485,19 +673,27 @@ def _failure_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
     ticker = _ticker(event)
     run_id, started_at = _run_id(event), _started_at(event, now)
     error = _error_text(event.get("error"))
+    kind = event.get("kind") if event.get("kind") in KINDS else FILING
+    quarter = event.get("quarter")
     extra = {
+        "kind": kind,
+        "quarter": quarter if isinstance(quarter, str) and QUARTER_RE.match(quarter) else None,
         "form": event.get("form") if isinstance(event.get("form"), str) else None,
         "model_id": event.get("model_id") if isinstance(event.get("model_id"), str) else None,
         "effort": event.get("effort") if isinstance(event.get("effort"), str) else None,
     }
-    recorded = _record_failure(
-        rt, started_at, run_id, ticker, _accession(event), error, extra=extra
-    )
+    accession = event.get("accession")
+    accession = accession if isinstance(accession, str) and ACCESSION_RE.match(accession) else None
+    recorded = _record_failure(rt, started_at, run_id, ticker, accession, error, extra=extra)
     log_event("failure recorded", run_id=run_id, ticker=ticker, recorded=recorded, error=error)
     return {"status": "FAILED", "run_id": run_id, "ticker": ticker, "recorded": recorded}
 
 
 def _report_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
+    if event.get("kind") == TRANSCRIPT:
+        # E-mail reports cover filing memos only; the call review is on the dashboard.
+        return {"run_id": event.get("run_id"), "ticker": event.get("ticker"), "sent": False,
+                "reason": "not_applicable"}  # fmt: skip
     key = event.get("s3_key")
     if not isinstance(key, str) or not ANALYSIS_KEY_RE.match(key):
         raise BadRequestError("s3_key must be an analyses/cik=.../accession=.../<ts>.json key")

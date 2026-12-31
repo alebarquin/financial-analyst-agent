@@ -252,12 +252,18 @@ export interface TraceEntry {
   detail: string | null;
 }
 
+export type AnalysisKind = "filing" | "transcript";
+
 /** service.run_view: one AI agent run (90-day history). */
 export interface AgentRun {
   run_id: string;
   status: AgentRunStatus | string | null;
+  /** "filing" (10-K / 10-Q memo) or "transcript" (earnings call review). */
+  kind: AnalysisKind;
   ticker: string | null;
   form: string | null;
+  /** Fiscal quarter (YYYYQn) of a transcript run; null for filing runs. */
+  quarter: string | null;
   accession: string | null;
   model_id: string | null;
   effort: AnalystEffort | null;
@@ -356,6 +362,25 @@ export interface CostMtd {
   source: "cache" | "live" | "unavailable";
 }
 
+/** api/transcripts.transcript_status: earnings call transcript ingestion. */
+export interface TranscriptIngestionStatus {
+  enabled: boolean;
+  available: boolean;
+  /** UTC day of the request counter. */
+  day: string;
+  daily_cap: number;
+  requests_today: number;
+  /** Alpha Vantage answered with Information / Note today: no more requests until tomorrow. */
+  rate_limited_today: boolean;
+  last_plan_at: string | null;
+  last_plan_enqueued: number | null;
+  last_fetch_at: string | null;
+  last_fetch_outcome: string | null;
+  counts: Record<"stored" | "queued" | "pending" | "not_available" | "error" | "unavailable", number>;
+  analyzed: number;
+  queue: QueueDepth;
+}
+
 /** GET /status */
 export interface StatusResponse {
   watchlist_count: number;
@@ -367,6 +392,7 @@ export interface StatusResponse {
   alarms: AlarmView[];
   alarms_available: boolean;
   cost_mtd: CostMtd;
+  transcripts: TranscriptIngestionStatus;
 }
 
 export type DeploymentService = "api" | "ingest" | "scheduler" | "agent";
@@ -549,13 +575,15 @@ export interface GraphEdge {
   label: string | null;
 }
 
-/** graph_spec.graph_structure */
+/** graph_spec.graph_structure / graph_spec.transcript_graph_structure */
 export interface GraphStructure {
+  kind: AnalysisKind;
   nodes: GraphNode[];
   edges: GraphEdge[];
   start: string;
   end: string;
-  tool_loop: { node: string; tools: string[]; label: string };
+  /** The filing analyst's tool loop; null for the transcript graph (no tools). */
+  tool_loop: { node: string; tools: string[]; label: string } | null;
   core_nodes: string[];
   optional_nodes: string[];
   llm_nodes: string[];
@@ -576,7 +604,10 @@ export interface AdminConfigResponse {
   spend: AiSpend;
   recent_runs: AdminRun[];
   graph: GraphStructure;
+  /** Sibling earnings call graph: same runtime config (its LLM nodes are overridable). */
+  transcript_graph: GraphStructure;
   dry_run_available: boolean;
+  transcript_analysis_available: boolean;
 }
 
 /** PUT /admin/ai/config */
@@ -668,4 +699,226 @@ export interface DryRunView {
 /** GET /admin/ai/runs/{run_id} */
 export interface AdminRunResponse {
   run: AdminRun;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Earnings call transcripts (api/transcripts.py): AI analysis + short quotes */
+/* only, never the transcript itself.                                         */
+/* ------------------------------------------------------------------------ */
+
+export type TranscriptStatus = "QUEUED" | "STORED" | "PENDING" | "NOT_AVAILABLE" | "ERROR" | "UNAVAILABLE";
+export type CallTone = "positive" | "cautiously_positive" | "neutral" | "mixed" | "cautious" | "negative";
+export type GuidanceDirection =
+  | "raised"
+  | "maintained"
+  | "lowered"
+  | "initiated"
+  | "withdrawn"
+  | "not_provided"
+  | "unclear";
+export type ConsistencyAssessment = "consistent" | "mostly_consistent" | "mixed" | "inconsistent" | "not_assessable";
+export type DirectionVsPrior = "raised" | "maintained" | "lowered" | "initiated" | "withdrawn" | "unknown";
+export type GuidancePeriodType = "next_quarter" | "fiscal_year" | "other";
+
+/** api/transcripts.guidance_item_view: one structured guidance item (value exactly as stated). */
+export interface GuidanceItem {
+  /** Normalized metric (revenue, eps, gross_margin, capex, units, ...). */
+  metric: string;
+  metric_as_stated: string;
+  period_type: GuidancePeriodType;
+  period_label: string;
+  /** Comparable period ("2026Q1", "FY2026", "other:..."), computed in Python. */
+  period_key: string | null;
+  /** The value or range exactly as stated; empty when no number was given. */
+  value_text: string;
+  qualifier: string;
+  kind: "numeric" | "qualitative";
+  direction_vs_prior: DirectionVsPrior;
+  /** computed = compared in Python with the prior call; stated = said on the call. */
+  direction_source: "computed" | "stated" | "none";
+  prior_value_text: string | null;
+  speaker: string | null;
+  speaker_title: string | null;
+  /** false when a number of value_text was not found in the transcript. */
+  verified: boolean;
+  /** Short verbatim quote (at most 40 words); absent in the history view. */
+  quote?: string | null;
+}
+
+export interface OutlookStatement {
+  text: string;
+  speaker: string | null;
+  speaker_title: string | null;
+  quote?: string | null;
+}
+
+/** api/transcripts.guidance_view (formal_guidance_given is null for older analyses). */
+export interface CallGuidance {
+  formal_guidance_given: boolean | null;
+  /** "No formal guidance given" when formal_guidance_given is false. */
+  notice: string | null;
+  summary: string;
+  direction: GuidanceDirection | null;
+  items: GuidanceItem[];
+  qualitative_outlook: OutlookStatement[];
+}
+
+export interface QuarterGuidance extends CallGuidance {
+  quarter: string;
+  /** "Q4 FY2026" */
+  label: string;
+  generated_at: string | null;
+  prior_quarter: string | null;
+  confidence: Confidence | null;
+}
+
+/** GET /companies/{ticker}/guidance: latest call (with quotes) + history, newest first. */
+export interface CompanyGuidanceResponse {
+  ticker: string;
+  latest: QuarterGuidance | null;
+  history: QuarterGuidance[];
+}
+
+/** Deterministic averages of the provider's per-turn sentiment (-1 to 1). */
+export interface CallSentiment {
+  overall_avg: number | null;
+  management_avg: number | null;
+  analyst_avg: number | null;
+  management_minus_analyst: number | null;
+  management_turns_scored: number | null;
+  analyst_turns_scored: number | null;
+  scored_turns: number | null;
+}
+
+export interface CallSpeaker {
+  name: string;
+  title: string;
+  role: "management" | "analyst" | "operator" | "other" | string;
+  turns: number;
+  words: number;
+  avg_sentiment: number | null;
+}
+
+/** api/transcripts.analysis_summary */
+export interface CallAnalysisSummary {
+  summary: string;
+  tone: CallTone | null;
+  guidance_direction: GuidanceDirection | null;
+  formal_guidance_given: boolean | null;
+  guidance_count: number;
+  guidance_summary: string;
+  consistency: ConsistencyAssessment | null;
+  confidence: Confidence | null;
+  generated_at: string | null;
+  model_id: string | null;
+  estimated_cost_usd: number | null;
+}
+
+/** api/transcripts.meta_view: one call (quarter = fiscal YYYYQn; Q4 = the annual call). */
+export interface EarningsCall {
+  quarter: string;
+  label: string;
+  status: TranscriptStatus | string;
+  fiscal_year: number | null;
+  fiscal_period: string | null;
+  form: string | null;
+  accession: string | null;
+  filing_date: string | null;
+  report_date: string | null;
+  fetched_at: string | null;
+  turn_count: number | null;
+  word_count: number | null;
+  speaker_count: number | null;
+  attempts: number | null;
+  next_attempt_on: string | null;
+  sentiment: CallSentiment;
+  speakers: CallSpeaker[];
+}
+
+/** GET /companies/{ticker}/transcripts */
+export interface CompanyTranscriptsResponse {
+  ticker: string;
+  transcripts: (EarningsCall & { analysis: CallAnalysisSummary | null })[];
+  latest_analyzed_quarter: string | null;
+  stored_count: number;
+}
+
+/** At most 3 per call, each at most 40 words (enforced by the API). */
+export interface CallQuote {
+  speaker: string;
+  title: string | null;
+  text: string;
+}
+
+export interface CallReview {
+  summary: string;
+  management_tone: { label: CallTone | null; rationale: string };
+  guidance: CallGuidance;
+  key_themes: { theme: string; detail: string }[];
+  analyst_concerns: { topic: string; detail: string }[];
+  changes_vs_prior: string[];
+  consistency: { assessment: ConsistencyAssessment | null; notes: string[] };
+  confidence: Confidence | null;
+  confidence_rationale: string;
+}
+
+/** api/transcripts.analysis_view */
+export interface CallAnalysis {
+  run_id: string;
+  generated_at: string;
+  model_id: string;
+  effort: AnalystEffort | null;
+  llm_calls: number | null;
+  input_tokens: number;
+  output_tokens: number;
+  estimated_cost_usd: number;
+  config_version: number | null;
+  chunk_count: number | null;
+  chunks_analyzed: number | null;
+  partial: boolean | null;
+  confidence: Confidence | null;
+  tone: CallTone | null;
+  guidance_direction: GuidanceDirection | null;
+  formal_guidance_given: boolean | null;
+  guidance_count: number | null;
+  consistency: ConsistencyAssessment | null;
+  prior_quarter: string | null;
+  source_sentiment: CallSentiment;
+  /** Computed in Python from the SEC filing of the same fiscal period. */
+  reported_figures: {
+    available: boolean;
+    period: string | null;
+    basis: "annual" | "quarterly" | null;
+    figures: Record<string, string>;
+    note: string | null;
+  };
+  number_checks: { text: string; source: "reported_figures" | "transcript" | null }[];
+  unverified_numbers: string[];
+  analysis: CallReview;
+  quotes: CallQuote[];
+}
+
+/** GET /companies/{ticker}/transcripts/{quarter} */
+export interface CompanyTranscriptResponse {
+  ticker: string;
+  company_name: string | null;
+  quarter: string;
+  transcript: EarningsCall;
+  analysis: CallAnalysis | null;
+}
+
+/** POST /admin/ai/transcripts/analyze (admin group) */
+export interface AnalyzeTranscriptRequest {
+  ticker: string;
+  quarter: string;
+  force?: boolean;
+}
+
+export interface AnalyzeTranscriptResponse {
+  execution_name: string;
+  status: "RUNNING";
+  kind: "transcript";
+  ticker: string;
+  quarter: string;
+  force: boolean;
 }

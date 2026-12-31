@@ -63,7 +63,7 @@ const NODES: ArchNode[] = [
     service: "AWS Lambda",
     config: "Python 3.13 · arm64 · 256 MB · 300 s",
     cost: "≈ $0: seconds per day",
-    role: "Reads each watchlist company's SEC submissions and enqueues one message per unseen filing.",
+    role: "Reads each watchlist company's SEC submissions and enqueues one message per unseen filing, then plans the day's earnings call transcripts (at most 20 Alpha Vantage requests, newest quarter first).",
   },
   {
     id: "sqs",
@@ -98,9 +98,9 @@ const NODES: ArchNode[] = [
     y: 60,
     accent: "#6f35ff",
     service: "AWS Lambda (SQS event source)",
-    config: "Python 3.13 · arm64 · 1536 MB · 180 s · batch 3 · max concurrency 2",
+    config: "Python 3.13 · arm64 · 1536 MB · 180 s · batch 3 · max concurrency 2 · second queue: transcripts (batch 5)",
     cost: "≈ $0: a few seconds per filing",
-    role: "Fetches companyfacts, normalizes ~25 line items per period, never turns a missing value into 0.",
+    role: "Fetches companyfacts, normalizes ~25 line items per period, never turns a missing value into 0. Also fetches earnings call transcripts (API key from Secrets Manager, atomic daily request budget).",
   },
   {
     id: "sec",
@@ -162,7 +162,7 @@ const NODES: ArchNode[] = [
     service: "Next.js 15 on Vercel",
     config: "React 19 · TypeScript · Recharts · pure-fetch Cognito client",
     cost: "≈ $0 at portfolio traffic",
-    role: "This dashboard: watchlist, company deep-dives with AI analyst memos, system status.",
+    role: "This dashboard: watchlist, company deep-dives with AI analyst memos and earnings call reviews, system status.",
   },
   {
     id: "agent",
@@ -176,7 +176,7 @@ const NODES: ArchNode[] = [
     config:
       "Amazon Nova Micro by default (us. inference profile) · 6 allowlisted models switchable in /admin · LangGraph · arm64 · 1024 MB · 300 s · X-Ray",
     cost: "Cents per month: ~$0.0005-0.001 per memo on Nova Micro, 4,000 free Step Functions transitions",
-    role: "New 10-K / 10-Q filings (EventBridge) or an admin's Analyze now start a guarded workflow: deterministic metrics, filing text, a bounded Bedrock tool loop and an evidence check produce a cited memo.",
+    role: "New 10-K / 10-Q filings and new earnings calls (EventBridge) or an admin's Analyze now start a guarded workflow: deterministic metrics, filing text or a chunked call transcript, bounded Bedrock calls and an evidence check produce a cited memo or call review.",
   },
 ];
 

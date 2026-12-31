@@ -84,6 +84,13 @@ module "ingestion" {
   event_bus_name            = module.agent.event_bus_name
   event_bus_arn             = module.agent.event_bus_arn
   event_max_filing_age_days = var.event_max_filing_age_days
+
+  # Earnings call transcripts (Alpha Vantage): planned by the scheduler, fetched
+  # by the ingest Lambda (second event source). The API key secret is created
+  # empty; set its value out-of-band (README "Earnings call transcripts").
+  transcripts_enabled          = var.transcripts_enabled
+  av_daily_request_cap         = var.av_daily_request_cap
+  transcript_backfill_quarters = var.transcript_backfill_quarters
 }
 
 # Seed watchlist. CIKs are pinned (resolved with scripts/resolve_ciks.py from
