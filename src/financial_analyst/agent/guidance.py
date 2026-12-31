@@ -23,6 +23,7 @@ model copied it from the call and only checked here.
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -645,6 +646,81 @@ def finalize_guidance(
 
 
 # ---------------------------------------------------------------------------
+# Deterministic recall assist: candidate guidance sentences
+# ---------------------------------------------------------------------------
+MAX_CANDIDATES = 20
+CANDIDATE_MAX_WORDS = 60
+# Forward-looking cues: strong ("we expect", "guidance", "outlook", ...) rank
+# before weak ones (a period mention only), so the cap keeps the likeliest.
+_STRONG_CUE_RE = re.compile(
+    r"\b(?:expect(?:s|ing|ation|ations)?|anticipat\w*|guid(?:e|es|ed|ing|ance)|outlook|"
+    r"forecast\w*|project(?:s|ing|ion|ions)|target(?:s|ing)?|plan(?:s|ning)? (?:to|for)|"
+    r"we see|should (?:be|grow|come in|land|range)|will (?:be|grow|range|come in)|"
+    r"(?:in|within) the range)\b",
+    re.IGNORECASE,
+)
+_WEAK_CUE_RE = re.compile(
+    r"\b(?:expected|(?:next|coming|upcoming) (?:fiscal )?(?:quarter|year)|full[- ]year|"
+    r"fiscal (?:year )?'?\d{2,4}|for the year)\b",
+    re.IGNORECASE,
+)
+# A quantity: currency, percent, basis points, scaled amount or a large count.
+_QUANTITY_RE = re.compile(
+    r"(?:\$|usd\s?|€|£)\s?\d|\b\d[\d,]*(?:\.\d+)?\s?(?:%|(?:percent|percentage points?|"
+    r"basis points?|bps|trillion|billion|million|bn)\b)|\b\d{1,3}(?:,\d{3})+\b",
+    re.IGNORECASE,
+)
+_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+(?=[\"'A-Z(])")
+_NON_MANAGEMENT_RE = re.compile(r"\banalyst\b|\boperator\b", re.IGNORECASE)
+
+
+def is_management(turn: dict[str, Any]) -> bool:
+    """True for company speakers (not the operator, not analysts)."""
+    title = str(turn.get("title") or "")
+    speaker = str(turn.get("speaker") or "")
+    return not (_NON_MANAGEMENT_RE.search(title) or _NON_MANAGEMENT_RE.search(speaker))
+
+
+def guidance_candidates(
+    turns: list[dict[str, Any]], limit: int = MAX_CANDIDATES
+) -> list[dict[str, str]]:
+    """Verbatim sentences of management turns that look like numeric guidance.
+
+    A keyword search, not a judgment: a sentence qualifies when it has a
+    forward-looking cue AND a quantity. The model decides which candidates are
+    guidance; the usual verbatim / number checks still apply to its output.
+    Strong cues are kept before weak ones when over ``limit``; the result is in
+    call order, without duplicates, each excerpt capped at 60 words.
+    """
+    found: list[tuple[int, int, dict[str, str]]] = []  # (tier, position, candidate)
+    seen: set[str] = set()
+    for turn in turns:
+        if not is_management(turn):
+            continue
+        content = _SPACE_RE.sub(" ", str(turn.get("content") or "")).strip()
+        for sentence in _SENTENCE_RE.split(content):
+            if not _QUANTITY_RE.search(sentence):
+                continue
+            if _STRONG_CUE_RE.search(sentence):
+                tier = 0
+            elif _WEAK_CUE_RE.search(sentence):
+                tier = 1
+            else:
+                continue
+            key = _norm(sentence)
+            if key in seen:
+                continue
+            seen.add(key)
+            candidate = {
+                "speaker": str(turn.get("speaker") or ""),
+                "text": truncate_words(sentence, CANDIDATE_MAX_WORDS),
+            }
+            found.append((tier, len(found), candidate))
+    kept = sorted(found, key=lambda f: (f[0], f[1]))[:limit]
+    return [c for _, _, c in sorted(kept, key=lambda f: f[1])]
+
+
+# ---------------------------------------------------------------------------
 # Lenient coercion of the model output
 # ---------------------------------------------------------------------------
 def _as_list(value: Any) -> list[Any]:
@@ -702,15 +778,38 @@ def _coerce_statement(raw: Any) -> dict[str, Any] | None:
     return {"text": text, "speaker": _clean(speaker, 120), "quote": _clean(raw.get("quote"), 600)}
 
 
+def loads_nested(value: Any) -> Any:
+    """A JSON object / array the model returned as a string, decoded (else unchanged)."""
+    if isinstance(value, str):
+        text = value.strip()
+        if text[:1] in ("{", "[") and text[-1:] in ("}", "]"):
+            try:
+                return json.loads(text)
+            except json.JSONDecodeError:
+                return value
+    return value
+
+
 def coerce_guidance(raw: Any, directions: set[str], aliases: dict[str, str]) -> dict[str, Any]:
-    """Model guidance block -> dict accepted by ``Guidance`` (legacy shapes included)."""
+    """Model guidance block -> dict accepted by ``Guidance`` (legacy shapes included).
+
+    Tolerated drift: the block (or its lists) as a JSON string, a bare list of
+    items instead of the block, items under ``guidance`` / ``targets``.
+    """
+    raw = loads_nested(raw)
+    if isinstance(raw, list):
+        raw = {"items": raw}
     if isinstance(raw, str):
         raw = {"summary": raw}
     if not isinstance(raw, dict):
         raw = {}
     items: list[dict[str, Any]] = []
     outlook: list[dict[str, Any]] = []
-    for entry in _as_list(raw.get("items")):
+    raw_items = raw.get("items")
+    if raw_items is None:
+        raw_items = raw.get("targets") or raw.get("guidance_items")
+    for entry in _as_list(loads_nested(raw_items)):
+        entry = loads_nested(entry)
         if isinstance(entry, dict):
             item = _coerce_item(entry)
             if item:
@@ -719,8 +818,8 @@ def coerce_guidance(raw: Any, directions: set[str], aliases: dict[str, str]) -> 
             statement = _coerce_statement(entry)  # legacy: items were plain strings
             if statement:
                 outlook.append(statement)
-    for entry in _as_list(raw.get("qualitative_outlook") or raw.get("outlook")):
-        statement = _coerce_statement(entry)
+    for entry in _as_list(loads_nested(raw.get("qualitative_outlook") or raw.get("outlook"))):
+        statement = _coerce_statement(loads_nested(entry))
         if statement:
             outlook.append(statement)
     direction = _key(raw.get("direction"))

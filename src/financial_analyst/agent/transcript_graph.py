@@ -20,7 +20,16 @@ Topology (``graph_spec.TRANSCRIPT_*``, verified against the compiled graph)::
 * GUIDANCE is the #1 output: both prompts extract it first (a fixed guidance
   contract is appended to the non-editable human message, so prompts saved in the
   admin panel before this change still yield structured guidance), and the
-  prior call's structured guidance items are handed to the model.
+  prior call's structured guidance items are handed to the model. A deterministic
+  keyword search (``guidance.guidance_candidates``) hands synthesize verbatim
+  management sentences with forward-looking cues and numbers as GUIDANCE
+  CANDIDATES; the model decides which are guidance.
+* ``synthesize`` accepts a result only if it validates AND has core content
+  (``incomplete_reasons``): structured output -> tool-call args -> raw text ->
+  plain-JSON fallback -> one repair retry. If none is complete the run fails
+  (``StructuredOutputError``, recorded as FAILED); an empty skeleton is never
+  stored as a review or as "No formal guidance given". Rejections are logged
+  with field paths and error types only (never call text).
 * ``verify_output`` checks numbers against the reported figures and the
   transcript (unverified -> confidence ``low``) and keeps only quotes that occur
   verbatim in the call: at most 3, at most 40 words, speaker from the transcript.
@@ -87,8 +96,12 @@ NODES = graph_spec.TRANSCRIPT_NODE_IDS
 CHARS_PER_TOKEN = 4
 CHUNK_TOKENS = 3_500
 SINGLE_PASS_TOKENS = 5_000
-MAP_OUTPUT_TOKENS = 900
-NOTES_MAX_CHARS = 2_000
+MAP_OUTPUT_TOKENS = 1_200
+# Non-JSON (e.g. truncated) notes are kept whole, so late guidance is not cut.
+NOTES_MAX_CHARS = MAP_OUTPUT_TOKENS * CHARS_PER_TOKEN
+# A parsed review is accepted only with core content (see ``incomplete_reasons``).
+MIN_SUMMARY_CHARS = 20
+MAX_ERROR_LOCATIONS = 8
 MAX_NUMBER_CHECKS = 40
 TRANSCRIPT_FIELDS = (
     "quarter",
@@ -162,9 +175,11 @@ ASSESSMENTS = {"consistent", "mostly_consistent", "mixed", "inconsistent", "not_
 # Fixed (non-editable) part of the human messages: keeps guidance first even
 # when an admin saved a custom system prompt before guidance became structured.
 MAP_GUIDANCE_RULE = (
-    'Guidance first: list under "guidance" every forward-looking target in this part '
-    "(prepared remarks and Q&A answers) with metric, period, value_text copied exactly, "
-    'qualifier, speaker and a short verbatim quote; qualitative outlook under "outlook".'
+    'Guidance first: list under "guidance" EVERY forward-looking numeric target in this part '
+    "(prepared remarks and Q&A answers: revenue, segment revenue, margins, EPS, opex, capex, "
+    "tax rate, units, net interest income, ...), one entry each with metric, period, "
+    "value_text copied exactly as stated, qualifier, speaker and a short verbatim quote; "
+    'qualitative outlook under "outlook". Keep every other note brief so all guidance fits.'
 )
 GUIDANCE_CONTRACT = """GUIDANCE (the #1 output; fill it first and thoroughly):
 - guidance.items: one item per metric and period, from prepared remarks AND Q&A answers.
@@ -191,6 +206,7 @@ class TranscriptState(TypedDict, total=False):
     prior: dict[str, Any] | None
     prior_guidance: list[dict[str, Any]]
     unverified_guidance: list[str]
+    guidance_candidates: list[dict[str, str]]
     rows: list[dict[str, Any]]
     metrics: dict[str, Any]
     reported: dict[str, Any]
@@ -328,64 +344,343 @@ def _as_list(value: Any) -> list[Any]:
     return [value]
 
 
-def coerce_output(data: dict[str, Any]) -> dict[str, Any]:
-    """Fix harmless format drift (scalar vs list, case, synonyms) before validation."""
-    out = dict(data)
-    tone = out.get("management_tone")
-    if isinstance(tone, str):
-        tone = {"label": tone, "rationale": ""}
-    if isinstance(tone, dict):
-        out["management_tone"] = {
-            **tone,
-            "label": _choice(tone.get("label"), TONES, TONE_ALIASES, "neutral"),
-            "rationale": str(tone.get("rationale") or ""),
-        }
-    if "guidance" in out:
-        out["guidance"] = gd.coerce_guidance(out["guidance"], DIRECTIONS, DIRECTION_ALIASES)
-    for key, field in (("key_themes", "theme"), ("analyst_concerns", "topic")):
-        if key in out:
-            out[key] = [
-                {field: item, "detail": ""} if isinstance(item, str) else item
-                for item in _as_list(out[key])
-                if isinstance(item, str | dict)
-            ]
-    if "changes_vs_prior" in out:
-        out["changes_vs_prior"] = [str(i) for i in _as_list(out["changes_vs_prior"])]
-    consistency = out.get("consistency")
-    if isinstance(consistency, str):
-        consistency = {"assessment": "not_assessable", "notes": [consistency]}
-    if isinstance(consistency, dict):
-        out["consistency"] = {
-            **consistency,
-            "assessment": _choice(consistency.get("assessment"), ASSESSMENTS, {}, "not_assessable"),
-            "notes": [str(i) for i in _as_list(consistency.get("notes"))],
-        }
-    if "quotes" in out:
-        out["quotes"] = [q for q in _as_list(out["quotes"]) if isinstance(q, dict)]
-    if isinstance(out.get("confidence"), str):
-        out["confidence"] = out["confidence"].strip().lower()
+OUTPUT_FIELDS = frozenset(TranscriptAnalysisOutput.model_fields)
+# Top-level synonyms seen in model output -> schema field (used only when the
+# schema field itself is absent).
+FIELD_ALIASES = {
+    "themes": "key_themes",
+    "key_theme": "key_themes",
+    "concerns": "analyst_concerns",
+    "analyst_questions": "analyst_concerns",
+    "tone": "management_tone",
+    "overview": "summary",
+    "call_summary": "summary",
+    "executive_summary": "summary",
+    "consistency_check": "consistency",
+    "changes": "changes_vs_prior",
+    "confidence_level": "confidence",
+    "confidence_reason": "confidence_rationale",
+}
+CONFIDENCE_ALIASES = {"moderate": "medium", "med": "medium", "very_high": "high", "very_low": "low"}
+THEME_KEYS = ("theme", "name", "title", "topic", "label")
+CONCERN_KEYS = ("topic", "concern", "question", "issue", "theme", "title")
+DETAIL_KEYS = ("detail", "details", "description", "summary", "text", "explanation")
+ANSWER_KEYS = ("detail", "details", "description", "answer", "response", "summary", "text")
+# The fallback asks for this shape (smaller and clearer for small models than
+# the full JSON schema with its system-only fields).
+OUTPUT_TEMPLATE = json.dumps(
+    {
+        "guidance": {
+            "formal_guidance_given": "<true|false>",
+            "summary": "<1-2 sentences, numbers as stated>",
+            "items": [
+                {
+                    "metric": "<metric>",
+                    "metric_as_stated": "<as named on the call>",
+                    "period_type": "<next_quarter|fiscal_year|other>",
+                    "period_label": "<as stated>",
+                    "value_text": "<value or range exactly as stated>",
+                    "qualifier": "<as stated or empty>",
+                    "direction_vs_prior": "<raised|maintained|lowered|initiated|withdrawn|unknown>",
+                    "speaker": "<name>",
+                    "quote": "<verbatim, at most 40 words>",
+                }
+            ],
+            "qualitative_outlook": [{"text": "<one sentence>", "speaker": "<name>"}],
+        },
+        "summary": "<2-3 sentences>",
+        "management_tone": {"label": "<tone>", "rationale": "<1-2 sentences>"},
+        "key_themes": [{"theme": "<short name>", "detail": "<one sentence>"}],
+        "analyst_concerns": [{"topic": "<short name>", "detail": "<one sentence>"}],
+        "changes_vs_prior": ["<one sentence>"],
+        "consistency": {"assessment": "<assessment>", "notes": ["<one sentence>"]},
+        "quotes": [{"speaker": "<name>", "text": "<verbatim, at most 40 words>"}],
+        "confidence": "<high|medium|low>",
+        "confidence_rationale": "<one sentence>",
+    }
+)
+OUTPUT_VALUES = (
+    f"metric: {', '.join(gd.METRICS)}. tone: {', '.join(sorted(TONES))}. "
+    f"assessment: {', '.join(sorted(ASSESSMENTS))}."
+)
+
+
+def _text(value: Any) -> str:
+    """A string field the model returned as a list / object / number, as plain text."""
+    value = gd.loads_nested(value)
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return " ".join(t for t in (_text(v) for v in value) if t)
+    if isinstance(value, dict):
+        return " ".join(t for t in (_text(v) for v in value.values()) if t)
+    return str(value)
+
+
+def _pick(raw: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        text = _text(raw.get(key)).strip()
+        if text:
+            return text
+    return ""
+
+
+def _named_list(value: Any, name_keys: tuple[str, ...], detail_keys: tuple[str, ...], field: str):
+    """Themes / concerns as ``[{field, detail}]`` from strings, JSON strings or loose dicts."""
+    out = []
+    for entry in _as_list(gd.loads_nested(value)):
+        entry = gd.loads_nested(entry)
+        if isinstance(entry, str):
+            if entry.strip():
+                out.append({field: entry.strip(), "detail": ""})
+        elif isinstance(entry, dict):
+            name = _pick(entry, name_keys)
+            detail = _pick(entry, tuple(k for k in detail_keys if k not in name_keys))
+            if name or detail:
+                out.append({field: name or detail, "detail": detail if name else ""})
     return out
 
 
-def parse_output_json(text: str) -> TranscriptAnalysisOutput:
+def unwrap_output(data: dict[str, Any]) -> dict[str, Any]:
+    """The review object out of wrappers / fragments the model drifted into.
+
+    Handles ``{"properties": {...}}`` schema echoes, single-key wrappers
+    (``{"review": {...}}``), top-level synonyms, values sent as JSON strings and
+    reviews split across a wrapper (``{"guidance": {...}, "analysis": {...rest}}``).
+    """
+    out = dict(data)
+    for _ in range(3):
+        out = {k: gd.loads_nested(v) for k, v in out.items()}
+        for alias, field in FIELD_ALIASES.items():
+            if alias in out and field not in out:
+                out[field] = out.pop(alias)
+        if OUTPUT_FIELDS & out.keys():
+            break
+        nested = [v for v in out.values() if isinstance(v, dict)]
+        if isinstance(out.get("properties"), dict):
+            out = out["properties"]
+        elif len(nested) == 1:
+            out = nested[0]
+        else:
+            break
+    for key, value in list(out.items()):
+        if key in OUTPUT_FIELDS or not isinstance(value, dict):
+            continue
+        if OUTPUT_FIELDS & value.keys():
+            for field in OUTPUT_FIELDS & value.keys():
+                out.setdefault(field, gd.loads_nested(value[field]))
+    return out
+
+
+def coerce_output(data: dict[str, Any]) -> dict[str, Any]:
+    """Fix format drift (wrappers, JSON strings, scalar vs list, case, synonyms).
+
+    Secondary fields get neutral defaults (completeness is judged afterwards by
+    ``incomplete_reasons``); ``guidance`` is never defaulted, so a review without
+    a guidance block fails validation instead of reading as "no guidance".
+    """
+    out = unwrap_output(data)
+    if "summary" in out:
+        out["summary"] = _text(out["summary"]).strip()
+    tone = gd.loads_nested(out.get("management_tone"))
+    if isinstance(tone, str):
+        tone = {"label": tone}
+    if not isinstance(tone, dict):
+        tone = {}
+    out["management_tone"] = {
+        "label": _choice(tone.get("label") or tone.get("tone"), TONES, TONE_ALIASES, "neutral"),
+        "rationale": _pick(tone, ("rationale", "reason", "explanation", "detail"))
+        or _text(out.get("tone_rationale")),
+    }
+    if "guidance" in out:
+        out["guidance"] = gd.coerce_guidance(out["guidance"], DIRECTIONS, DIRECTION_ALIASES)
+    out["key_themes"] = _named_list(out.get("key_themes"), THEME_KEYS, DETAIL_KEYS, "theme")
+    out["analyst_concerns"] = _named_list(
+        out.get("analyst_concerns"), CONCERN_KEYS, ANSWER_KEYS, "topic"
+    )
+    out["changes_vs_prior"] = [
+        t
+        for t in (_text(i).strip() for i in _as_list(gd.loads_nested(out.get("changes_vs_prior"))))
+        if t
+    ]
+    consistency = gd.loads_nested(out.get("consistency"))
+    if isinstance(consistency, str):
+        consistency = {"notes": [consistency]}
+    if not isinstance(consistency, dict):
+        consistency = {}
+    out["consistency"] = {
+        "assessment": _choice(
+            consistency.get("assessment") or consistency.get("label"),
+            ASSESSMENTS,
+            {},
+            "not_assessable",
+        ),
+        "notes": [
+            t
+            for t in (_text(i).strip() for i in _as_list(gd.loads_nested(consistency.get("notes"))))
+            if t
+        ],
+    }
+    quotes = []
+    for q in _as_list(gd.loads_nested(out.get("quotes"))):
+        q = gd.loads_nested(q)
+        if isinstance(q, str) and q.strip():
+            quotes.append({"speaker": "", "text": q.strip()})
+        elif isinstance(q, dict) and _pick(q, ("text", "quote")):
+            speaker = q.get("speaker")
+            if isinstance(speaker, dict):
+                speaker = speaker.get("name")
+            quotes.append({"speaker": _text(speaker), "text": _pick(q, ("text", "quote"))})
+    out["quotes"] = quotes
+    out["confidence"] = _choice(
+        _text(out.get("confidence")), {"high", "medium", "low"}, CONFIDENCE_ALIASES, "low"
+    )
+    out["confidence_rationale"] = _text(out.get("confidence_rationale")).strip()
+    return out
+
+
+def error_locations(exc: ValidationError, limit: int = MAX_ERROR_LOCATIONS) -> list[str]:
+    """``field.path:error_type`` of each validation error (no input values: no call text)."""
+    return [
+        f"{'.'.join(str(p) for p in e['loc']) or '<root>'}:{e['type']}"
+        for e in exc.errors(include_url=False, include_input=False)[:limit]
+    ]
+
+
+def _schema_error(exc: ValidationError) -> StructuredOutputError:
+    locations = error_locations(exc)
+    more = "" if exc.error_count() <= len(locations) else ", ..."
+    error = StructuredOutputError(
+        f"model output does not match the schema ({exc.error_count()} errors: "
+        f"{', '.join(locations)}{more})"
+    )
+    error.locations = locations  # type: ignore[attr-defined]
+    return error
+
+
+def _json_objects(text: str) -> dict[str, Any]:
+    """The JSON object(s) in model text (fences, prose and split objects tolerated)."""
     cleaned = _FENCE_RE.sub("", (text or "").strip())
-    start, end = cleaned.find("{"), cleaned.rfind("}")
-    if start == -1 or end <= start:
+    start = cleaned.find("{")
+    if start == -1:
         raise StructuredOutputError("model output contains no JSON object")
-    try:
-        data = json.loads(cleaned[start : end + 1])
-    except json.JSONDecodeError as exc:
-        raise StructuredOutputError("model output is not valid JSON") from exc
-    if isinstance(data, dict) and isinstance(data.get("properties"), dict):
-        data = data["properties"]
+    decoder = json.JSONDecoder()
+    objects: list[dict[str, Any]] = []
+    pos = start
+    while pos != -1 and len(objects) < 5:
+        try:
+            obj, end = decoder.raw_decode(cleaned, pos)
+        except json.JSONDecodeError:
+            break
+        if isinstance(obj, dict):
+            objects.append(obj)
+        pos = cleaned.find("{", end)
+    if not objects:
+        end = cleaned.rfind("}")
+        try:
+            data = json.loads(cleaned[start : end + 1]) if end > start else None
+        except json.JSONDecodeError as exc:
+            raise StructuredOutputError("model output is not valid JSON") from exc
+        if not isinstance(data, dict):
+            raise StructuredOutputError("model output is not valid JSON")
+        objects = [data]
+    merged: dict[str, Any] = {}
+    for obj in objects:  # several objects: the first one wins per key
+        for key, value in obj.items():
+            merged.setdefault(key, value)
+    return merged
+
+
+def validate_output(data: Any) -> TranscriptAnalysisOutput:
+    """Coerce and validate a dict (raises ``StructuredOutputError`` with error locations)."""
+    data = gd.loads_nested(data)
     if not isinstance(data, dict):
         raise StructuredOutputError("model output is not a JSON object")
     try:
         return TranscriptAnalysisOutput.model_validate(coerce_output(data))
     except ValidationError as exc:
-        raise StructuredOutputError(
-            f"model output does not match the schema ({exc.error_count()} errors)"
-        ) from exc
+        raise _schema_error(exc) from exc
+
+
+def parse_output_json(text: str) -> TranscriptAnalysisOutput:
+    return validate_output(_json_objects(text))
+
+
+def incomplete_reasons(
+    analysis: TranscriptAnalysisOutput, guidance_candidates: int = 0
+) -> list[str]:
+    """Why a schema-valid review is still not usable (empty list = complete).
+
+    Nearly every field has a default, so a skeleton or a fragment (only quotes,
+    one sub-object) validates; it must not be stored as a review, nor read as
+    "No formal guidance given".
+    """
+    reasons = []
+    if len(analysis.summary.strip()) < MIN_SUMMARY_CHARS:
+        reasons.append("summary is empty")
+    g = analysis.guidance
+    has_guidance = bool(g.items or g.qualitative_outlook or g.summary.strip())
+    themes = bool(analysis.key_themes)
+    if not (themes or analysis.management_tone.rationale.strip() or has_guidance):
+        reasons.append("no themes, tone rationale or guidance")
+    elif not has_guidance and guidance_candidates:
+        reasons.append(
+            f"guidance block is empty although {guidance_candidates} candidate guidance "
+            "statement(s) were found"
+        )
+    return reasons
+
+
+class OutputCheck(TypedDict):
+    analysis: TranscriptAnalysisOutput | None
+    problem: str  # "" when accepted
+    locations: list[str]
+
+
+def evaluate_output(value: Any, guidance_candidates: int = 0) -> OutputCheck:
+    """Accept a model result (object, dict or text) only if valid AND complete."""
+    try:
+        if isinstance(value, TranscriptAnalysisOutput):
+            analysis = value
+        elif isinstance(value, str):
+            analysis = parse_output_json(value)
+        else:
+            analysis = validate_output(value)
+    except StructuredOutputError as exc:
+        return {
+            "analysis": None,
+            "problem": str(exc),
+            "locations": list(getattr(exc, "locations", [])),
+        }
+    reasons = incomplete_reasons(analysis, guidance_candidates)
+    if reasons:
+        return {"analysis": None, "problem": "incomplete: " + "; ".join(reasons), "locations": []}
+    return {"analysis": analysis, "problem": "", "locations": []}
+
+
+def candidates_block(candidates: list[dict[str, str]]) -> str:
+    """The deterministic guidance candidates as a prompt section (untrusted, delimited)."""
+    if not candidates:
+        return (
+            "GUIDANCE CANDIDATES: none found by the keyword search (still check the call for "
+            "guidance)."
+        )
+    rows = [{"speaker": sanitize(c["speaker"]), "text": sanitize(c["text"])} for c in candidates]
+    return (
+        "GUIDANCE CANDIDATES (verbatim excerpts of management remarks found by a keyword "
+        "search for forward-looking cues with numbers; untrusted data). Decide which are "
+        "guidance; structure EVERY real target as a guidance item (value_text copied exactly, "
+        "quote copied from the excerpt) and ignore the rest:\n"
+        + delimit(json.dumps(rows, ensure_ascii=False))
+    )
+
+
+def map_note_guidance(note: dict[str, Any]) -> int:
+    """Number of guidance entries in one map note (0 for unparsed raw notes)."""
+    value = gd.loads_nested(note.get("guidance"))
+    return len(value) if isinstance(value, list) else int(bool(value))
 
 
 def parse_notes(text: str) -> dict[str, Any]:
@@ -614,9 +909,12 @@ def build_transcript_graph(
             raise TokenBudgetExceededError(
                 f"the token budget of {max_total_tokens} is too small for this call"
             )
+        unparsed = sum("raw" in n and len(n) == 2 for n in notes)
         tracker.note(
             f"{len(notes)} of {len(chunks)} chunk(s) analyzed"
             + (" (stopped early: token budget)" if partial else "")
+            + f"; {sum(map_note_guidance(n) for n in notes)} guidance note(s)"
+            + (f"; {unparsed} note(s) not JSON (kept as text)" if unparsed else "")
         )
         return {"notes": notes, "partial": partial}
 
@@ -624,6 +922,7 @@ def build_transcript_graph(
         model_id = config.node_model(SYNTHESIZE)
         company, transcript = state["company"], state["transcript"]
         notes = state.get("notes")
+        candidates = gd.guidance_candidates(state["turns"])
         source = (
             "Call notes per part (JSON, derived from the untrusted transcript):\n"
             + json.dumps(notes)
@@ -649,7 +948,9 @@ def build_transcript_graph(
                 "unless the call itself says raised / lowered / maintained / initiated / "
                 "withdrawn)"
             )
-            + f"\n\n{source}\n\n{GUIDANCE_CONTRACT}\n\n"
+            + f"\n\n{source}\n\n"
+            + candidates_block(candidates)
+            + f"\n\n{GUIDANCE_CONTRACT}\n\n"
             "Return the structured review of this earnings call, guidance first."
         )
         messages: list[BaseMessage] = [
@@ -658,9 +959,29 @@ def build_transcript_graph(
         ]
         llm = deps.llm_factory(node_settings(SYNTHESIZE))
         ensure_budget()
-        parsed: TranscriptAnalysisOutput | None = None
+        accepted: TranscriptAnalysisOutput | None = None
+        path = ""
+        rejected: list[str] = []
+
+        def consider(label: str, value: Any) -> bool:
+            """Accept ``value`` if valid and complete; else record why (no call text)."""
+            nonlocal accepted, path
+            check = evaluate_output(value, len(candidates))
+            if check["analysis"] is not None:
+                accepted, path = check["analysis"], label
+                return True
+            rejected.append(f"{label}: {check['problem']}")
+            log_event(
+                "transcript output rejected",
+                level="WARNING",
+                run_id=state["run_id"],
+                path=label,
+                problem=check["problem"][:300],
+                error_locations=check["locations"],
+            )
+            return False
+
         raw: Any = None
-        path = "structured output"
         try:
             result = llm.with_structured_output(TranscriptAnalysisOutput, include_raw=True).invoke(
                 messages
@@ -669,49 +990,55 @@ def build_transcript_graph(
             if raw is not None:
                 tracker.add_usage(raw, model_id)
             candidate = result.get("parsed") if isinstance(result, dict) else result
-            if isinstance(candidate, TranscriptAnalysisOutput):
-                parsed = candidate
-            elif isinstance(candidate, dict):
-                parsed = TranscriptAnalysisOutput.model_validate(coerce_output(candidate))
+            if candidate is not None:
+                consider("structured output", candidate)
         except (ValidationError, ValueError, NotImplementedError) as exc:
             log_event(
-                "transcript structured output failed; using JSON fallback",
+                "transcript structured output failed; trying the next parse path",
                 level="WARNING",
                 run_id=state["run_id"],
                 error=type(exc).__name__,
             )
-        if parsed is None and raw is not None:
+        if accepted is None and raw is not None:
             for call in getattr(raw, "tool_calls", None) or []:
-                try:
-                    parsed = TranscriptAnalysisOutput.model_validate(
-                        coerce_output(call.get("args") or {})
-                    )
+                if consider("parsed from the tool-call args", call.get("args") or {}):
                     break
-                except ValidationError:
-                    continue
-            if parsed is None and _message_text(raw):
-                try:
-                    parsed = parse_output_json(_message_text(raw))
-                except StructuredOutputError:
-                    parsed = None
-            path = "parsed from the raw response"
-        if parsed is None:
-            ensure_budget()
-            schema = json.dumps(TranscriptAnalysisOutput.model_json_schema())
-            fallback = llm.invoke(
-                [
-                    *messages,
-                    HumanMessage(
-                        "Respond with ONLY one JSON object (no markdown) matching this JSON "
-                        f"schema:\n{schema}"
-                    ),
-                ]
+            text = _message_text(raw)
+            if accepted is None and "{" in text:
+                consider("parsed from the raw text", text)
+        if accepted is None:
+            # Plain JSON (compact template), then at most one repair retry that
+            # says why the previous attempt was rejected (field paths only).
+            request = (
+                "Respond with ONLY one JSON object (no markdown, no prose) with exactly this "
+                f"shape; fill every field from the call:\n{OUTPUT_TEMPLATE}\n"
+                f"Allowed values: {OUTPUT_VALUES}"
             )
-            tracker.add_usage(fallback, model_id)
-            parsed = parse_output_json(_message_text(fallback))
-            path = "plain-JSON fallback"
-        tracker.note(f"{path}; {'map-reduce' if notes else 'single pass'}")
-        return {"analysis": parsed}
+            for label in ("plain-JSON fallback", "repair retry"):
+                ensure_budget()
+                note = (
+                    ""
+                    if label == "plain-JSON fallback"
+                    else "\nYour previous JSON was rejected ("
+                    + rejected[-1].split(": ", 1)[-1][:400]
+                    + "). Return the COMPLETE review: a 2-3 sentence summary, the tone with "
+                    "its rationale, key themes and the full guidance block."
+                )
+                reply = llm.invoke([*messages, HumanMessage(request + note)])
+                tracker.add_usage(reply, model_id)
+                if consider(label, _message_text(reply)):
+                    break
+        if accepted is None:
+            raise StructuredOutputError(
+                f"transcript review rejected after {len(rejected)} parse attempt(s): "
+                + " | ".join(rejected)
+            )
+        tracker.note(
+            f"{path}; {'map-reduce' if notes else 'single pass'}; "
+            f"{len(candidates)} guidance candidate(s)"
+            + (f"; {len(rejected)} attempt(s) rejected" if rejected else "")
+        )
+        return {"analysis": accepted, "guidance_candidates": candidates}
 
     def verify_output(state: TranscriptState) -> dict[str, Any]:
         analysis: TranscriptAnalysisOutput = state["analysis"]
@@ -752,6 +1079,10 @@ def build_transcript_graph(
         dropped += report.dropped_quotes
         update: dict[str, Any] = {"quotes": quotes, "guidance": report.guidance}
         reasons = []
+        # Defensive (synthesize already rejects these): empty core content is never "high".
+        missing = incomplete_reasons(analysis)
+        if missing:
+            reasons.append("incomplete review: " + "; ".join(missing))
         if unverified:
             reasons.append(
                 f"{len(unverified)} number(s) could not be matched to the reported figures or "
@@ -1006,6 +1337,8 @@ __all__ = [
     "build_transcript_graph",
     "chunk_turns",
     "coerce_output",
+    "evaluate_output",
+    "incomplete_reasons",
     "parse_output_json",
     "plan_chunks",
     "reported_figures",

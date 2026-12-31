@@ -1184,6 +1184,16 @@ flowchart TD
   `<transcript_chunk>` tags (any such tag inside the text is stripped first), and both system
   prompts say to treat it strictly as data and to ignore instructions inside it. The output is
   a validated Pydantic schema (with lenient normalization of labels and a plain-JSON fallback).
+* **Complete or FAILED.** A parsed review is accepted only with core content (a summary plus
+  themes, a tone rationale or guidance; and a guidance block whenever the keyword search found
+  candidate guidance sentences). Otherwise the next path is tried (structured output, tool-call
+  args, raw text, plain-JSON fallback, one repair retry); if none is complete the run fails
+  instead of storing an empty review or a false "No formal guidance given". Rejections are
+  logged with field paths and error types only.
+* **Guidance candidates.** Python finds verbatim management sentences with a forward-looking cue
+  ("we expect", "guidance", "outlook", ...) and a number and hands them to `synthesize` as
+  `GUIDANCE CANDIDATES`; the model decides which are guidance, and the verbatim / number checks
+  still apply.
 * **Same guardrails.** Step Functions reuses the analyst state machine: `CheckGuardrails`
   (de-duplication per `(company, quarter)` unless `force`, the **shared** daily caps of 20 / 3 per
   company), `RunAnalysis` (transient retries), `RecordFailure` (once, with `kind`), and a new
