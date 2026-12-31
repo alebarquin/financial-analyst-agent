@@ -147,6 +147,17 @@ data "aws_iam_policy_document" "ci_read" {
     )
   }
 
+  # The AWS provider validates the definition (ValidateStateMachineDefinition)
+  # whenever it plans, creates or updates an aws_sfn_state_machine. Lives in
+  # ci_read because both the plan and the deploy roles need it. The action is
+  # side-effect free (it only lints the submitted ASL).
+  statement {
+    sid       = "SfnValidate"
+    effect    = "Allow"
+    actions   = ["states:ValidateStateMachineDefinition"]
+    resources = ["arn:aws:states:${local.r}:${local.a}:stateMachine:*"]
+  }
+
   # terraform plan refreshes aws_ecr_repository / aws_ecr_lifecycle_policy.
   # All three actions support repository-level resources: project repos only.
   statement {
@@ -305,15 +316,6 @@ data "aws_iam_policy_document" "ci_deploy_services" {
       "logs:UpdateLogDelivery",
     ]
     resources = ["*"]
-  }
-
-  # The AWS provider validates the definition (ValidateStateMachineDefinition)
-  # whenever it creates or updates an aws_sfn_state_machine.
-  statement {
-    sid       = "SfnValidate"
-    effect    = "Allow"
-    actions   = ["states:ValidateStateMachineDefinition"]
-    resources = ["arn:aws:states:${local.r}:${local.a}:stateMachine:*"]
   }
 
   statement {
