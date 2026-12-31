@@ -87,21 +87,6 @@ variable "analyst_effort" {
 }
 
 ###############################################################################
-# Guardrails
-###############################################################################
-variable "max_analyses_per_day" {
-  description = "Global cap on analyses per UTC day."
-  type        = number
-  default     = 20
-}
-
-variable "max_analyses_per_company_per_day" {
-  description = "Per-company cap on analyses per UTC day."
-  type        = number
-  default     = 3
-}
-
-###############################################################################
 # E-mail reports (SES)
 ###############################################################################
 variable "report_email" {

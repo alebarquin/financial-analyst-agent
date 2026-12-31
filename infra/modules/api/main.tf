@@ -217,16 +217,15 @@ resource "aws_lambda_function" "api" {
       # Phase 4: POST /companies/{ticker}/analyze starts this state machine.
       ANALYST_STATE_MACHINE_ARN = var.analyst_state_machine_arn
       # Admin panel (/admin/ai/*): dry runs invoke the agent's live alias
-      # asynchronously; the rest is the agent's version-0 config and the caps
-      # shown next to the model picker. Never returned to clients.
-      AGENT_FUNCTION_ARN               = var.enable_admin_dry_runs ? var.agent_alias_arn : ""
-      AGENT_DEFAULT_MODEL_ID           = var.agent_default_model_id
-      AGENT_DEFAULT_EFFORT             = var.agent_default_effort
-      AGENT_TIMEOUT_SECONDS            = tostring(var.agent_timeout_seconds)
-      BEDROCK_REGION                   = data.aws_region.current.region
-      BUDGET_LIMIT_USD                 = tostring(var.budget_limit_usd)
-      MAX_ANALYSES_PER_DAY             = tostring(var.max_analyses_per_day)
-      MAX_ANALYSES_PER_COMPANY_PER_DAY = tostring(var.max_analyses_per_company_per_day)
+      # asynchronously; the rest is the agent's version-0 config and the AWS
+      # Budget shown next to the AI spend. Never returned to clients. The AI
+      # spend thresholds live in the runtime config (DynamoDB).
+      AGENT_FUNCTION_ARN     = var.enable_admin_dry_runs ? var.agent_alias_arn : ""
+      AGENT_DEFAULT_MODEL_ID = var.agent_default_model_id
+      AGENT_DEFAULT_EFFORT   = var.agent_default_effort
+      AGENT_TIMEOUT_SECONDS  = tostring(var.agent_timeout_seconds)
+      BEDROCK_REGION         = data.aws_region.current.region
+      BUDGET_LIMIT_USD       = tostring(var.budget_limit_usd)
       # Earnings call transcripts (GET /status: queue depth and the daily cap).
       TRANSCRIPTS_QUEUE_URL = var.transcripts_queue_url
       TRANSCRIPTS_DLQ_URL   = var.transcripts_dlq_url

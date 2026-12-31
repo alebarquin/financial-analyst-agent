@@ -172,9 +172,7 @@ class ApiDeps:
     agent_default_model_id: str = ""  # BEDROCK_MODEL_ID of the agent (config version 0)
     agent_effort: str = ""
     agent_timeout_seconds: int = 300
-    budget_limit_usd: float = 10.0
-    max_analyses_per_day: int = 20
-    max_analyses_per_company_per_day: int = 3
+    budget_limit_usd: float = 10.0  # the account-wide AWS Budget (display only)
     bedrock_factory: Callable[[], Any] | None = field(default=None, repr=False)
     lambda_factory: Callable[[], Any] | None = field(default=None, repr=False)
     # Earnings call transcripts (GET /status): queue depths and the daily cap.
@@ -592,6 +590,7 @@ _RUN_FIELDS = (
     "config_version",
     "started_at",
     "reason",
+    "detail",
 )
 _TRACE_FIELDS = (
     "node",
@@ -688,6 +687,9 @@ def run_view(item: dict[str, Any]) -> dict[str, Any]:
     view["completed_at"] = item.get("finished_at")
     error = item.get("error")
     view["error"] = redact(str(error), 300) if error else None
+    # Guardrail skip detail (e.g. the monthly AI hard stop with the amounts).
+    detail = item.get("detail")
+    view["detail"] = redact(str(detail), 300) if detail else None
     view["trace"] = trace_view(item.get("trace"))
     return view
 
@@ -706,11 +708,16 @@ def list_agent_runs(deps: ApiDeps) -> dict[str, Any]:
     return {"runs": [run_view(i) for i in runs[:AGENT_RUNS_LIMIT]]}
 
 
-def _analyze_request(body: Any) -> dict[str, Any]:
+def _analyze_request(body: Any, is_admin: bool) -> dict[str, Any]:
     if body in (None, ""):
         body = {}
     if not isinstance(body, dict):
         raise ApiError(400, "body must be a JSON object")
+    override_budget = body.get("override_budget", False)
+    if not isinstance(override_budget, bool):
+        raise ApiError(400, "override_budget must be true or false")
+    if override_budget and not is_admin:
+        raise ApiError(403, "only admins can override the monthly AI budget hard stop")
     accession = body.get("accession")
     if accession in (None, ""):
         accession = None
@@ -726,7 +733,12 @@ def _analyze_request(body: Any) -> dict[str, Any]:
         raise ApiError(400, f"effort must be one of {', '.join(EFFORTS)}")
     else:
         effort = effort.strip().lower()
-    return {"accession": accession, "force": force, "effort": effort}
+    return {
+        "accession": accession,
+        "force": force,
+        "effort": effort,
+        "override_budget": override_budget,
+    }
 
 
 def execution_name(ticker: str, now: datetime) -> str:
@@ -736,13 +748,18 @@ def execution_name(ticker: str, now: datetime) -> str:
     return f"api-{safe}-{stamp}-{uuid.uuid4().hex[:8]}"[:EXECUTION_NAME_MAX]
 
 
-def start_analysis(deps: ApiDeps, ticker: Any, body: Any) -> dict[str, Any]:
-    """``POST /companies/{ticker}/analyze`` (admin JWT): start the analyst state machine.
+def start_analysis(
+    deps: ApiDeps, ticker: Any, body: Any, *, is_admin: bool = False
+) -> dict[str, Any]:
+    """``POST /companies/{ticker}/analyze`` (JWT): start the analyst state machine.
 
-    The guardrails (dedupe, daily caps) run inside the state machine; this only
-    validates the request. Never returns the execution ARN (it has the account id).
+    The guardrails (dedupe, monthly AI budget, daily safety limit) run inside the
+    state machine; this only validates the request. ``override_budget`` lets the
+    run pass the monthly hard stop and is accepted from admins only (403
+    otherwise), the same contract as ``POST /admin/ai/transcripts/analyze``.
+    Never returns the execution ARN (it has the account id).
     """
-    request = _analyze_request(body)
+    request = _analyze_request(body, is_admin)
     item = find_watchlist_company(deps, ticker)
     if deps.sfn is None or not deps.analyst_state_machine_arn:
         raise ApiError(503, "the AI analyst is not configured")
@@ -757,6 +774,9 @@ def start_analysis(deps: ApiDeps, ticker: Any, body: Any) -> dict[str, Any]:
         payload["accession"] = request["accession"]
     if request["effort"]:
         payload["effort"] = request["effort"]
+    if request["override_budget"]:
+        payload["override_budget"] = True
+        payload["source"] = "admin"
     try:
         deps.sfn.start_execution(
             stateMachineArn=deps.analyst_state_machine_arn,
@@ -776,6 +796,7 @@ def start_analysis(deps: ApiDeps, ticker: Any, body: Any) -> dict[str, Any]:
         "accession": request["accession"],
         "effort": request["effort"],
         "force": request["force"],
+        "override_budget": request["override_budget"],
     }
 
 
@@ -1043,6 +1064,39 @@ def cost_mtd(deps: ApiDeps) -> dict[str, Any]:
     return _cost_view(item, "live")
 
 
+def ai_budget_status(deps: ApiDeps) -> dict[str, Any]:
+    """Month-to-date AI spend vs. the runtime-config thresholds (public: amounts only)."""
+    from financial_analyst.agent.ai_spend import (
+        BudgetPolicy,
+        SpendLedger,
+        budget_view,
+        daily_count,
+        month_of,
+    )
+    from financial_analyst.agent.runtime_config import (
+        ConfigValidationError,
+        RuntimeAIConfig,
+        RuntimeConfigStore,
+    )
+
+    now = _now()
+    try:
+        try:
+            config = RuntimeConfigStore(deps.store.table).current() or RuntimeAIConfig()
+        except ConfigValidationError:
+            config = RuntimeAIConfig()  # the agent falls back to the built-in default too
+        policy = BudgetPolicy.from_config(config)
+        spend = SpendLedger(deps.store.table).month_spend(month_of(now), now)
+        return {
+            **budget_view(spend, policy),
+            "analyses_today": daily_count(deps.store.table, now),
+            "available": True,
+        }
+    except Exception:
+        log.warning("AI budget status unavailable", exc_info=True)
+        return {"month": month_of(now), "state": "unavailable", "available": False}
+
+
 def get_status(deps: ApiDeps) -> dict[str, Any]:
     from financial_analyst.api.transcripts import transcript_status
 
@@ -1060,6 +1114,7 @@ def get_status(deps: ApiDeps) -> dict[str, Any]:
         "alarms": alarms,
         "alarms_available": alarms_available,
         "cost_mtd": cost_mtd(deps),
+        "ai_budget": ai_budget_status(deps),
         "transcripts": transcript_status(deps, companies),
     }
 

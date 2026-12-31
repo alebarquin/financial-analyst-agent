@@ -18,9 +18,10 @@
 #                      Completed
 #
 # kind = "transcript" (TranscriptIngested rule, admin "Analyze now") runs the
-# earnings call graph in the same tasks; the guardrails (dedupe + the shared
-# daily caps) and the failure recording are identical. E-mail reports cover
-# filing memos only.
+# earnings call graph in the same tasks; the guardrails (dedupe, the monthly AI
+# spend hard stop, the daily anti-runaway safety limit) and the failure
+# recording are identical. E-mail reports cover filing memos only; the input
+# flag "skip_email_report": true skips the e-mail of one filing run.
 #
 # Every task invokes the agent's live alias (the version CodeDeploy approved).
 # The agent receives the whole state as "request" (see
@@ -41,7 +42,7 @@ locals {
     States = {
       CheckGuardrails = {
         Type     = "Task"
-        Comment  = "Resolve the filing, de-duplicate and reserve a daily slot (DynamoDB)."
+        Comment  = "Resolve the target, de-duplicate, check the monthly AI budget, take a daily safety-limit slot."
         Resource = local.alias_arn
         Parameters = {
           action      = "check_guardrails"
@@ -63,7 +64,7 @@ locals {
 
       ShouldRun = {
         Type    = "Choice"
-        Comment = "Skip duplicates, unknown targets and runs over the daily limits."
+        Comment = "Skip duplicates, unknown targets, the monthly AI hard stop and the daily safety limit."
         Choices = [{ Variable = "$.check.skip", BooleanEquals = true, Next = "Skipped" }]
         Default = "RunAnalysis"
       }

@@ -8,7 +8,6 @@ from dataclasses import dataclass, field, replace
 
 from financial_analyst.agent import catalog
 from financial_analyst.agent.filing_text import default_budgets
-from financial_analyst.agent.guardrails import Limits
 from financial_analyst.agent.runtime_config import BOUNDS, DEFAULT_CAPS, RuntimeAIConfig
 from financial_analyst.agent.schemas import model_pricing
 
@@ -75,10 +74,11 @@ class AgentSettings:
     max_total_tokens: int = MAX_TOTAL_TOKENS
     structured_output_reserve_tokens: int = STRUCTURED_OUTPUT_RESERVE_TOKENS
     section_budgets: dict[str, int] = field(default_factory=default_budgets)
-    limits: Limits = field(default_factory=Limits)
     enable_email_reports: bool = False
     report_email: str = field(default="", repr=False)  # never printed
     metric_namespace: str = METRIC_NAMESPACE
+    # Existing alerts topic: the once-per-month AI budget alerts (ai_spend.py).
+    alerts_topic_arn: str = field(default="", repr=False)
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> AgentSettings:
@@ -110,9 +110,9 @@ class AgentSettings:
             max_total_tokens=max_total,
             structured_output_reserve_tokens=min(STRUCTURED_OUTPUT_RESERVE_TOKENS, max_total // 2),
             section_budgets=default_budgets(env),
-            limits=Limits.from_env(env),
             enable_email_reports=env.get("ENABLE_EMAIL_REPORTS", "").strip().lower() in _TRUE,
             report_email=env.get("REPORT_EMAIL", "").strip(),
+            alerts_topic_arn=env.get("ALERTS_TOPIC_ARN", "").strip(),
         )
 
     @property

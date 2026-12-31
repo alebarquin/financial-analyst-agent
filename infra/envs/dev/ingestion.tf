@@ -9,6 +9,7 @@ locals {
   # Standard library + boto3 only (tests/test_packaging.py enforces it).
   shared_agent_modules = [
     "financial_analyst/agent/__init__.py",
+    "financial_analyst/agent/ai_spend.py",
     "financial_analyst/agent/catalog.py",
     "financial_analyst/agent/graph_spec.py",
     "financial_analyst/agent/runtime_config.py",

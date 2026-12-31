@@ -11,7 +11,6 @@ import pytest
 from financial_analyst.agent import graph_spec, handler
 from financial_analyst.agent import transcript_graph as tg
 from financial_analyst.agent.graph import AgentDeps, RunTracker, describe_compiled
-from financial_analyst.agent.guardrails import Limits
 from financial_analyst.agent.repository import (
     AGENT_RUNS_PK,
     AgentRepository,
@@ -140,7 +139,6 @@ def deps_for(store: Store, model: FakeChatModel, **settings: Any) -> AgentDeps:
         "table_name": TABLE,
         "bucket_name": BUCKET,
         "model_id": NOVA,
-        "limits": Limits(per_day=20, per_company_per_day=3),
     }
     return AgentDeps(
         repo=AgentRepository(store),
@@ -411,7 +409,7 @@ def runtime(aws, monkeypatch):
     return rt
 
 
-def test_handler_transcript_flow_dedupes_and_shares_daily_caps(runtime, aws):
+def test_handler_transcript_flow_dedupes_and_shares_the_safety_limit(runtime, aws):
     check = handler.handler(
         {"action": "check_guardrails", "kind": "transcript", "ticker": "aapl", "run_id": "sfn-t1"}
     )
@@ -425,7 +423,7 @@ def test_handler_transcript_flow_dedupes_and_shares_daily_caps(runtime, aws):
         {"action": "check_guardrails", "kind": "transcript", "ticker": "AAPL", "run_id": "sfn-t2"}
     )
     assert again["skip"] is True and again["reason"] == "already_analyzed"
-    # The daily guardrail slot is the same counter as for filing analyses.
+    # The daily safety-limit slot is the same counter as for filing analyses.
     counter = aws["table"].get_item(Key={"PK": "GUARDRAIL#DAILY#2026-12-31", "SK": "GLOBAL"})
     assert counter["Item"]["count"] == 1
     runs = aws["table"].query(

@@ -1,6 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
+import { api } from "./api";
+import type { AiBudgetStatus } from "./types";
 
 export interface AsyncState<T> {
   data: T | null;
@@ -88,4 +90,13 @@ export function useDebounced<T>(value: T, delayMs: number): T {
     return () => window.clearTimeout(id);
   }, [value, delayMs]);
   return debounced;
+}
+
+/**
+ * Month-to-date AI budget (GET /status ai_budget) for the "Analyze now"
+ * controls; `enabled = false` (non-admins) skips the request.
+ */
+export function useAiBudget(enabled: boolean): AiBudgetStatus | null {
+  const state = useAsync((signal) => api.status(signal), enabled ? "ai-budget" : null);
+  return state.data?.ai_budget ?? null;
 }

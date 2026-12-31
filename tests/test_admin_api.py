@@ -180,7 +180,11 @@ def test_get_config_before_first_save_is_the_builtin_nova_micro_default(api):
     assert micro["input_per_million_usd"] == 0.035 and micro["output_per_million_usd"] == 0.14
     assert micro["typical_run_cost_usd"] == pytest.approx(0.000805)
     assert body["bounds"]["max_output_tokens"] == {"min": 512, "max": 6144}
-    assert body["limits"]["max_analyses_per_day"] == 20
+    assert "max_analyses_per_day" not in body["limits"]  # the retired daily caps
+    assert body["bounds"]["daily_analysis_safety_limit"] == {"min": 1, "max": 1000}
+    assert body["bounds"]["monthly_ai_hard_stop_usd"] == {"min": 0.01, "max": 1000.0}
+    assert config["monthly_ai_warning_usd"] == 3.0 and config["monthly_ai_hard_stop_usd"] == 5.0
+    assert config["daily_analysis_safety_limit"] == 200
     assert body["graph"] == graph_spec.graph_structure()
     assert body["versions"] == [] and body["audit"] == []
     assert body["spend"]["budget_limit_usd"] == 10.0 and body["spend"]["run_count_mtd"] == 0
@@ -188,7 +192,7 @@ def test_get_config_before_first_save_is_the_builtin_nova_micro_default(api):
     assert "123456789012" not in text and "arn:aws" not in text
 
 
-def test_spend_is_measured_from_stored_run_costs(api):
+def test_spend_seeds_the_month_from_stored_run_costs(api):
     put_run(api, "2026-12-01T00:00:00Z", "a", status="SUCCEEDED",
             estimated_cost_usd=Decimal("0.0012"))  # fmt: skip
     put_run(api, "2026-12-30T00:00:00Z", "b", status="FAILED",

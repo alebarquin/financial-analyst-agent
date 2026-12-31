@@ -21,7 +21,8 @@ import {
 import { useCallback, useEffect, useRef, useState } from "react";
 import { adminApi, api, ApiRequestError } from "@/lib/api";
 import { formatCostUsd, formatCount, formatDate, formatDateTime, formatRelative, friendlyModelName } from "@/lib/format";
-import { useAsync, useNow } from "@/lib/hooks";
+import { skipMessage } from "@/lib/budget";
+import { useAiBudget, useAsync, useNow } from "@/lib/hooks";
 import type {
   CallAnalysis,
   CallGuidance,
@@ -37,6 +38,7 @@ import type {
   QuarterGuidance,
 } from "@/lib/types";
 import { useAuth } from "./AuthProvider";
+import { BudgetOverride } from "./BudgetOverride";
 import { Skeleton } from "./ui";
 
 const POLL_MS = 8_000;
@@ -177,12 +179,6 @@ type Tracking =
   | { phase: "skipped"; message: string }
   | { phase: "timeout" };
 
-const SKIP_REASONS: Record<string, string> = {
-  already_analyzed: "This call is already analyzed. Tick “Re-run” to analyze it again.",
-  global_daily_limit: "The daily analysis limit is reached. Try again tomorrow (UTC).",
-  company_daily_limit: "The daily limit for this company is reached. Try again tomorrow (UTC).",
-  not_found: "The transcript of this call is not stored yet.",
-};
 
 export function EarningsCallsCard({ ticker }: { ticker: string }) {
   const [version, setVersion] = useState(0);
@@ -586,6 +582,8 @@ function AdminAnalyze({
 }) {
   const { isAdmin, getIdToken, openSignIn } = useAuth();
   const [force, setForce] = useState(analyzed);
+  const [overrideBudget, setOverrideBudget] = useState(false);
+  const budget = useAiBudget(isAdmin);
   const [tracking, setTracking] = useState<Tracking>({ phase: "idle" });
   const busy = useRef(false);
   const runId = tracking.phase === "running" ? tracking.runId : null;
@@ -607,7 +605,7 @@ function AdminAnalyze({
           } else if (run?.status === "FAILED") {
             setTracking({ phase: "failed", message: run.error ?? "The analysis failed." });
           } else if (run?.status === "SKIPPED") {
-            setTracking({ phase: "skipped", message: SKIP_REASONS[run.reason ?? ""] ?? `Skipped (${run.reason ?? "guardrail"}).` });
+            setTracking({ phase: "skipped", message: skipMessage(run, "call", true) });
           } else if (Date.now() - startedAt > GIVE_UP_MS) {
             setTracking({ phase: "timeout" });
           }
@@ -634,7 +632,10 @@ function AdminAnalyze({
     }
     setTracking({ phase: "starting" });
     try {
-      const started = await adminApi.analyzeTranscript({ ticker, quarter, force }, token);
+      const started = await adminApi.analyzeTranscript(
+        { ticker, quarter, force, ...(overrideBudget ? { override_budget: true } : {}) },
+        token,
+      );
       setTracking({ phase: "running", runId: started.execution_name, startedAt: Date.now() });
     } catch (err) {
       const message =
@@ -660,6 +661,12 @@ function AdminAnalyze({
           {running ? <LoaderCircle size={14} className="spin" /> : <Play size={14} />} Analyze now
         </button>
       </div>
+      <BudgetOverride
+        budget={budget}
+        overrideBudget={overrideBudget}
+        setOverrideBudget={setOverrideBudget}
+        running={running}
+      />
       {running && (
         <div className="notice notice-info" role="status" style={{ marginBottom: "0.6rem" }}>
           <LoaderCircle size={16} className="spin" /> Analyzing the {quarter} call (guardrails → reported metrics → chunks →

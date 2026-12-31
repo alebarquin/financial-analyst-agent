@@ -15,12 +15,21 @@ version, so two concurrent saves can never both win.
 Validation is strict and server-side: unknown fields are rejected, integers
 must be real integers (no bools, floats or strings) within hard bounds, model
 ids must be allowlisted (``catalog.py``) and core nodes cannot be disabled.
+
+Cost controls (``ai_spend.py``, ``guardrails.py``) live here too:
+``monthly_ai_warning_usd`` (soft warning + one SNS alert per month),
+``monthly_ai_hard_stop_usd`` (automatic analyses are skipped above it) and
+``daily_analysis_safety_limit`` (anti-runaway cap on analyses per UTC day).
+The retired daily caps ``max_analyses_per_day`` / ``max_analyses_per_company_per_day``
+(``LEGACY_FIELDS``) are accepted and ignored, so versions saved with them still
+load and roll back, and their old values (20 / 3) never limit analyses again.
 Shared by the agent (container) and the API Lambda (zip), so this module is
 standard library + boto3 only (the zip has no Pydantic; ``tests/test_packaging.py``).
 """
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -49,12 +58,27 @@ BOUNDS: dict[str, tuple[int, int]] = {
     "max_output_tokens": (512, 6_144),
     "max_total_tokens": (8_000, 60_000),
     "max_tool_iterations": (1, 6),
+    # Anti-runaway only (loops, replays): the monthly $ hard stop is the real limit.
+    "daily_analysis_safety_limit": (1, 1_000),
 }
 DEFAULT_CAPS: dict[str, int] = {
     "max_output_tokens": 2_048,
     "max_total_tokens": 40_000,
     "max_tool_iterations": 4,
+    "daily_analysis_safety_limit": 200,
 }
+# Monthly AI spend thresholds in USD (UTC calendar month), cents precision.
+USD_BOUNDS: dict[str, tuple[float, float]] = {
+    "monthly_ai_warning_usd": (0.01, 1_000.0),
+    "monthly_ai_hard_stop_usd": (0.01, 1_000.0),
+}
+DEFAULT_USD: dict[str, float] = {
+    "monthly_ai_warning_usd": 3.0,
+    "monthly_ai_hard_stop_usd": 5.0,
+}
+COST_FIELDS = ("monthly_ai_warning_usd", "monthly_ai_hard_stop_usd", "daily_analysis_safety_limit")
+# Retired daily caps (20 / day, 3 / company / day): ignored wherever they appear.
+LEGACY_FIELDS = ("max_analyses_per_day", "max_analyses_per_company_per_day")
 
 EDITABLE_FIELDS = (
     "default_model_id",
@@ -62,6 +86,9 @@ EDITABLE_FIELDS = (
     "max_output_tokens",
     "max_total_tokens",
     "max_tool_iterations",
+    "monthly_ai_warning_usd",
+    "monthly_ai_hard_stop_usd",
+    "daily_analysis_safety_limit",
     "enabled_nodes",
     "node_overrides",
     "note",
@@ -130,6 +157,9 @@ class RuntimeAIConfig:
     max_output_tokens: int = DEFAULT_CAPS["max_output_tokens"]
     max_total_tokens: int = DEFAULT_CAPS["max_total_tokens"]
     max_tool_iterations: int = DEFAULT_CAPS["max_tool_iterations"]
+    monthly_ai_warning_usd: float = DEFAULT_USD["monthly_ai_warning_usd"]
+    monthly_ai_hard_stop_usd: float = DEFAULT_USD["monthly_ai_hard_stop_usd"]
+    daily_analysis_safety_limit: int = DEFAULT_CAPS["daily_analysis_safety_limit"]
     enabled_nodes: dict[str, bool] = field(default_factory=default_enabled_nodes)
     node_overrides: dict[str, NodeConfigOverride] = field(default_factory=dict)
     updated_at: str | None = None
@@ -176,6 +206,9 @@ class RuntimeAIConfig:
             "max_output_tokens": self.max_output_tokens,
             "max_total_tokens": self.max_total_tokens,
             "max_tool_iterations": self.max_tool_iterations,
+            "monthly_ai_warning_usd": self.monthly_ai_warning_usd,
+            "monthly_ai_hard_stop_usd": self.monthly_ai_hard_stop_usd,
+            "daily_analysis_safety_limit": self.daily_analysis_safety_limit,
             "enabled_nodes": {n: self.node_enabled(n) for n in graph_spec.OPTIONAL_NODES},
             "node_overrides": {
                 n: o.as_dict() for n, o in sorted(self.node_overrides.items()) if not o.is_empty()
@@ -270,6 +303,20 @@ def _int(errors: list[str], name: str, value: Any) -> int:
     return value
 
 
+def _usd(errors: list[str], name: str, value: Any) -> float:
+    low, high = USD_BOUNDS[name]
+    if type(value) not in (int, float) or not math.isfinite(value):
+        errors.append(f"{name} must be a number of USD between {low:.2f} and {high:.2f}")
+        return DEFAULT_USD[name]
+    if not low <= value <= high:
+        errors.append(f"{name} must be between {low:.2f} and {high:.2f} USD (got {value})")
+        return DEFAULT_USD[name]
+    if abs(value * 100 - round(value * 100)) > 1e-6:
+        errors.append(f"{name} must have at most 2 decimal places (cents)")
+        return DEFAULT_USD[name]
+    return round(float(value), 2)
+
+
 def _enabled_nodes(errors: list[str], value: Any) -> dict[str, bool]:
     nodes = default_enabled_nodes()
     if value is None:
@@ -336,17 +383,22 @@ def parse_config(data: Any, *, trusted: bool = False) -> RuntimeAIConfig:
 
     Client drafts may echo the read-only ``version`` / ``updated_at`` /
     ``updated_by`` fields; they are ignored (the server sets them). Missing
-    editable fields take their defaults. Raises ``ConfigValidationError``.
+    editable fields take their defaults. The retired daily caps
+    (``LEGACY_FIELDS``) are dropped, never mapped onto the safety limit.
+    Raises ``ConfigValidationError``.
     """
     if not isinstance(data, dict):
         raise ConfigValidationError(["config must be a JSON object"])
-    data = _plain(data)
+    data = {k: v for k, v in _plain(data).items() if k not in LEGACY_FIELDS}
     errors: list[str] = []
     allowed = set(EDITABLE_FIELDS) | set(META_FIELDS)
     unknown = sorted(k for k in data if k not in allowed)
     if unknown:
         errors.append(f"unknown field(s): {', '.join(unknown)}")
     caps = {name: _int(errors, name, data.get(name, DEFAULT_CAPS[name])) for name in BOUNDS}
+    usd = {name: _usd(errors, name, data.get(name, DEFAULT_USD[name])) for name in USD_BOUNDS}
+    if usd["monthly_ai_warning_usd"] >= usd["monthly_ai_hard_stop_usd"]:
+        errors.append("monthly_ai_warning_usd must be below monthly_ai_hard_stop_usd")
     config = RuntimeAIConfig(
         default_model_id=_model(
             errors, "default_model_id", data.get("default_model_id", catalog.DEFAULT_MODEL_ID),
@@ -362,6 +414,7 @@ def parse_config(data: Any, *, trusted: bool = False) -> RuntimeAIConfig:
         node_overrides=_node_overrides(errors, data.get("node_overrides")),
         note=_opt_text(errors, "note", data.get("note"), NOTE_MAX_CHARS),
         **caps,  # type: ignore[arg-type]
+        **usd,  # type: ignore[arg-type]
     )  # fmt: skip
     if errors:
         raise ConfigValidationError(errors)
@@ -426,10 +479,13 @@ def change_summary(changes: list[dict[str, Any]], limit: int = 4) -> str:
 # DynamoDB store
 # ---------------------------------------------------------------------------
 def _drop_none(value: Any) -> Any:
+    """Drop ``None`` (DynamoDB has no null here) and store floats as ``Decimal``."""
     if isinstance(value, dict):
         return {k: _drop_none(v) for k, v in value.items() if v is not None}
     if isinstance(value, list):
         return [_drop_none(v) for v in value]
+    if isinstance(value, float):
+        return Decimal(str(value))
     return value
 
 
@@ -458,12 +514,15 @@ class RuntimeConfigStore:
         self.table = table
 
     # -- reads -------------------------------------------------------------
-    def _config_item(self, sk: str) -> RuntimeAIConfig | None:
+    def _raw_item(self, sk: str) -> dict[str, Any] | None:
         item = self.table.get_item(Key={"PK": CONFIG_PK, "SK": sk}).get("Item")
         if not item:
             return None
-        data = {k: v for k, v in item.items() if k in set(EDITABLE_FIELDS) | set(META_FIELDS)}
-        return parse_config(data, trusted=True)
+        return {k: v for k, v in item.items() if k in set(EDITABLE_FIELDS) | set(META_FIELDS)}
+
+    def _config_item(self, sk: str) -> RuntimeAIConfig | None:
+        data = self._raw_item(sk)
+        return parse_config(data, trusted=True) if data is not None else None
 
     def current(self) -> RuntimeAIConfig | None:
         """The active config, ``None`` before the first save (invalid items raise)."""
@@ -596,8 +655,14 @@ class RuntimeConfigStore:
         """Restore version ``version`` as a NEW version (history stays append-only)."""
         if version == base.version:
             raise NoChangesError(f"version {version} is already active")
-        target = self.get_version(version)
-        draft = replace(target, note=f"Rollback to version {version}")
+        raw = self._raw_item(version_sk(version))
+        if raw is None:
+            raise ConfigNotFoundError(f"config version {version} not found")
+        target = parse_config(raw, trusted=True)
+        # Versions saved before the cost controls existed keep the ACTIVE
+        # thresholds: rolling back a prompt must not silently move the budget.
+        inherited = {name: getattr(base, name) for name in COST_FIELDS if name not in raw}
+        draft = replace(target, note=f"Rollback to version {version}", **inherited)
         return self.save(
             draft, actor=actor, base=base, now=now, action="rollback", rollback_of=version
         )

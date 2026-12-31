@@ -10,7 +10,7 @@ from langchain_core.messages import SystemMessage
 
 from financial_analyst.agent import catalog, graph, graph_spec, handler, runtime_config
 from financial_analyst.agent.graph import AgentDeps, RunTracker
-from financial_analyst.agent.guardrails import Limits, guardrail_pk
+from financial_analyst.agent.guardrails import guardrail_pk
 from financial_analyst.agent.repository import AGENT_RUNS_PK, AgentRepository
 from financial_analyst.agent.runtime_config import (
     ConfigValidationError,
@@ -213,7 +213,7 @@ def test_get_graph_action_needs_no_aws(monkeypatch):
 # Config-driven runs
 # ---------------------------------------------------------------------------
 def _settings(**overrides) -> AgentSettings:
-    base = {"table_name": TABLE, "bucket_name": BUCKET, "limits": Limits(20, 3)}
+    base = {"table_name": TABLE, "bucket_name": BUCKET}
     return AgentSettings(**{**base, **overrides})
 
 
@@ -468,7 +468,7 @@ def test_dry_run_skips_persist_and_email_but_reserves_a_slot(runtime, aws, capsy
     assert not [i for i in items if str(i["SK"]).startswith("ANALYSIS#")]  # nothing persisted
     assert aws["s3"].list_objects_v2(Bucket=BUCKET, Prefix="analyses/").get("KeyCount") == 0
     counters = table.get_item(Key={"PK": guardrail_pk("2026-12-31"), "SK": "GLOBAL"})["Item"]
-    assert counters["count"] == 1  # the daily guardrail still applies
+    assert counters["count"] == 1  # the daily safety limit still applies
     stored = _dry_run_items(aws)[0]
     assert stored["status"] == "COMPLETED" and stored["dry_run_id"] == "dryrun0001"
     assert int(stored["expires_at"]) > int(NOW.timestamp())
@@ -507,10 +507,10 @@ def test_dry_run_failures_are_reported_not_raised(runtime, aws, event, reason):
     assert not [i for i in aws["table"].scan()["Items"] if i["PK"] == AGENT_RUNS_PK]
 
 
-def test_dry_run_respects_the_daily_limit(runtime, aws):
-    runtime.deps.settings = _settings(limits=Limits(per_day=0, per_company_per_day=3))
+def test_dry_run_respects_the_daily_safety_limit(runtime, aws):
+    aws["table"].put_item(Item={"PK": guardrail_pk("2026-12-31"), "SK": "GLOBAL", "count": 200})
     result = handler.handler({"action": "dry_run", "ticker": "AAPL", "dry_run_id": "dryrun0004"})
-    assert result["status"] == "FAILED" and result["reason"] == "global_daily_limit"
+    assert result["status"] == "FAILED" and result["reason"] == "daily_safety_limit"
     assert runtime.factory.settings == []  # Bedrock never called
 
 

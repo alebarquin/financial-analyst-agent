@@ -11,7 +11,8 @@
 # forever (one run is ~5 transitions); EventBridge custom events cost $1 per
 # million; X-Ray includes 100,000 traces per month; the Lambda runs a few
 # minutes per month. The only real cost is Bedrock tokens, capped per run
-# (token budget) and per day (guardrails in DynamoDB).
+# (token budget) and per month (AI spend ledger + hard stop in DynamoDB, see
+# agent/ai_spend.py), with a high daily anti-runaway safety limit.
 ###############################################################################
 locals {
   function_name      = "${var.project}-agent"
@@ -62,16 +63,17 @@ resource "aws_lambda_function" "agent" {
 
   environment {
     variables = {
-      TABLE_NAME                       = var.table_name
-      BUCKET_NAME                      = var.bucket_name
-      BEDROCK_MODEL_ID                 = var.bedrock_model_id
-      BEDROCK_REGION                   = var.region
-      ALLOWED_MODEL_IDS                = join(",", local.bedrock_allowed_models)
-      ANALYST_EFFORT                   = var.analyst_effort
-      MAX_ANALYSES_PER_DAY             = tostring(var.max_analyses_per_day)
-      MAX_ANALYSES_PER_COMPANY_PER_DAY = tostring(var.max_analyses_per_company_per_day)
-      ENABLE_EMAIL_REPORTS             = var.enable_email_reports && local.email_enabled ? "true" : "false"
-      REPORT_EMAIL                     = var.report_email
+      TABLE_NAME           = var.table_name
+      BUCKET_NAME          = var.bucket_name
+      BEDROCK_MODEL_ID     = var.bedrock_model_id
+      BEDROCK_REGION       = var.region
+      ALLOWED_MODEL_IDS    = join(",", local.bedrock_allowed_models)
+      ANALYST_EFFORT       = var.analyst_effort
+      ENABLE_EMAIL_REPORTS = var.enable_email_reports && local.email_enabled ? "true" : "false"
+      REPORT_EMAIL         = var.report_email
+      # Once-per-month AI budget alerts (warning / hard stop, ai_spend.py). The
+      # thresholds and the daily safety limit live in the runtime config (/admin).
+      ALERTS_TOPIC_ARN = var.alerts_topic_arn
     }
   }
 

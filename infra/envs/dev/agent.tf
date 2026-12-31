@@ -32,9 +32,6 @@ module "agent" {
   bedrock_model_id = var.agent_bedrock_model_id
   analyst_effort   = var.analyst_effort
 
-  max_analyses_per_day             = var.agent_max_analyses_per_day
-  max_analyses_per_company_per_day = var.agent_max_analyses_per_company_per_day
-
   report_email         = local.report_email
   enable_email_reports = var.enable_email_reports
 }
