@@ -18,18 +18,82 @@ RUN set -eux; \
 
 # Wheels only (no compilers in the image); no pip cache in the layer. The
 # image's own pip/setuptools are upgraded (setuptools>=78.1.1 for
-# CVE-2025-47273). Any stale setuptools 70.3.0 wheel/egg-info/dist-info left
-# anywhere under /var, /usr, /opt or /lib* (e.g. /var/runtime, /var/rapid,
-# ensurepip bundles) is printed and removed so Trivy does not flag it.
-# Symlinked roots (/lib -> /usr/lib) are de-duplicated; symlinks are not
-# followed; parents sort before children so nested hits are skipped.
+# CVE-2025-47273).
 COPY requirements-agent.txt /tmp/requirements-agent.txt
 RUN set -eux; \
     python -m pip install --no-cache-dir --upgrade pip 'setuptools>=78.1.1'; \
-    python -c 'import glob, os, shutil; roots = sorted({os.path.realpath(r) for r in ["/var", "/usr", "/opt", *glob.glob("/lib*")] if os.path.isdir(r)}); roots = [r for r in roots if not any(r.startswith(o + "/") for o in roots)]; hits = sorted({os.path.join(d, n) for r in roots for d, ds, fs in os.walk(r) for n in ds + fs if "setuptools-70.3.0" in n or "setuptools_70.3.0" in n}); [(print("removing stale setuptools:", p, flush=True), shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)) for p in hits if os.path.lexists(p)]; print("stale setuptools 70.3.0 paths found:", len(hits))'; \
     python -m pip install --no-cache-dir --only-binary=:all: \
         --target "${LAMBDA_TASK_ROOT}" -r /tmp/requirements-agent.txt; \
     rm -f /tmp/requirements-agent.txt
+
+# Remove any stale setuptools 70.3.0 left anywhere in the image (after the
+# --target install, so its output is covered too) so Trivy does not flag
+# CVE-2025-47273. Matches by metadata content (METADATA / PKG-INFO /
+# *.egg-info file), not just by path, plus *.whl / *.egg archives by name.
+# If nothing is removed, every path containing "setuptools" is printed so the
+# build log shows where Trivy is finding it. Symlinks are not followed.
+RUN <<'EOF' python -I
+import os, shutil, sysconfig
+
+SKIP = {"/proc", "/sys", "/dev"}
+MAIN_SITE = os.path.realpath(sysconfig.get_paths()["purelib"])
+META_DIRS = (".dist-info", ".egg-info", ".egg")
+
+
+def is_stale_metadata(path):
+    try:
+        if os.path.getsize(path) >= 64 * 1024:
+            return False
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read().replace("\r\n", "\n")
+    except OSError:
+        return False
+    headers = [line.strip() for line in text.split("\n\n", 1)[0].lower().splitlines()]
+    return "name: setuptools" in headers and "version: 70.3.0" in headers
+
+
+targets, mentions = set(), []
+for root, dirs, files in os.walk("/"):
+    dirs[:] = [d for d in dirs if os.path.join(root, d) not in SKIP]
+    for name in dirs + files:
+        if "setuptools" in name.lower():
+            mentions.append(os.path.join(root, name))
+    for name in files:
+        path, low = os.path.join(root, name), name.lower()
+        if name in ("METADATA", "PKG-INFO") or low.endswith(".egg-info"):
+            if not is_stale_metadata(path):
+                continue
+            print("stale setuptools metadata:", path, flush=True)
+            parent = root
+            if os.path.basename(parent) == "EGG-INFO":
+                parent = os.path.dirname(parent)
+            if parent.endswith(META_DIRS):
+                targets.add(parent)
+                site = os.path.dirname(parent)
+                pkg = os.path.join(site, "setuptools")
+                if os.path.realpath(site) != MAIN_SITE and os.path.isdir(pkg):
+                    targets.add(pkg)
+            else:
+                targets.add(path)
+        elif low.endswith((".whl", ".egg")) and "setuptools" in low and "70.3.0" in low:
+            targets.add(path)
+
+removed = 0
+for path in sorted(targets):
+    if not os.path.lexists(path):
+        continue  # already removed with a parent
+    print("removing stale setuptools:", path, flush=True)
+    if os.path.isdir(path) and not os.path.islink(path):
+        shutil.rmtree(path)
+    else:
+        os.remove(path)
+    removed += 1
+
+print("stale setuptools 70.3.0 paths removed:", removed, flush=True)
+if not removed:
+    for path in mentions:
+        print("setuptools path:", path, flush=True)
+EOF
 
 COPY src/financial_analyst ${LAMBDA_TASK_ROOT}/financial_analyst
 
