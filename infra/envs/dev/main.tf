@@ -6,8 +6,14 @@ locals {
     var.include_legacy_oidc_subjects ? [local.legacy_sub_prefix] : [],
   )
 
-  # Deploy role: pushes to main only.
-  deploy_subjects = [for p in local.sub_prefixes : "${p}:ref:refs/heads/main"]
+  # Deploy role:
+  #   :ref:refs/heads/main  -> CI terraform plan on pushes to main
+  #   :environment:dev      -> CD deploy job (GitHub Environment "dev"; restrict
+  #                            its deployment branches to main in the repository
+  #                            settings, optionally with required reviewers)
+  deploy_subjects = flatten([
+    for p in local.sub_prefixes : ["${p}:ref:refs/heads/main", "${p}:environment:dev"]
+  ])
 
   # Plan role (read-only): pull requests from branches of this repository.
   # Fork PRs never receive an OIDC token, so they cannot assume it.

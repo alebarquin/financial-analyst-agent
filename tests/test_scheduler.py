@@ -3,6 +3,7 @@ from datetime import UTC, date, datetime
 
 import pytest
 
+from financial_analyst import config
 from financial_analyst.ingest import filings as fl
 from financial_analyst.ingest import scheduler
 from financial_analyst.ingest.tickers import (
@@ -297,3 +298,34 @@ def test_reingest_unknown_company_is_rejected(deps, aws, fake_sec):
     result = scheduler.handle({"action": "reingest_company", "ticker": "MSFT"}, deps, TODAY)
     assert result["ok"] is False and "not an enabled watchlist company" in result["error"]
     assert drain_queue(aws["sqs"], aws["queue_url"]) == []
+
+
+# --- healthcheck (CodeDeploy pre-traffic smoke test) -------------------------
+def test_healthcheck_action_touches_nothing(monkeypatch):
+    def no_deps():
+        raise AssertionError("healthcheck must not build AWS or SEC clients")
+
+    monkeypatch.setattr(scheduler, "build_deps", no_deps)
+    assert scheduler.handler({"action": "healthcheck"}, None) == {
+        "action": "healthcheck",
+        "ok": True,
+        "status": "ok",
+    }
+
+
+def test_healthcheck_via_handle_with_deps(deps, fake_sec, aws):
+    result = scheduler.handle({"action": "healthcheck"}, deps)
+    assert result == {"action": "healthcheck", "ok": True, "status": "ok"}
+    assert fake_sec.calls == []
+    assert drain_queue(aws["sqs"], aws["queue_url"]) == []
+
+
+def test_healthcheck_fails_without_sec_contact(monkeypatch):
+    monkeypatch.delenv("SEC_CONTACT_EMAIL")
+    with pytest.raises(config.MissingSecContactError, match="SEC_CONTACT_EMAIL"):
+        scheduler.handler({"action": "healthcheck"}, None)
+
+
+def test_non_healthcheck_actions_need_deps():
+    with pytest.raises(ValueError):
+        scheduler.handle({"action": "run"}, None)

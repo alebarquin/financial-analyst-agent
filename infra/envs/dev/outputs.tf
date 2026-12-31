@@ -54,21 +54,51 @@ output "lambda_package_sha256" {
   value       = data.archive_file.lambda.output_base64sha256
 }
 
+# Marked sensitive so `terraform plan/apply` never print them in (public) CI/CD
+# logs. Read them with `terraform output -raw <name>`.
 output "api_endpoint" {
   description = "Dashboard API base URL (NEXT_PUBLIC_API_URL for the front end)."
   value       = module.api.api_endpoint
+  sensitive   = true
 }
 
 output "cognito_user_pool_id" {
   description = "Cognito user pool for dashboard sign-in (users are admin-created only)."
   value       = module.api.user_pool_id
+  sensitive   = true
 }
 
 output "cognito_client_id" {
   description = "Public Cognito app client id (no secret) used by the dashboard."
   value       = module.api.client_id
+  sensitive   = true
 }
 
 output "api_function_name" {
   value = module.api.function_name
+}
+
+output "codedeploy_app_name" {
+  description = "CodeDeploy application of the Lambda blue/green deployments."
+  value       = module.codedeploy.app_name
+}
+
+output "codedeploy_deployment_groups" {
+  description = "service => CodeDeploy deployment group (scripts/deploy_lambdas.py)."
+  value       = module.codedeploy.deployment_groups
+}
+
+output "codedeploy_deployment_configs" {
+  description = "service => CodeDeploy deployment configuration (canary / all at once)."
+  value       = module.codedeploy.deployment_config_names
+}
+
+output "deploy_hook_function_name" {
+  description = "BeforeAllowTraffic hook referenced in every AppSpec."
+  value       = module.codedeploy.hook_function_name
+}
+
+output "lambda_alias_name" {
+  description = "Alias that receives all traffic and that CodeDeploy shifts."
+  value       = module.api.alias_name
 }

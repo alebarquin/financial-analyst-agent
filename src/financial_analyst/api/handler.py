@@ -2,7 +2,8 @@
 
 Routes (see infra/modules/api):
 
-* public:        GET /health, /companies, /companies/{ticker}, /search/tickers, /status
+* public:        GET /health, /companies, /companies/{ticker}, /search/tickers, /status,
+                 /deployments
 * JWT (Cognito): POST /companies, DELETE /companies/{ticker}
 
 API Gateway enforces the JWT authorizer; the handler additionally refuses the
@@ -83,7 +84,7 @@ def _require_jwt(event: dict[str, Any]) -> None:
 
 # --- route handlers ---------------------------------------------------------
 def _health(deps, event, params):
-    return 200, service.health()
+    return service.health()
 
 
 def _list_companies(deps, event, params):
@@ -100,6 +101,10 @@ def _search(deps, event, params):
 
 def _status(deps, event, params):
     return 200, service.get_status(deps)
+
+
+def _deployments(deps, event, params):
+    return 200, service.list_deployments(deps)
 
 
 def _post_company(deps, event, params):
@@ -120,6 +125,7 @@ ROUTES: list[tuple[str, re.Pattern[str], Handler]] = [
     ("DELETE", re.compile(r"^/companies/(?P<ticker>[^/]+)$"), _delete_company),
     ("GET", re.compile(r"^/search/tickers$"), _search),
     ("GET", re.compile(r"^/status$"), _status),
+    ("GET", re.compile(r"^/deployments$"), _deployments),
 ]
 
 
@@ -208,6 +214,8 @@ def build_api_deps() -> ApiDeps:
         ce=boto3.client("ce", region_name="us-east-1"),
         dlq_url=env.get("FILINGS_DLQ_URL", ""),
         project_prefix=env.get("PROJECT_PREFIX", f"{config.PROJECT}-"),
+        codedeploy=boto3.client("codedeploy"),
+        codedeploy_app=env.get("CODEDEPLOY_APP_NAME", ""),
     )
 
 

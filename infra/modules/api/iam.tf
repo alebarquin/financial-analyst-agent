@@ -6,6 +6,16 @@
 #   COMPANY#<cik> -> scheduler state + filing claims (POST /companies backfill)
 #   SYSTEM        -> month-to-date cost cache
 ###############################################################################
+data "aws_caller_identity" "current" {}
+
+data "aws_region" "current" {}
+
+locals {
+  # BatchGetDeployments / ListDeployments only support deploymentgroup resources
+  # (Service Authorization Reference), so the scope is this application's groups.
+  codedeploy_groups_arn = "arn:aws:codedeploy:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:deploymentgroup:${var.codedeploy_app_name}/*"
+}
+
 data "aws_iam_policy_document" "lambda_trust" {
   statement {
     effect  = "Allow"
@@ -114,6 +124,14 @@ data "aws_iam_policy_document" "api" {
     effect    = "Allow"
     actions   = ["cloudwatch:DescribeAlarms", "ce:GetCostAndUsage"]
     resources = ["*"]
+  }
+
+  # GET /deployments (read-only history of the project's deployment groups).
+  statement {
+    sid       = "DeploymentHistory"
+    effect    = "Allow"
+    actions   = ["codedeploy:ListDeployments", "codedeploy:BatchGetDeployments"]
+    resources = [local.codedeploy_groups_arn]
   }
 
   statement {

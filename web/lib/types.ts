@@ -12,10 +12,13 @@
 export type CompanyStatus = "ready" | "ingesting" | "empty";
 export type PeriodType = "ANNUAL" | "QUARTERLY";
 
-/** GET /health */
+/** GET /health (500 with status "error" when FORCE_HEALTH_FAIL is set). */
 export interface HealthResponse {
-  status: "ok";
+  status: "ok" | "error";
   service: string;
+  version: string;
+  release: string;
+  reason?: string;
 }
 
 /** service.LATEST_FIELDS: headline snapshot of the latest headline-series row. */
@@ -246,6 +249,41 @@ export interface StatusResponse {
   alarms: AlarmView[];
   alarms_available: boolean;
   cost_mtd: CostMtd;
+}
+
+export type DeploymentService = "api" | "ingest" | "scheduler";
+
+/** CodeDeploy deployment status (Lambda compute platform). */
+export type DeploymentStatus =
+  | "Created"
+  | "Queued"
+  | "InProgress"
+  | "Baking"
+  | "Ready"
+  | "Succeeded"
+  | "Failed"
+  | "Stopped";
+
+/** service.deployment_view: one blue/green deployment of a live alias. No ARNs or ids beyond d-... */
+export interface DeploymentView {
+  id: string | null;
+  service: DeploymentService | string | null;
+  status: DeploymentStatus | string | null;
+  /** Target Lambda version (null when the AppSpec is unavailable). */
+  version: string | null;
+  previous_version: string | null;
+  started_at: string | null;
+  ended_at: string | null;
+  rolled_back: boolean;
+  rollback_reason: string | null;
+  /** True for the rollback deployment CodeDeploy creates itself. */
+  is_rollback: boolean;
+}
+
+/** GET /deployments: up to 15 most recent, newest first. */
+export interface DeploymentsResponse {
+  deployments: DeploymentView[];
+  available: boolean;
 }
 
 /** Error body for every non-2xx response. */
