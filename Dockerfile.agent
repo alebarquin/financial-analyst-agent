@@ -16,83 +16,102 @@ RUN set -eux; \
     fi; \
     rm -rf /var/cache/dnf /var/cache/yum
 
-# Wheels only (no compilers in the image); no pip cache in the layer. The
-# image's own pip/setuptools are upgraded (setuptools>=78.1.1 for
-# CVE-2025-47273).
+# Wheels only (no compilers in the image); no pip cache in the layer. Runtime
+# dependencies go to the task root, never into the interpreter's site-packages.
+# The Lambda filesystem is read-only at runtime, so the interpreter's build-only
+# tooling is then removed in the same layer: pip, setuptools (CVE-2025-47273 in
+# the base image's 70.3.0), ensurepip and the CPython test suite.
 COPY requirements-agent.txt /tmp/requirements-agent.txt
 RUN set -eux; \
-    python -m pip install --no-cache-dir --upgrade pip 'setuptools>=78.1.1'; \
     python -m pip install --no-cache-dir --only-binary=:all: \
         --target "${LAMBDA_TASK_ROOT}" -r /tmp/requirements-agent.txt; \
-    rm -f /tmp/requirements-agent.txt
+    rm -f /tmp/requirements-agent.txt; \
+    python -m pip uninstall -y pip setuptools
 
-# Remove any stale setuptools 70.3.0 left anywhere in the image (after the
-# --target install, so its output is covered too) so Trivy does not flag
-# CVE-2025-47273. Matches by metadata content (METADATA / PKG-INFO /
-# *.egg-info file), not just by path, plus *.whl / *.egg archives by name.
-# If nothing is removed, every path containing "setuptools" is printed so the
-# build log shows where Trivy is finding it. Symlinks are not followed.
+# Remove whatever the uninstall left behind (bundled wheels, stray metadata,
+# system Python copies under /usr/lib*), then scan for any remaining "70.3.0"
+# bytes in packaging paths. Uses Python because the minimal base image has no
+# find. Hits are printed, not fatal: review the build log if any appear.
 RUN <<'EOF' python -I
-import os, shutil, sysconfig
+import glob, os, re, shutil, sysconfig
 
-SKIP = {"/proc", "/sys", "/dev"}
-MAIN_SITE = os.path.realpath(sysconfig.get_paths()["purelib"])
-META_DIRS = (".dist-info", ".egg-info", ".egg")
-
-
-def is_stale_metadata(path):
-    try:
-        if os.path.getsize(path) >= 64 * 1024:
-            return False
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read().replace("\r\n", "\n")
-    except OSError:
-        return False
-    headers = [line.strip() for line in text.split("\n\n", 1)[0].lower().splitlines()]
-    return "name: setuptools" in headers and "version: 70.3.0" in headers
+STDLIB = sysconfig.get_path("stdlib")  # /var/lang/lib/python3.13
+BUILD_ONLY = re.compile(
+    r"^(pip|setuptools|pkg_resources|_distutils_hack)([-_.].*)?$"
+    r"|^distutils-precedence\.pth$",
+    re.IGNORECASE,
+)
 
 
-targets, mentions = set(), []
-for root, dirs, files in os.walk("/"):
-    dirs[:] = [d for d in dirs if os.path.join(root, d) not in SKIP]
-    for name in dirs + files:
-        if "setuptools" in name.lower():
-            mentions.append(os.path.join(root, name))
-    for name in files:
-        path, low = os.path.join(root, name), name.lower()
-        if name in ("METADATA", "PKG-INFO") or low.endswith(".egg-info"):
-            if not is_stale_metadata(path):
-                continue
-            print("stale setuptools metadata:", path, flush=True)
-            parent = root
-            if os.path.basename(parent) == "EGG-INFO":
-                parent = os.path.dirname(parent)
-            if parent.endswith(META_DIRS):
-                targets.add(parent)
-                site = os.path.dirname(parent)
-                pkg = os.path.join(site, "setuptools")
-                if os.path.realpath(site) != MAIN_SITE and os.path.isdir(pkg):
-                    targets.add(pkg)
-            else:
-                targets.add(path)
-        elif low.endswith((".whl", ".egg")) and "setuptools" in low and "70.3.0" in low:
-            targets.add(path)
-
-removed = 0
-for path in sorted(targets):
-    if not os.path.lexists(path):
-        continue  # already removed with a parent
-    print("removing stale setuptools:", path, flush=True)
+def remove(path):
+    print("removing:", path, flush=True)
     if os.path.isdir(path) and not os.path.islink(path):
         shutil.rmtree(path)
     else:
         os.remove(path)
-    removed += 1
 
-print("stale setuptools 70.3.0 paths removed:", removed, flush=True)
-if not removed:
-    for path in mentions:
-        print("setuptools path:", path, flush=True)
+
+# 1. Dead stdlib: never imported by the Lambda runtime.
+for name in ("test", "ensurepip"):
+    path = os.path.join(STDLIB, name)
+    if os.path.lexists(path):
+        remove(path)
+
+# 2. pip/setuptools leftovers in the interpreter and system site-packages
+#    (the task root is left alone: it only holds runtime dependencies).
+site_dirs = {sysconfig.get_path("purelib"), sysconfig.get_path("platlib")}
+site_dirs.update(glob.glob("/usr/lib*/python*/site-packages"))
+for site in sorted(d for d in site_dirs if os.path.isdir(d)):
+    for name in sorted(os.listdir(site)):
+        if BUILD_ONLY.match(name):
+            remove(os.path.join(site, name))
+for path in sorted(glob.glob("/var/lang/bin/pip*")):
+    remove(path)
+
+# 3. Diagnostic: any file under a site-packages / *.dist-info / *.egg-info
+#    path, or any *.whl, that still contains the literal bytes "70.3.0".
+NEEDLE = b"70.3.0"
+
+
+def in_scope(path):
+    if path.lower().endswith(".whl"):
+        return True
+    parts = path.lower().split(os.sep)
+    return any(
+        p == "site-packages" or p.endswith((".dist-info", ".egg-info"))
+        for p in parts
+    )
+
+
+def contains_needle(path):
+    tail = b""
+    with open(path, "rb") as f:
+        while chunk := f.read(1 << 20):
+            if NEEDLE in tail + chunk:
+                return True
+            tail = chunk[-(len(NEEDLE) - 1):]
+    return False
+
+
+roots = ["/var"] + sorted(glob.glob("/usr/lib*"))
+scanned = hits = 0
+for top in roots:
+    for root, dirs, files in os.walk(top):
+        for name in files:
+            path = os.path.join(root, name)
+            if os.path.islink(path) or not in_scope(path):
+                continue
+            scanned += 1
+            try:
+                found = contains_needle(path)
+            except OSError as exc:
+                print("unreadable:", path, exc, flush=True)
+                continue
+            if found:
+                hits += 1
+                print("70.3.0 HIT:", path, flush=True)
+
+print(f"70.3.0 scan: {scanned} files scanned, {hits} hits", flush=True)
 EOF
 
 COPY src/financial_analyst ${LAMBDA_TASK_ROOT}/financial_analyst
