@@ -1,6 +1,16 @@
 import { API_URL } from "./config";
 import type {
   AddCompanyRequest,
+  AdminConfigResponse,
+  AdminRunResponse,
+  DryRunRequest,
+  DryRunStartResponse,
+  DryRunView,
+  RollbackRequest,
+  SaveConfigRequest,
+  SaveConfigResponse,
+  TestModelRequest,
+  TestModelResponse,
   AddCompanyResponse,
   AgentRunsResponse,
   CompaniesResponse,
@@ -19,6 +29,8 @@ export class ApiRequestError extends Error {
   constructor(
     message: string,
     readonly status: number,
+    /** Field-level validation messages, when the API returns them. */
+    readonly details: string[] = [],
   ) {
     super(message);
     this.name = "ApiRequestError";
@@ -26,7 +38,7 @@ export class ApiRequestError extends Error {
 }
 
 interface RequestOptions {
-  method?: "GET" | "POST" | "DELETE";
+  method?: "GET" | "POST" | "PUT" | "DELETE";
   body?: unknown;
   token?: string | null;
   signal?: AbortSignal;
@@ -70,7 +82,11 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
         : response.status === 401
           ? "Please sign in again."
           : `Request failed (${response.status}).`;
-    throw new ApiRequestError(message, response.status);
+    const details =
+      payload && typeof payload === "object" && "details" in payload && Array.isArray((payload as { details: unknown }).details)
+        ? (payload as { details: unknown[] }).details.map(String)
+        : [];
+    throw new ApiRequestError(message, response.status, details);
   }
   return payload as T;
 }
@@ -99,4 +115,22 @@ export const api = {
       token,
     }),
   agentRuns: (signal?: AbortSignal) => request<AgentRunsResponse>("/agent/runs", { signal }),
+};
+
+/** Admin panel: every call needs an ID token of a Cognito "admin" group member. */
+export const adminApi = {
+  config: (token: string, signal?: AbortSignal) =>
+    request<AdminConfigResponse>("/admin/ai/config", { token, signal }),
+  saveConfig: (body: SaveConfigRequest, token: string) =>
+    request<SaveConfigResponse>("/admin/ai/config", { method: "PUT", body, token }),
+  rollback: (body: RollbackRequest, token: string) =>
+    request<SaveConfigResponse>("/admin/ai/config/rollback", { method: "POST", body, token }),
+  testModel: (body: TestModelRequest, token: string) =>
+    request<TestModelResponse>("/admin/ai/test-model", { method: "POST", body, token }),
+  startDryRun: (body: DryRunRequest, token: string) =>
+    request<DryRunStartResponse>("/admin/ai/dry-run", { method: "POST", body, token }),
+  dryRun: (dryRunId: string, token: string, signal?: AbortSignal) =>
+    request<DryRunView>(`/admin/ai/dry-run/${enc(dryRunId)}`, { token, signal }),
+  run: (runId: string, token: string, signal?: AbortSignal) =>
+    request<AdminRunResponse>(`/admin/ai/runs/${enc(runId)}`, { token, signal }),
 };

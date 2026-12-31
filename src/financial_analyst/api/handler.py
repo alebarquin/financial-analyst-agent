@@ -6,10 +6,12 @@ Routes (see infra/modules/api):
                  /deployments, /companies/{ticker}/analyses, /agent/runs
 * JWT (Cognito): POST /companies, DELETE /companies/{ticker},
                  POST /companies/{ticker}/analyze (starts the AI analyst)
+* JWT + admin group: /admin/ai/* (admin panel, see ``admin.py``)
 
 API Gateway enforces the JWT authorizer; the handler additionally refuses the
 write routes when the request carries no verified JWT claims (defense in depth
-against a route accidentally deployed without the authorizer).
+against a route accidentally deployed without the authorizer), and every
+``/admin/*`` route without the ``admin`` group in ``cognito:groups`` (403).
 
 Responses are always JSON. Unexpected errors return a generic 500 and are only
 logged (no tracebacks, ARNs or account ids in responses).
@@ -30,7 +32,7 @@ from functools import lru_cache
 from typing import Any
 
 from financial_analyst import config
-from financial_analyst.api import service
+from financial_analyst.api import admin, service
 from financial_analyst.api.service import ApiDeps, ApiError
 from financial_analyst.ingest.runtime import Settings
 from financial_analyst.ingest.store import Store, json_default
@@ -56,7 +58,7 @@ def _query(event: dict[str, Any]) -> dict[str, str]:
     return event.get("queryStringParameters") or {}
 
 
-def _body(event: dict[str, Any]) -> Any:
+def _body(event: dict[str, Any], max_bytes: int = MAX_BODY_BYTES) -> Any:
     raw = event.get("body")
     if raw in (None, ""):
         return {}
@@ -67,7 +69,7 @@ def _body(event: dict[str, Any]) -> Any:
             raise ApiError(400, "invalid request body") from exc
     if isinstance(raw, str):
         raw = raw.encode()
-    if len(raw) > MAX_BODY_BYTES:
+    if len(raw) > max_bytes:
         raise ApiError(413, "request body too large")
     try:
         return json.loads(raw)
@@ -131,6 +133,46 @@ def _agent_runs(deps, event, params):
     return 200, service.list_agent_runs(deps)
 
 
+# --- admin panel (JWT + admin group on every route) ---------------------------
+def _admin_body(event: dict[str, Any]) -> Any:
+    return _body(event, admin.ADMIN_MAX_BODY_BYTES)
+
+
+def _admin_get_config(deps, event, params):
+    admin.require_admin(event)
+    return 200, admin.get_config(deps)
+
+
+def _admin_put_config(deps, event, params):
+    actor = admin.require_admin(event)
+    return 200, admin.put_config(deps, _admin_body(event), actor)
+
+
+def _admin_rollback(deps, event, params):
+    actor = admin.require_admin(event)
+    return 200, admin.rollback_config(deps, _admin_body(event), actor)
+
+
+def _admin_test_model(deps, event, params):
+    admin.require_admin(event)
+    return 200, admin.check_model_access(deps, _admin_body(event))
+
+
+def _admin_start_dry_run(deps, event, params):
+    actor = admin.require_admin(event)
+    return 202, admin.start_dry_run(deps, _admin_body(event), actor)
+
+
+def _admin_get_dry_run(deps, event, params):
+    admin.require_admin(event)
+    return 200, admin.get_dry_run(deps, params["dry_run_id"])
+
+
+def _admin_get_run(deps, event, params):
+    admin.require_admin(event)
+    return 200, admin.get_run(deps, params["run_id"])
+
+
 ROUTES: list[tuple[str, re.Pattern[str], Handler]] = [
     ("GET", re.compile(r"^/health$"), _health),
     ("GET", re.compile(r"^/companies$"), _list_companies),
@@ -143,6 +185,13 @@ ROUTES: list[tuple[str, re.Pattern[str], Handler]] = [
     ("GET", re.compile(r"^/search/tickers$"), _search),
     ("GET", re.compile(r"^/status$"), _status),
     ("GET", re.compile(r"^/deployments$"), _deployments),
+    ("GET", re.compile(r"^/admin/ai/config$"), _admin_get_config),
+    ("PUT", re.compile(r"^/admin/ai/config$"), _admin_put_config),
+    ("POST", re.compile(r"^/admin/ai/config/rollback$"), _admin_rollback),
+    ("POST", re.compile(r"^/admin/ai/test-model$"), _admin_test_model),
+    ("POST", re.compile(r"^/admin/ai/dry-run$"), _admin_start_dry_run),
+    ("GET", re.compile(r"^/admin/ai/dry-run/(?P<dry_run_id>[^/]+)$"), _admin_get_dry_run),
+    ("GET", re.compile(r"^/admin/ai/runs/(?P<run_id>[^/]+)$"), _admin_get_run),
 ]
 
 
@@ -175,6 +224,8 @@ def handle(event: Any, deps: ApiDeps) -> dict[str, Any]:
         status, payload = fn(deps, event, params)
     except ApiError as exc:
         status, payload = exc.status, {"error": exc.message}
+        if exc.details:
+            payload["details"] = exc.details
     except Exception:
         log.exception("unhandled API error", extra={"method": method, "path": path})
         status, payload = 500, {"error": "internal error"}
@@ -202,6 +253,14 @@ def settings_from_env(env: dict[str, str]) -> Settings:
         if key in env:
             mapped[key] = env[key]
     return Settings.from_env(mapped)
+
+
+def _env_number(env: dict[str, str], name: str, default: float, low: float, high: float) -> float:
+    try:
+        value = float(env.get(name, default))
+    except (TypeError, ValueError):
+        return default
+    return value if low <= value <= high else default
 
 
 def _sec_user_agent(env: dict[str, str]) -> str:
@@ -235,6 +294,30 @@ def build_api_deps() -> ApiDeps:
         codedeploy_app=env.get("CODEDEPLOY_APP_NAME", ""),
         sfn=boto3.client("stepfunctions") if env.get("ANALYST_STATE_MACHINE_ARN") else None,
         analyst_state_machine_arn=env.get("ANALYST_STATE_MACHINE_ARN", ""),
+        # Admin panel: clients are created on first use (no cold-start cost).
+        agent_function_arn=env.get("AGENT_FUNCTION_ARN", ""),
+        agent_default_model_id=env.get("AGENT_DEFAULT_MODEL_ID", ""),
+        agent_effort=env.get("AGENT_DEFAULT_EFFORT", ""),
+        agent_timeout_seconds=int(_env_number(env, "AGENT_TIMEOUT_SECONDS", 300, 1, 900)),
+        budget_limit_usd=_env_number(env, "BUDGET_LIMIT_USD", 10.0, 0, 100_000),
+        max_analyses_per_day=int(_env_number(env, "MAX_ANALYSES_PER_DAY", 20, 0, 1000)),
+        max_analyses_per_company_per_day=int(
+            _env_number(env, "MAX_ANALYSES_PER_COMPANY_PER_DAY", 3, 0, 1000)
+        ),
+        bedrock_factory=lambda: _bedrock_client(env),
+        lambda_factory=lambda: boto3.client("lambda"),
+    )
+
+
+def _bedrock_client(env: dict[str, str]) -> Any:
+    import boto3
+    from botocore.config import Config
+
+    return boto3.client(
+        "bedrock-runtime",
+        region_name=env.get("BEDROCK_REGION") or env.get("AWS_REGION") or "us-east-1",
+        # A 16-token call: fail fast, well inside the 30 s HTTP API timeout.
+        config=Config(connect_timeout=5, read_timeout=20, retries={"max_attempts": 1}),
     )
 
 

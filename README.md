@@ -12,8 +12,9 @@ GitHub Actions with OIDC, and LangGraph / LangChain.
 
 > **Status:** Phase 1 (foundation), Phase 2 (ingestion), the dashboard (API + web),
 > automatic CD with CodeDeploy blue/green / canary and automatic rollback, and the
-> **Phase 4 AI analyst agent** (Step Functions + LangGraph + Claude Haiku 5.5 on Bedrock)
-> are implemented. Everything else is **planned**.
+> **Phase 4 AI analyst agent** (Step Functions + LangGraph on Bedrock, Amazon Nova Micro by
+> default) with its **admin panel** (`/admin`: runtime model / prompt / node config with
+> versions, audit log, rollback and dry runs) are implemented. Everything else is **planned**.
 
 ## Architecture
 
@@ -43,7 +44,7 @@ flowchart LR
         BUS["EventBridge bus<br/>FilingIngested"]
         SFN["Step Functions Standard<br/>analyst workflow"]
         AGT["Lambda: agent<br/>(container, LangGraph)"]
-        BR["Bedrock<br/>Claude Haiku 5.5"]
+        BR["Bedrock<br/>Nova Micro (default)<br/>+ 5 allowlisted models"]
         API["API Gateway + Lambda<br/>dashboard API"]
         SES["SES report<br/>(opt-in)"]
     end
@@ -65,6 +66,7 @@ flowchart LR
     ING -- "new 10-K / 10-Q" --> BUS
     BUS --> SFN
     API -- "POST /analyze (JWT)" --> SFN
+    API -- "admin: dry run (async)" --> AGT
     SFN -- "agent:live" --> AGT
     AGT --> BR
     AGT --> DDB
@@ -103,10 +105,11 @@ infra/
 src/financial_analyst/
   config.py             # SEC endpoints, User-Agent, defaults
   ingest/               # sec_client, filings, xbrl (normalization), store, scheduler, worker
-  api/                  # dashboard API: service (views, ratios, caches) + handler (routing)
+  api/                  # dashboard API: service (views, ratios, caches), admin (/admin/ai/*), handler (routing)
   deploy/hook.py        # CodeDeploy BeforeAllowTraffic smoke-test hook
   redact.py             # strips account ids / ARN prefixes / e-mails from user-facing text
-  agent/                # AI analyst: metrics, filing text, LangGraph/Bedrock graph, guardrails, handler
+  agent/                # AI analyst: metrics, filing text, LangGraph/Bedrock graph, guardrails, handler,
+                        #   catalog (model allowlist), graph_spec (topology), runtime_config (versioned config)
 scripts/
   resolve_ciks.py       # ticker -> CIK from SEC company_tickers.json (watchlist seed)
   inspect_ingestion.py  # read-only end-to-end check (DynamoDB / S3 / SQS)
@@ -115,7 +118,7 @@ scripts/
 tests/                  # pytest + moto, no network (fake Bedrock model for the agent)
 Dockerfile.agent        # agent Lambda container image (linux/arm64)
 requirements-agent.txt  # pinned agent runtime libraries (also installed for tests)
-web/                    # Next.js dashboard (Vercel); vercel.json = ignored build step
+web/                    # Next.js dashboard (Vercel, incl. the /admin panel); vercel.json = ignored build step
 .github/workflows/
   ci.yml                # PR / push checks with path filters, PR plan comment
   cd.yml                # push to main: checks -> agent image -> apply -> CodeDeploy -> smoke test
@@ -604,6 +607,13 @@ uses e-mail usernames and a 12+ character password policy. Users can opt in to T
 | `GET /companies/{ticker}/analyses` | public | `{"ticker", "latest", "analyses"}`: up to 10 completed AI analyses, newest filing first (memo, red flags with evidence and SEC links, `model_id`, `effort`, tokens, `estimated_cost_usd`, `generated_at`). Explicit field allow-list: no S3 keys or ARNs |
 | `GET /agent/runs` | public | `{"runs": [...]}`: the 20 most recent agent runs (`SUCCEEDED` / `FAILED` / `SKIPPED`): `run_id`, `ticker`, `form`, `accession`, `status`, `model_id`, `effort`, tokens, `estimated_cost_usd`, `started_at`, `completed_at`, redacted `error`, guardrail `reason` |
 | `POST /companies/{ticker}/analyze` `{"accession"?, "force"?, "effort"?}` | JWT | `202`: starts the analyst state machine and returns `{"execution_name", "status": "RUNNING", "ticker", "accession", "effort", "force"}`. Never the execution ARN (it contains the account id). Guardrails run inside the workflow |
+| `GET /admin/ai/config` | JWT + `admin` group | Active runtime config + `source`, built-in default, model catalog, bounds / limits, versions, audit log, month-to-date AI spend, recent runs with traces, graph JSON |
+| `PUT /admin/ai/config` `{"config", "expected_version"?, "note"?}` | JWT + `admin` group | Validates and saves a new version (snapshot + `CURRENT` + audit entry in one transaction); 400 with `details` on invalid fields, 409 on a concurrent save |
+| `POST /admin/ai/config/rollback` `{"version"}` | JWT + `admin` group | Restores version N as a new version |
+| `POST /admin/ai/test-model` `{"model_id", "effort"?}` | JWT + `admin` group | 16-token Converse call: `status` = `accessible` (+ `latency_ms`, tokens, cost) / `access_not_enabled` / `not_available_for_account` / `error` |
+| `POST /admin/ai/dry-run` `{"ticker", "config"?}` | JWT + `admin` group | `202 {"dry_run_id", "status": "RUNNING", "ticker"}`: async invoke of `agent:live` with the draft config |
+| `GET /admin/ai/dry-run/{dry_run_id}` | JWT + `admin` group | Dry-run status, result preview (memo, red flags), trace, tokens, cost |
+| `GET /admin/ai/runs/{run_id}` | JWT + `admin` group | One run of the 90-day log with its per-node trace |
 
 **Views.** As-reported rows are deduplicated per (period type, period end). The order of
 preference is the filing's own primary period, then the latest filing date, then the
@@ -654,6 +664,10 @@ POOL_ID=$(AWS_PROFILE=dev terraform -chdir=infra/envs/dev output -raw cognito_us
 aws cognito-idp admin-create-user --profile dev --region us-east-1 \
   --user-pool-id "$POOL_ID" --username "<your-email>" \
   --user-attributes Name=email,Value="<your-email>" Name=email_verified,Value=true
+# Admin panel (/admin): add the user to the Terraform-managed "admin" group, then sign
+# out and in again so the new ID token carries cognito:groups.
+aws cognito-idp admin-add-user-to-group --profile dev --region us-east-1 \
+  --user-pool-id "$POOL_ID" --username "<your-email>" --group-name admin
 ```
 
 ## Phase 4: AI Analyst Agent
@@ -684,9 +698,12 @@ flowchart LR
     BUS -- "rule: source ingest,<br/>detail.form 10-K / 10-Q" --> SFN
     WEB["Dashboard<br/>Analyze now (admin)"] -- "POST /companies/:ticker/analyze<br/>Cognito JWT" --> API["HTTP API + Lambda: api"]
     API -- "states:StartExecution" --> SFN
+    ADM["Dashboard /admin<br/>(Cognito admin group)"] -- "/admin/ai/*" --> API
+    API -- "dry run: async invoke agent:live" --> AG
 
     SFN -- "invoke agent:live" --> AG["Lambda: agent<br/>container image on ECR<br/>arm64, 1024 MB, 300 s"]
-    AG -- "Converse + tools<br/>adaptive thinking" --> BR["Amazon Bedrock<br/>us.anthropic.claude-haiku-5-5"]
+    AG -- "Converse + tools" --> BR["Amazon Bedrock<br/>us.amazon.nova-micro-v1:0 (default)<br/>or an allowlisted model"]
+    AG -- "GetItem CONFIG#AI / CURRENT<br/>(runtime config, per run)" --> DDB
     AG <-->|"rows, filing index,<br/>analyses, run log, counters"| DDB[("DynamoDB")]
     AG <-->|"filing HTML in,<br/>analysis JSON out"| S3[("S3")]
     AG -- "opt-in" --> SES["SES e-mail report"]
@@ -695,23 +712,33 @@ flowchart LR
 
 ### LangGraph state graph
 
+The topology lives in `agent/graph_spec.py`; `graph.py` builds the compiled graph from it
+and a unit test asserts that both match node for node and edge for edge (and that the
+Mermaid source equals LangGraph's `draw_mermaid()`). Dashed edges are conditional routes.
+
 ```mermaid
-flowchart LR
+flowchart TD
     START(("Start")) --> LC["load_context<br/>company, filing, rows"]
     LC --> CM["compute_metrics<br/>(pure Python)"]
-    CM --> FT["read_filing_text<br/>MD&A + Risk Factors"]
-    FT --> LLM["llm_analysis<br/>Claude tool loop"]
-    LLM -- "tool calls (max 4 rounds)" --> TOOLS["get_metrics<br/>get_period_comparison<br/>get_filing_section"]
+    CM -. "read_text" .-> FT["read_filing_text (optional)<br/>MD&A + Risk Factors"]
+    CM -. "skip_text" .-> LLM
+    FT --> LLM["llm_analysis<br/>Bedrock tool loop"]
+    LLM -- "tool calls (max_tool_iterations)" --> TOOLS["get_metrics<br/>get_period_comparison<br/>get_filing_section"]
     TOOLS -- "exact numbers / text" --> LLM
     LLM -- "draft" --> SO["structured_output<br/>AnalysisOutput (Pydantic)"]
-    SO --> RC["red_flag_check<br/>evidence grounding"]
-    RC --> PS["persist<br/>S3 + DynamoDB + EMF"]
+    SO -. "check" .-> RC["red_flag_check (optional)<br/>evidence grounding + skeptic review"]
+    SO -. "save" .-> PS
+    RC -. "save" .-> PS["persist<br/>S3 + DynamoDB + EMF"]
+    SO -. "dry_run" .-> DONE
+    RC -. "dry_run" .-> DONE
     PS --> DONE(("End"))
 ```
 
 `red_flag_check` runs **after** `structured_output` because it reconciles the model's
 structured red flags with the deterministic pre-screen (and downgrades the confidence when
-the narrative cites a number that cannot be matched).
+the narrative cites a number that cannot be matched). The two optional nodes can be turned
+off at runtime from the admin panel (the conditional edges route around them); dry runs end
+before `persist`, so nothing is stored.
 
 ### Why Step Functions **Standard** (not Express)
 
@@ -733,31 +760,109 @@ already stored, so it **never fails the run**. Logs: `/aws/vendedlogs/states/...
 `ERROR` without execution data (14 days). X-Ray tracing is on for the state machine and the
 Lambda (100,000 traces/month free).
 
-### Model: Claude Haiku 5.5 with adaptive thinking
+### Model choice: Amazon Nova Micro by default, upgrades from `/admin`
 
-* **Default `us.anthropic.claude-haiku-5-5`** (`BEDROCK_MODEL_ID`, Terraform
-  `agent_bedrock_model_id`). `anthropic.claude-haiku-5-5` supports only `INFERENCE_PROFILE`
-  throughput (no direct `ON_DEMAND`), so the **regional inference profile** is required.
-* **Price** (in-region, standard context): **$0.11 / 1M input, $0.55 / 1M output**
-  (`global.` profile: $0.10 / $0.50). Thinking tokens bill as output. Every call stays far
-  below the 200K long-context threshold: the filing sections are capped at 12,000 + 8,000
-  characters (~5K tokens) and a whole run at 60,000 tokens.
-* **Adaptive thinking + configurable effort.** For Claude 5.x models the agent sends
-  `additional_model_request_fields = {"thinking": {"type": "adaptive"}, "output_config":
-  {"effort": <effort>}}` and **no `temperature`** (Bedrock rejects it with thinking).
-  `ANALYST_EFFORT` (Terraform `analyst_effort`) is `low` (default), `medium` or `high`; an
-  invalid value fails the deploy-time healthcheck. `max_tokens` is 4,096 per call (thinking
-  + answer). Other models (Nova, Claude 4.x) keep `temperature = 0.1` and no thinking.
+* **Default `us.amazon.nova-micro-v1:0`** (Amazon Nova Micro through the regional `us.`
+  cross-region inference profile; `BEDROCK_MODEL_ID`, Terraform `agent_bedrock_model_id`).
+  It is the **cost-first** choice: **$0.035 / 1M input, $0.14 / 1M output**, i.e. about
+  **$0.0005–0.001 per analysis** (a typical run is ~15K input + ~2K output tokens; 100
+  analyses a month cost about $0.08). Amazon models need **no manual access form**, so a
+  fresh account works out of the box. The analysis stays grounded because the model never
+  does arithmetic: every number comes from the deterministic tools and is re-checked.
+* **Instant upgrade path through the admin panel.** The default model (and a per-node
+  override) can be switched at runtime to any of the six **allowlisted** models below,
+  without a deploy. **Claude models require the one-time Anthropic use-case form** in the
+  Bedrock console of the account; *Test model* in `/admin` shows whether a model is
+  accessible before you save it.
+
+| Model (inference profile) | $ / 1M in | $ / 1M out | ≈ per analysis | Effort | Access |
+|---|---|---|---|---|---|
+| Amazon Nova Micro `us.amazon.nova-micro-v1:0` (**default**) | 0.035 | 0.14 | $0.0008 | – | out of the box |
+| Amazon Nova Lite `us.amazon.nova-lite-v1:0` | 0.06 | 0.24 | $0.0014 | – | out of the box |
+| Amazon Nova Pro `us.amazon.nova-pro-v1:0` | 0.80 | 3.20 | $0.018 | – | out of the box |
+| Claude Haiku 4.5 `us.anthropic.claude-haiku-4-5-20251001-v1:0` | 1.00 | 5.00 | $0.025 | – | use-case form |
+| Claude Haiku 5.5 `us.anthropic.claude-haiku-5-5` | 0.11 | 0.55 | $0.0028 | low / medium / high | use-case form |
+| Claude Sonnet 5.5 `us.anthropic.claude-sonnet-5-5` | 3.30 | 16.50 | $0.083 | low / medium / high | use-case form |
+
+Prices are Bedrock on-demand (`agent/catalog.py` is the single source of truth for ids,
+prices and capabilities; Claude Opus is excluded for budget). Nova Pro, Haiku 4.5 and
+Sonnet 5.5 show a **budget warning** in the admin panel; the daily caps stay enforced
+whatever the model. Some accounts get `AccessDeniedException` "not available for this
+account" (`agreementAvailability: NOT_AVAILABLE`) for the Claude 5.x models: that is an
+account-level Bedrock restriction, reported by *Test model* as **Not available for this
+account** (distinct from a missing use-case form), and the panel blocks saving a config
+that uses such a model.
+* **Scoped IAM, no wildcards.** The agent role (`bedrock:InvokeModel`,
+  `InvokeModelWithResponseStream`) and the API role (`bedrock:InvokeModel`, for *Test
+  model*) allow exactly the six inference-profile ARNs and their six foundation-model ARNs
+  (`tests/test_admin_infra.py` checks the Terraform lists against `catalog.MODEL_IDS`).
+  `ALLOWED_MODEL_IDS` can only narrow the allowlist, never extend it.
+* **Adaptive thinking + configurable effort (Claude 5.x only).** For Haiku 5.5 / Sonnet 5.5
+  the agent sends `additional_model_request_fields = {"thinking": {"type": "adaptive"},
+  "output_config": {"effort": <effort>}}` and **no `temperature`** (Bedrock rejects it with
+  thinking). The effort (`ANALYST_EFFORT`, Terraform `analyst_effort`, or the runtime
+  config) is `low` (default), `medium` or `high`. Nova and Haiku 4.5 keep `temperature =
+  0.1` and no thinking; the admin panel hides the effort selector for them.
 * **Per-run overrides** for testing and comparisons: the Step Functions / handler input
-  (and `POST /analyze` for `effort`) accepts `effort` and `model_id`. `model_id` must be the
-  configured model or one of `agent_extra_allowed_bedrock_models` (`ALLOWED_MODEL_IDS`),
-  exactly the models the execution role may invoke; unknown values are rejected before a
-  daily slot is reserved.
+  (and `POST /analyze` for `effort`) accepts `effort` and an allowlisted `model_id`;
+  unknown values are rejected before a daily slot is reserved.
 * **Structured output with thinking.** With thinking on, Bedrock allows only
   `tool_choice = auto`, so `structured_output` accepts the returned tool call, or JSON text,
   and falls back to one plain JSON request.
 * Every record (S3, DynamoDB, API, run log) carries `model_id`, `effort`, `input_tokens`,
-  `output_tokens`, `estimated_cost_usd` and `generated_at`.
+  `output_tokens`, `estimated_cost_usd`, `config_version` and `generated_at`; the run log
+  also keeps a per-node `trace` (status, duration, tokens, cost, tool calls).
+
+### Admin panel (`/admin`)
+
+A dashboard page for members of the Cognito **`admin`** group (the *Admin* link only shows
+for them; every `/admin/ai/*` route checks the JWT authorizer **and** `cognito:groups`, 403
+otherwise). Code: `web/components/AdminPanel.tsx`, `web/components/LangGraphViewer.tsx`,
+`src/financial_analyst/api/admin.py`.
+
+* **Model & budget.** The six allowlisted models with price per 1M tokens and estimated
+  cost per analysis; the effort selector (Claude 5.x only); a budget warning for the
+  pricier models; the **month-to-date AI spend** measured from the stored token counts of
+  every run (dry runs included) against the $10 budget, and the measured cost of recent
+  runs. *Test model* sends a 16-token Converse call and shows `Accessible · N ms`, `Access
+  not enabled — Bedrock use-case form required` or `Not available for this account`.
+* **LangGraph explorer & config editor.** The graph JSON (`GET /admin/ai/config`) rendered
+  as a clickable SVG: nodes, plain and conditional edges and the tool loop. A **run trace**
+  selector paints the executed path of a recent run (executed / skipped / error) with
+  per-node duration, tokens, cost and tool calls. The **node inspector** toggles the
+  optional nodes (`read_filing_text`, `red_flag_check`), edits the system prompt of each
+  LLM node (character counter, reset to default) and sets a per-node model / effort
+  override; the global caps (`max_tool_iterations`, `max_output_tokens`,
+  `max_total_tokens`) have hard server-side bounds.
+* **Diff, save and dry run.** A field-level diff of the draft against the active version,
+  a change note and *Save new version* (optimistic concurrency: `expected_version`, 409 on
+  a concurrent save). *Dry run on company* sends the **draft** to the agent asynchronously
+  (`POST /admin/ai/dry-run`, 202; the panel polls `GET /admin/ai/dry-run/{id}`), then shows
+  the summary, red flags, tokens and cost and highlights the dry-run trace on the graph.
+  Dry runs persist nothing (no analysis, no e-mail), but they spend real tokens and use a
+  daily guardrail slot.
+* **Versions & audit log.** Every save is an immutable version (`CONFIG#AI` /
+  `VERSION#000001`, ...) written in **one** `TransactWriteItems` with the new `CURRENT` and
+  an audit entry (`AUDIT#AI_CONFIG`: who, when, version, action, old → new per field).
+  **One-click rollback** restores version N as a new version V+1, so history stays
+  append-only.
+
+### Runtime config vs GitOps (deliberate split)
+
+| Live-editable in `/admin` (DynamoDB, versioned) | Only through Git → CI → CodeDeploy canary |
+|---|---|
+| Default model + effort (allowlisted only), per-node model / effort overrides | Graph topology: nodes, edges, routing functions (`graph_spec.py`) |
+| System prompts of the three LLM nodes (≤ 4,000 characters each) | Tool implementations, schemas, grounding checks |
+| On / off for the two optional nodes | The model allowlist itself and its IAM scope (`catalog.py` + Terraform) |
+| Caps within hard bounds (1–6 tool rounds, 512–6,144 output tokens, 8,000–60,000 total) | Guardrails (daily caps, dedupe), IAM, infrastructure |
+
+Prompts and knobs change often and are cheap to roll back, so they get a versioned,
+audited, diffable runtime store with dry runs. Code and topology changes keep the full
+review path: pull request, CI (ruff, pytest, Trivy, `terraform plan`), and the CodeDeploy
+pre-traffic healthcheck. The browser never edits code, and no GitHub write token exists
+anywhere in the stack. The agent reads `CONFIG#AI / CURRENT` once per run (a missing or
+invalid item falls back to the built-in version 0 = the Terraform defaults), and each run
+records the `config_version` it used.
 
 ### Deterministic metrics: no LLM arithmetic
 
@@ -779,11 +884,12 @@ Risk Factors (Item 1A) from the stored primary HTML, skipping the table of conte
 |---|---|---|
 | De-duplication: an analysis of the same `(company, accession)` is skipped unless `force` | `guardrails.py` | on |
 | Daily caps: global and per company, both counters in **one** conditional `TransactWriteItems` (concurrent runs cannot exceed them; a skip consumes nothing) | DynamoDB `GUARDRAIL#DAILY#<day>` (7-day TTL) | 20 / day, 3 / company / day |
-| Token cap per call / per run (input + output, counted from every response) | `settings.py` | 4,096 / 60,000 |
-| Tool-iteration cap (then "tool budget exhausted") | `graph.py` | 4 rounds |
+| Token cap per call / per run (input + output, counted from every response) | `runtime_config.py` (editable within hard bounds) | 2,048 / 40,000 |
+| Tool-iteration cap (then "tool budget exhausted") | `graph.py` (editable, 1–6) | 4 rounds |
 | Automatic trigger only for **new** (first-time `INGESTED`), **recent** (filed ≤ 30 days ago) 10-K / 10-Q: backfills and re-ingests never start analyses | `ingest/worker.py` | `event_max_filing_age_days = 30` |
-| Only the configured model(s) are invocable | IAM `bedrock:InvokeModel*` on the inference profile + its foundation model | `us.anthropic.claude-haiku-5-5` |
+| Only the six allowlisted models are invocable | `catalog.py` validation + IAM `bedrock:InvokeModel*` on exactly 6 inference profiles + 6 foundation models | default `us.amazon.nova-micro-v1:0` |
 | Admin-only on-demand trigger | API Gateway JWT authorizer + handler check | Cognito admin users |
+| Admin panel writes (config, rollback, dry runs) | JWT authorizer + `cognito:groups` contains `admin` (403 otherwise), strict server-side validation | Cognito `admin` group |
 
 The ingest Lambda emits `FilingIngested` **best effort**: an unset `EVENT_BUS_NAME` or an
 EventBridge error is logged and never fails the ingestion (`events:PutEvents` on the
@@ -864,6 +970,14 @@ aws stepfunctions start-execution --profile dev --region us-east-1 --state-machi
   the analyst state machine only).
 * **Existing roles:** `ingest` gains `events:PutEvents` on the project bus; `api` gains
   `states:StartExecution` on the analyst state machine.
+* **Admin panel (this PR):** the agent role may also `PutItem` the `DRY_RUN` partition
+  (dry-run results; it only reads `CONFIG#AI`) and its Bedrock scope is exactly the six
+  allowlisted models. The `api` role gains `PutItem` on `CONFIG#AI`, `AUDIT#AI_CONFIG` and
+  `DRY_RUN` (leading-key condition), `bedrock:InvokeModel` on the same 6 + 6 ARNs (*Test
+  model*) and `lambda:InvokeFunction` on `agent:live` only (`AGENT_FUNCTION_ARN`, async dry
+  runs). A Cognito group `admin` is created (`aws_cognito_user_group`); `ci-read` gains
+  `cognito-idp:GetGroup` to refresh it (apply `github-oidc-roles` locally first). The HTTP
+  API CORS configuration allows `PUT` for the config save.
 * **`ci-deploy-services`** gains `SfnLogDelivery` (`logs:CreateLogDelivery`,
   `Get/Update/Delete/ListLogDeliveries`, `logs:PutResourcePolicy` on `*`: no resource types
   exist for these actions) so the deploy role can create a state machine with CloudWatch
@@ -891,14 +1005,18 @@ aws stepfunctions start-execution --profile dev --region us-east-1 --state-machi
   ($0.01 each) are cached for 24 h, so they add up to about $0.30/month at most.
 * See [Multi-provider cost guardrails](#multi-provider-cost-guardrails) for the monthly
   table across AWS, GitHub Actions and Vercel.
-* Agent (Phase 4): the only real variable cost is **Bedrock tokens**. A typical Claude
-  Haiku 5.5 run at `low` effort is about 15–30K input and 2–5K output tokens (thinking
-  included), i.e. **about $0.003–0.006**; 20–100 runs a month cost **$0.06–0.60**. Step
+* Agent (Phase 4): the only real variable cost is **Bedrock tokens**. A typical run is
+  about 15K input and 2K output tokens: **about $0.0005–0.001 on Nova Micro** (the
+  default), so 20–100 runs a month cost **under $0.10**. Switching to a pricier model in
+  `/admin` scales this per the table in [Model choice](#model-choice-amazon-nova-micro-by-default-upgrades-from-admin)
+  (e.g. Sonnet 5.5 ≈ $0.08 per analysis); the admin panel shows the measured month-to-date
+  spend. Step
   Functions Standard (~5 transitions per run, 4,000 free a month), EventBridge custom events
   ($1 per million), X-Ray (100,000 traces free), SES ($0.10 per 1,000 e-mails) and the agent
   Lambda (a few thousand GB-seconds of the 400,000 free) are effectively $0. Worst case
-  with the guardrails maxed out every day (20 runs/day ≈ 600 runs/month at ~$0.01) is about
-  $6, and the 60K-token cap bounds a single run at about $0.03; the $10 budget alerts first.
+  with the guardrails maxed out every day (20 runs/day ≈ 600 runs/month) is about $0.50 on
+  Nova Micro; on the priciest allowlisted model (Sonnet 5.5) the hard 60K-token bound keeps a
+  single run well under $1, and the $10 budget alerts first.
   ECR storage for at most 5 tagged images is a few cents. The 5 EMF custom metrics are free
   inside the 10 free custom metrics (otherwise $0.30 each).
 
@@ -1301,7 +1419,7 @@ AWS_PROFILE=dev terraform plan -out=tfplan && AWS_PROFILE=dev terraform apply tf
 | DynamoDB on-demand + PITR, S3 (a few hundred MB), CloudWatch Logs (14 days) | about $0.05–0.30 |
 | CloudWatch alarms (6) | $0 (10 free) |
 | ECR (≤ 5 tagged images, untagged expire after 1 day; basic scan free) | about $0.02–0.05 |
-| Agent: Bedrock tokens (Claude Haiku 5.5, 20–100 runs) | about $0.06–0.60 |
+| Agent: Bedrock tokens (Amazon Nova Micro default, 20–100 runs) | about $0.02–0.10 |
 | Agent: Step Functions Standard (≤ 4,000 transitions), EventBridge, X-Ray, SES | $0 (free tier) |
 | Agent: 5 EMF custom metrics | $0 inside the 10 free custom metrics (else $1.50) |
 | Cost Explorer API (cached 24 h) | at most about $0.30 |

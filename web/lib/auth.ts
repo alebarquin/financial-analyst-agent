@@ -265,6 +265,30 @@ function clearSession(): void {
 /** Fired on window whenever the stored session changes. */
 export const SESSION_EVENT = "edgar-pulse:session";
 
+function idTokenClaims(idToken: string): Record<string, unknown> | null {
+  try {
+    const part = idToken.split(".")[1];
+    if (!part) return null;
+    const padded = part.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(part.length / 4) * 4, "=");
+    const claims = JSON.parse(atob(padded)) as unknown;
+    return claims && typeof claims === "object" ? (claims as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Cognito groups of the signed-in user (the ID token's `cognito:groups` claim).
+ * UI hint only: the API verifies the signed token on every /admin route.
+ */
+export function groupsFromIdToken(idToken: string | null | undefined): string[] {
+  if (!idToken) return [];
+  const raw = idTokenClaims(idToken)?.["cognito:groups"];
+  return Array.isArray(raw) ? raw.map(String) : [];
+}
+
+export const ADMIN_GROUP = "admin";
+
 function emailFromIdToken(idToken: string): string | null {
   try {
     const part = idToken.split(".")[1];

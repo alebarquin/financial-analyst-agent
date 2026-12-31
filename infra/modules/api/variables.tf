@@ -183,3 +183,59 @@ variable "analyst_state_machine_arn" {
   type        = string
   default     = ""
 }
+
+###############################################################################
+# Admin panel (/admin/ai/*)
+###############################################################################
+variable "enable_admin_dry_runs" {
+  description = "Grant lambda:InvokeFunction on agent_alias_arn and set AGENT_FUNCTION_ARN (POST /admin/ai/dry-run). A plain bool because the ARN is unknown at plan time."
+  type        = bool
+  default     = false
+}
+
+variable "agent_alias_arn" {
+  description = "ARN of the agent Lambda's live alias (dry runs are invoked asynchronously on it). Never returned to clients."
+  type        = string
+  default     = ""
+}
+
+variable "agent_default_model_id" {
+  description = "The agent's default model (config version 0 shown before the first save)."
+  type        = string
+  default     = "us.amazon.nova-micro-v1:0"
+}
+
+variable "agent_default_effort" {
+  description = "The agent's default adaptive-thinking effort (low, medium or high)."
+  type        = string
+  default     = "low"
+
+  validation {
+    condition     = contains(["low", "medium", "high"], var.agent_default_effort)
+    error_message = "agent_default_effort must be low, medium or high."
+  }
+}
+
+variable "agent_timeout_seconds" {
+  description = "Agent Lambda timeout: a dry run still RUNNING after it (+60 s) is reported as failed."
+  type        = number
+  default     = 300
+}
+
+variable "budget_limit_usd" {
+  description = "Monthly budget shown next to the month-to-date AI spend in the admin panel."
+  type        = number
+  default     = 10
+}
+
+variable "max_analyses_per_day" {
+  description = "Agent guardrail shown in the admin panel (keep equal to the agent module)."
+  type        = number
+  default     = 20
+}
+
+variable "max_analyses_per_company_per_day" {
+  description = "Agent guardrail shown in the admin panel (keep equal to the agent module)."
+  type        = number
+  default     = 3
+}

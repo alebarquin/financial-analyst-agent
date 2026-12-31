@@ -58,24 +58,20 @@ variable "alerts_topic_arn" {
 # Model
 ###############################################################################
 variable "bedrock_model_id" {
-  description = "Bedrock model or inference profile id. Claude Haiku 5.5 only supports INFERENCE_PROFILE throughput, so use the regional profile us.anthropic.claude-haiku-5-5."
+  description = "Default Bedrock inference profile of the agent (BEDROCK_MODEL_ID, runtime config version 0). Must be one of the allowlisted models (local.bedrock_allowed_models, mirrors src/financial_analyst/agent/catalog.py). Default: Amazon Nova Micro, the cost-first choice that needs no Bedrock use-case form."
   type        = string
-  default     = "us.anthropic.claude-haiku-5-5"
+  default     = "us.amazon.nova-micro-v1:0"
 
   validation {
-    condition     = can(regex("^[a-z0-9.:-]{3,100}$", var.bedrock_model_id))
-    error_message = "bedrock_model_id must be a Bedrock model or inference profile id."
-  }
-}
-
-variable "extra_allowed_bedrock_models" {
-  description = "Additional model / inference profile ids a run may select (per-run model_id override, for comparisons). The execution role may invoke exactly these plus bedrock_model_id."
-  type        = list(string)
-  default     = []
-
-  validation {
-    condition     = alltrue([for m in var.extra_allowed_bedrock_models : can(regex("^[a-z0-9.:-]{3,100}$", m))])
-    error_message = "extra_allowed_bedrock_models must contain Bedrock model or inference profile ids."
+    condition = contains([
+      "us.amazon.nova-micro-v1:0",
+      "us.amazon.nova-lite-v1:0",
+      "us.amazon.nova-pro-v1:0",
+      "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+      "us.anthropic.claude-haiku-5-5",
+      "us.anthropic.claude-sonnet-5-5",
+    ], var.bedrock_model_id)
+    error_message = "bedrock_model_id must be one of the six allowlisted inference profiles (see catalog.py)."
   }
 }
 

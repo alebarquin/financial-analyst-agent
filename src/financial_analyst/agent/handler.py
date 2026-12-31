@@ -10,12 +10,21 @@ Actions (``event["action"]``):
                       check step already reserved the slot).
 * ``send_report``     e-mail a stored analysis (opt-in, SES).
 * ``record_failure``  Step Functions catch path: record a failed run once.
+* ``dry_run``         admin panel (async invoke from the API): run the graph with a
+                      validated ``draft_config``, skip ``persist`` and the e-mail,
+                      still reserve a daily guardrail slot, and write the result
+                      to ``DRY_RUN`` / ``<dry_run_id>``. Never raises for expected
+                      failures (an async error would page the error alarm).
+* ``get_graph``       graph JSON (nodes, edges, Mermaid) of the compiled graph.
+
+Every run loads the active runtime config (``runtime_config.py``) from
+DynamoDB, falling back to the env default (Amazon Nova Micro).
 
 Step Functions passes the execution state as ``event["request"]`` (with the
 results of earlier steps under ``check`` / ``analysis``); ``flatten_event``
 merges it, so direct invocations and the state machine share one event shape.
 Optional per-run overrides: ``effort`` (low / medium / high) and ``model_id``
-(the configured model or one of ``ALLOWED_MODEL_IDS``).
+(an allowlisted model, ``catalog.py``); they apply on top of the runtime config.
 
 Every log line is JSON and redacted; responses never contain table or bucket
 names, account ids or e-mail addresses.
@@ -26,7 +35,7 @@ from __future__ import annotations
 import json
 import re
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any
@@ -34,22 +43,32 @@ from typing import Any
 from botocore.exceptions import ClientError
 
 from financial_analyst import __version__
-from financial_analyst.agent import email_report
+from financial_analyst.agent import email_report, graph_spec
 from financial_analyst.agent.graph import (
     NODES,
     AgentDeps,
     RunTracker,
     build_graph,
     build_llm,
+    describe_compiled,
+    export_graph_structure,
     run_analysis,
 )
-from financial_analyst.agent.guardrails import check_guardrails
+from financial_analyst.agent.guardrails import check_guardrails, reserve_slot
 from financial_analyst.agent.repository import (
     AGENT_RUNS_PK,
     RUN_TTL_DAYS,
     AgentRepository,
     TargetNotFoundError,
     to_dynamo,
+)
+from financial_analyst.agent.runtime_config import (
+    DRY_RUN_PK,
+    DRY_RUN_TTL_SECONDS,
+    ConfigValidationError,
+    RuntimeAIConfig,
+    load_active_config,
+    parse_config,
 )
 from financial_analyst.agent.settings import AgentSettings
 from financial_analyst.agent.telemetry import emit_metrics, log_event
@@ -61,6 +80,7 @@ ACCESSION_RE = re.compile(r"^\d{10}-\d{2}-\d{6}$")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{1,80}$")
 STARTED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 ANALYSIS_KEY_RE = re.compile(r"^analyses/cik=\d{10}/accession=\d{10}-\d{2}-\d{6}/[0-9TZ]+\.json$")
+DRY_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 ERROR_MAX_CHARS = 500
 
 
@@ -141,15 +161,41 @@ def flatten_event(event: dict[str, Any]) -> dict[str, Any]:
     return merged
 
 
-def _run_settings(settings: AgentSettings, event: dict[str, Any]) -> AgentSettings:
+def _overrides(settings: AgentSettings, event: dict[str, Any]) -> dict[str, Any]:
+    """Explicitly requested per-run overrides (validated), ``None`` when not requested.
+
+    Only explicit values travel through Step Functions: otherwise the env
+    default would silently override the runtime config of the admin panel.
+    """
     try:
-        return settings.for_run(model_id=event.get("model_id"), effort=event.get("effort"))
+        settings.for_run(model_id=event.get("model_id"), effort=event.get("effort"))
     except ValueError as exc:
         raise BadRequestError(str(exc)) from exc
+    model_id, effort = event.get("model_id"), event.get("effort")
+    return {
+        "model_id": str(model_id).strip() if model_id not in (None, "") else None,
+        "effort": str(effort).strip().lower() if effort not in (None, "") else None,
+    }
 
 
-def _overrides(settings: AgentSettings) -> dict[str, Any]:
-    return {"model_id": settings.model_id, "effort": settings.effort}
+def _active_config(rt: Runtime) -> RuntimeAIConfig:
+    """CURRENT runtime config from DynamoDB, else the env default (version 0)."""
+    settings = rt.deps.settings
+    config, source = load_active_config(
+        rt.deps.repo.table,
+        settings.builtin_config(),
+        log=lambda message, **fields: log_event(message, level="WARNING", **fields),
+    )
+    log_event("runtime config loaded", source=source, config_version=config.version)
+    return config
+
+
+def _tracker(config: RuntimeAIConfig) -> RunTracker:
+    return RunTracker(
+        model_id=config.node_model(graph_spec.LLM_ANALYSIS),
+        effort=config.node_effort(graph_spec.LLM_ANALYSIS),
+        config_version=config.version,
+    )
 
 
 def is_transient(exc: BaseException) -> bool:
@@ -232,8 +278,9 @@ def healthcheck(env: dict[str, str] | None = None) -> dict[str, Any]:
     try:
         deps = AgentDeps(repo=None, settings=settings, llm_factory=lambda _s: None)  # type: ignore[arg-type]
         app = build_graph(deps, RunTracker(model_id=settings.model_id))
-        nodes = [n for n in app.get_graph().nodes if not n.startswith("__")]
-        if tuple(nodes) != NODES:
+        compiled = describe_compiled(app)
+        nodes = compiled["nodes"]
+        if tuple(nodes) != NODES or compiled["edges"] != graph_spec.edges():
             problems.append("unexpected graph topology")
     except Exception as exc:  # report, never raise: the hook reads the status
         nodes = []
@@ -274,8 +321,8 @@ def _guardrail_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
     ticker, accession = _ticker(event), _accession(event)
     run_id, started_at, force = _run_id(event), _started_at(event, now), _flag(event.get("force"))
     # Validate overrides before reserving a slot; they travel with the result.
-    settings = _run_settings(rt.deps.settings, event)
-    base = {"run_id": run_id, "started_at": started_at, "force": force, **_overrides(settings)}
+    overrides = _overrides(rt.deps.settings, event)
+    base = {"run_id": run_id, "started_at": started_at, "force": force, **overrides}
     try:
         target = _resolve(rt.deps.repo, ticker, accession)
     except TargetNotFoundError as exc:
@@ -323,12 +370,9 @@ def _run_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
         ticker, accession = check["ticker"], check["accession"]
         run_id, started_at, force = check["run_id"], check["started_at"], check["force"]
 
-    settings = _run_settings(rt.deps.settings, event)
-    deps = replace(rt.deps, settings=settings) if settings is not rt.deps.settings else rt.deps
-    tracker = RunTracker(
-        model_id=settings.model_id,
-        effort=settings.effort if settings.adaptive_thinking else None,
-    )
+    overrides = _overrides(rt.deps.settings, event)
+    config = _active_config(rt).with_run_overrides(overrides["model_id"], overrides["effort"])
+    tracker = _tracker(config)
     log_event(
         "analysis started",
         run_id=run_id,
@@ -336,16 +380,18 @@ def _run_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
         accession=accession,
         model_id=tracker.model_id,
         effort=tracker.effort,
+        config_version=config.version,
     )
     try:
         final = run_analysis(
-            deps,
+            rt.deps,
             tracker,
             ticker=ticker,
             accession=accession,
             force=force,
             run_id=run_id,
             started_at=started_at,
+            config=config,
         )
     except Exception as exc:
         error = _error_text(f"{type(exc).__name__}: {exc}")
@@ -391,7 +437,7 @@ def _record_failure(
     extra: dict[str, Any] | None = None,
 ) -> bool:
     """Write the FAILED run item once (idempotent) and emit the failure metric."""
-    usage = tracker.summary() if tracker else {}
+    usage = {**tracker.summary(), "trace": tracker.trace_view()} if tracker else {}
     details = {k: v for k, v in (extra or {}).items() if v not in (None, "")}
     item = {
         "PK": AGENT_RUNS_PK,
@@ -470,11 +516,172 @@ def _report_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
     return {**base, **outcome}
 
 
+# ---------------------------------------------------------------------------
+# Dry run (admin panel)
+# ---------------------------------------------------------------------------
+def _put_dry_run(rt: Runtime, dry_run_id: str, now: datetime, attrs: dict[str, Any]) -> None:
+    try:
+        rt.deps.repo.table.put_item(
+            Item={
+                **to_dynamo(attrs),
+                "PK": DRY_RUN_PK,
+                "SK": dry_run_id,
+                "type": "DRY_RUN",
+                "dry_run_id": dry_run_id,
+                "expires_at": int(now.timestamp()) + DRY_RUN_TTL_SECONDS,
+            }
+        )
+    except ClientError as exc:
+        log_event("dry run write failed", level="WARNING", dry_run_id=dry_run_id, error=str(exc))
+
+
+def _dry_run_result(final: dict[str, Any]) -> dict[str, Any]:
+    company, filing = final.get("company") or {}, final.get("filing") or {}
+    analysis = final.get("analysis")
+    return {
+        "ticker": company.get("ticker"),
+        "company_name": company.get("name"),
+        "accession": filing.get("accession"),
+        "form": filing.get("form"),
+        "filing_date": filing.get("filing_date"),
+        "filing_url": filing.get("filing_url"),
+        "analysis": analysis.model_dump(mode="json") if analysis is not None else None,
+        "evidence_checks": final.get("evidence_checks") or [],
+        "unverified_numbers": final.get("unverified_numbers") or [],
+    }
+
+
+def _dry_run_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
+    """Graph run with a draft config: nothing persisted, no e-mail, guardrails enforced."""
+    now = _now()
+    dry_run_id = event.get("dry_run_id") or uuid.uuid4().hex
+    if not isinstance(dry_run_id, str) or not DRY_RUN_ID_RE.match(dry_run_id):
+        raise BadRequestError("dry_run_id must be 8-64 characters (A-Z, a-z, 0-9, _ -)")
+    started_at = _iso(now)
+    base: dict[str, Any] = {
+        "dry_run_id": dry_run_id,
+        "started_at": started_at,
+        "actor": str(event.get("actor") or "")[:128] or None,
+        "ticker": event.get("ticker") if isinstance(event.get("ticker"), str) else None,
+    }
+
+    def finish(status: str, **fields: Any) -> dict[str, Any]:
+        out = {**base, "status": status, "finished_at": _iso(_now()), **fields}
+        _put_dry_run(rt, dry_run_id, now, out)
+        log_event(
+            "dry run finished",
+            dry_run_id=dry_run_id,
+            status=status,
+            ticker=out.get("ticker"),
+            error=out.get("error"),
+            estimated_cost_usd=out.get("estimated_cost_usd"),
+        )
+        return out
+
+    try:
+        ticker = _ticker(event)
+        config = parse_config(event.get("draft_config") or {})
+    except (BadRequestError, ConfigValidationError) as exc:
+        return finish("FAILED", error=_error_text(exc), reason="invalid_request")
+    try:
+        target = _resolve(rt.deps.repo, ticker, None)
+    except TargetNotFoundError as exc:
+        return finish("FAILED", error=_error_text(exc), reason="not_found")
+    base["ticker"] = target["ticker"]
+    decision = reserve_slot(rt.deps.repo, str(target["ticker"]), now, rt.deps.settings.limits)
+    if not decision.proceed:
+        return finish("FAILED", error=decision.detail, reason=decision.reason)
+
+    tracker = _tracker(config)
+    run_id = f"dry-{dry_run_id}"
+    log_event(
+        "dry run started", dry_run_id=dry_run_id, ticker=target["ticker"], **tracker.summary()
+    )
+    final: dict[str, Any] | None = None
+    error: str | None = None
+    try:
+        final = dict(
+            run_analysis(
+                rt.deps,
+                tracker,
+                ticker=str(target["ticker"]),
+                accession=target["accession"],
+                force=True,
+                run_id=run_id,
+                started_at=started_at,
+                config=config,
+                dry_run=True,
+            )
+        )
+    except Exception as exc:  # reported in the DRY_RUN item, never raised (async invoke)
+        error = _error_text(f"{type(exc).__name__}: {exc}")
+    usage = tracker.summary()
+    trace = tracker.trace_view()
+    # The run log keeps dry runs too (status DRY_RUN*): they spend real tokens and
+    # count in the month-to-date AI spend of the admin panel.
+    _record_run(
+        rt,
+        started_at,
+        run_id,
+        {
+            "status": "DRY_RUN" if error is None else "DRY_RUN_FAILED",
+            "dry_run": True,
+            "dry_run_id": dry_run_id,
+            "ticker": target["ticker"],
+            "accession": target["accession"],
+            "form": target.get("form"),
+            "finished_at": _iso(_now()),
+            "error": error,
+            **usage,
+            "trace": trace,
+        },
+    )
+    emit_metrics(
+        rt.deps.settings.metric_namespace,
+        {
+            "InputTokens": usage["input_tokens"],
+            "OutputTokens": usage["output_tokens"],
+            "EstimatedCostUsd": usage["estimated_cost_usd"],
+        },
+        ticker=target["ticker"],
+        run_id=run_id,
+        dry_run=True,
+    )
+    common = {
+        "trace": trace,
+        "tokens": {
+            "input": usage["input_tokens"],
+            "output": usage["output_tokens"],
+            "total": usage["input_tokens"] + usage["output_tokens"],
+        },
+        "estimated_cost_usd": usage["estimated_cost_usd"],
+        "model_id": usage["model_id"],
+        "effort": usage["effort"],
+        "llm_calls": usage["llm_calls"],
+    }
+    if error is not None or final is None:
+        return finish("FAILED", error=error, reason="run_failed", **common)
+    return finish("COMPLETED", result=_dry_run_result(final), **common)
+
+
+def get_graph() -> dict[str, Any]:
+    """Graph JSON from graph_spec, checked against the compiled graph (no AWS)."""
+    settings = AgentSettings.from_env()
+    deps = AgentDeps(repo=None, settings=settings, llm_factory=lambda _s: None)  # type: ignore[arg-type]
+    compiled = describe_compiled(build_graph(deps, RunTracker(model_id=settings.model_id)))
+    structure = export_graph_structure()
+    structure["matches_compiled_graph"] = (
+        compiled["edges"] == structure["edges"] and compiled["mermaid"] == structure["mermaid"]
+    )
+    return structure
+
+
 ACTIONS = {
     "check_guardrails": _guardrail_step,
     "run_analysis": _run_step,
     "send_report": _report_step,
     "record_failure": _failure_step,
+    "dry_run": _dry_run_step,
 }
 
 
@@ -487,7 +694,11 @@ def handler(event: Any, context: Any = None) -> dict[str, Any]:
         result = healthcheck()
         log_event("healthcheck", status=result["status"], problems=result["problems"])
         return result
+    if action == "get_graph":
+        return get_graph()
     step = ACTIONS.get(action)  # type: ignore[arg-type]
     if step is None:
-        raise BadRequestError(f"unknown action; expected one of healthcheck, {', '.join(ACTIONS)}")
+        raise BadRequestError(
+            f"unknown action; expected one of healthcheck, get_graph, {', '.join(ACTIONS)}"
+        )
     return step(build_runtime(), event)

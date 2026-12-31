@@ -45,3 +45,23 @@ output "email_identity_created" {
   description = "Whether an SES identity exists for the report e-mail (confirm its verification e-mail)."
   value       = local.email_enabled
 }
+
+output "bedrock_model_id" {
+  description = "Default model of the agent (runtime config version 0)."
+  value       = var.bedrock_model_id
+}
+
+output "analyst_effort" {
+  description = "Default adaptive-thinking effort of the agent."
+  value       = var.analyst_effort
+}
+
+output "timeout_seconds" {
+  description = "Agent Lambda timeout (the API marks a dry run failed after it plus a margin)."
+  value       = var.timeout
+}
+
+output "bedrock_allowed_models" {
+  description = "The six allowlisted inference profiles the agent may invoke."
+  value       = local.bedrock_allowed_models
+}

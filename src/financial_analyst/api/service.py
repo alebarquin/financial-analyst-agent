@@ -118,12 +118,13 @@ _ACCOUNT_ID_RE = re.compile(r"(?<!\d)\d{12}(?!\d)")
 
 
 class ApiError(Exception):
-    """An expected client-facing error (message is safe to return)."""
+    """An expected client-facing error (message and details are safe to return)."""
 
-    def __init__(self, status: int, message: str) -> None:
+    def __init__(self, status: int, message: str, details: list[str] | None = None) -> None:
         super().__init__(message)
         self.status = status
         self.message = message
+        self.details = details
 
 
 def _now() -> datetime:
@@ -166,13 +167,41 @@ class ApiDeps:
     # Phase 4: POST /companies/{ticker}/analyze starts this state machine.
     sfn: Any = None
     analyst_state_machine_arn: str = field(default="", repr=False)
+    # Admin panel (/admin/ai/*, see admin.py).
+    agent_function_arn: str = field(default="", repr=False)  # agent:live (dry runs)
+    agent_default_model_id: str = ""  # BEDROCK_MODEL_ID of the agent (config version 0)
+    agent_effort: str = ""
+    agent_timeout_seconds: int = 300
+    budget_limit_usd: float = 10.0
+    max_analyses_per_day: int = 20
+    max_analyses_per_company_per_day: int = 3
+    bedrock_factory: Callable[[], Any] | None = field(default=None, repr=False)
+    lambda_factory: Callable[[], Any] | None = field(default=None, repr=False)
     _sec: Any = field(default=None, repr=False)
+    _bedrock: Any = field(default=None, repr=False)
+    _lambda: Any = field(default=None, repr=False)
 
     def sec(self) -> Any:
         """SEC client, created on first use (``/health`` etc. never need it)."""
         if self._sec is None:
             self._sec = self.sec_factory()
         return self._sec
+
+    def bedrock_client(self) -> Any:
+        """bedrock-runtime client, created on first use (POST /admin/ai/test-model)."""
+        if self._bedrock is None:
+            if self.bedrock_factory is None:
+                raise ApiError(503, "model tests are not configured")
+            self._bedrock = self.bedrock_factory()
+        return self._bedrock
+
+    def lambda_client(self) -> Any:
+        """Lambda client, created on first use (POST /admin/ai/dry-run)."""
+        if self._lambda is None:
+            if self.lambda_factory is None:
+                raise ApiError(503, "dry runs are not configured")
+            self._lambda = self.lambda_factory()
+        return self._lambda
 
 
 class _CachedTickersSec:
@@ -551,12 +580,28 @@ _RUN_FIELDS = (
     "accession",
     "model_id",
     "effort",
+    "llm_calls",
     "input_tokens",
     "output_tokens",
     "estimated_cost_usd",
+    "config_version",
     "started_at",
     "reason",
 )
+_TRACE_FIELDS = (
+    "node",
+    "status",
+    "duration_ms",
+    "input_tokens",
+    "output_tokens",
+    "estimated_cost_usd",
+    "model_id",
+    "effort",
+    "tool_calls",
+    "detail",
+)
+# Admin dry runs (agent action dry_run) are logged too but are not public runs.
+DRY_RUN_STATUSES = frozenset({"DRY_RUN", "DRY_RUN_FAILED"})
 
 
 def _plain(value: Any) -> Any:
@@ -615,22 +660,42 @@ def list_analyses(deps: ApiDeps, ticker: Any) -> dict[str, Any]:
     }
 
 
+def trace_view(trace: Any) -> list[dict[str, Any]]:
+    """Per-node execution trace of a run (explicit allow-list, redacted details)."""
+    if not isinstance(trace, list):
+        return []
+    out = []
+    for entry in trace:
+        if not isinstance(entry, dict):
+            continue
+        view = {k: _plain(entry.get(k)) for k in _TRACE_FIELDS}
+        view["tool_calls"] = [str(t) for t in view.get("tool_calls") or []]
+        view["detail"] = redact(str(view["detail"]), 300) if view.get("detail") else None
+        out.append(view)
+    return out
+
+
 def run_view(item: dict[str, Any]) -> dict[str, Any]:
     view = {k: _plain(item.get(k)) for k in _RUN_FIELDS}
     view["completed_at"] = item.get("finished_at")
     error = item.get("error")
     view["error"] = redact(str(error), 300) if error else None
+    view["trace"] = trace_view(item.get("trace"))
     return view
 
 
 def list_agent_runs(deps: ApiDeps) -> dict[str, Any]:
-    """``GET /agent/runs``: the 20 most recent agent runs (90-day TTL), newest first."""
+    """``GET /agent/runs``: the 20 most recent agent runs (90-day TTL), newest first.
+
+    Admin dry runs are excluded (they are listed by ``GET /admin/ai/config``).
+    """
     resp = deps.store.table.query(
         KeyConditionExpression=Key("PK").eq(AGENT_RUNS_PK),
         ScanIndexForward=False,  # SK = <started_at>#<run_id>
-        Limit=AGENT_RUNS_LIMIT,
+        Limit=AGENT_RUNS_LIMIT * 2,
     )
-    return {"runs": [run_view(i) for i in resp.get("Items", [])]}
+    runs = [i for i in resp.get("Items", []) if i.get("status") not in DRY_RUN_STATUSES]
+    return {"runs": [run_view(i) for i in runs[:AGENT_RUNS_LIMIT]]}
 
 
 def _analyze_request(body: Any) -> dict[str, Any]:
