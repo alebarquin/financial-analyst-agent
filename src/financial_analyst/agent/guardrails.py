@@ -1,62 +1,51 @@
-"""Cost guardrails: de-duplication and daily analysis limits (DynamoDB).
+"""Cost guardrails, in order: de-duplication, monthly AI budget, daily safety limit.
 
-* An analysis already stored for ``(company, accession)`` is skipped unless
-  ``force`` is set (``force`` never bypasses the daily limits).
-* At most ``MAX_ANALYSES_PER_DAY`` analyses per UTC day overall and
-  ``MAX_ANALYSES_PER_COMPANY_PER_DAY`` per company. Both counters are
-  incremented in ONE ``TransactWriteItems`` with conditional updates, so
-  concurrent runs can never exceed a limit and a rejected run consumes
-  neither counter.
+* An analysis already stored for the target is skipped unless ``force`` is set.
+* Monthly AI budget (``ai_spend.py``): when the month-to-date AI spend reaches
+  ``monthly_ai_hard_stop_usd`` (runtime config, default $5), runs are skipped
+  with reason ``monthly_ai_budget_reached``. Only an explicit
+  ``override_budget`` passes, which the API accepts from admins only and which
+  is never honoured for EventBridge (automatic) runs. ``force`` never bypasses
+  the budget.
+* Anti-runaway safety limit: at most ``daily_analysis_safety_limit`` analyses
+  per UTC day overall (default 200, runtime config); it protects against loops
+  and replays, not against cost, and nothing overrides it. One conditional
+  ``UpdateItem`` on ``GUARDRAIL#DAILY#<YYYY-MM-DD>`` / ``GLOBAL`` (7-day TTL),
+  so concurrent runs can never exceed it and a rejected run consumes nothing.
+  A reserved slot is consumed even if the analysis later fails.
 
-Counters: ``GUARDRAIL#DAILY#<YYYY-MM-DD>`` / ``GLOBAL`` and
-``GUARDRAIL#DAILY#<YYYY-MM-DD>`` / ``COMPANY#<ticker>``; one partition per day,
-expired by the table TTL (``expires_at``) a week later. A reserved slot is
-consumed even if the analysis later fails: retries cost tokens too.
+The retired caps (20 analyses per day, 3 per company per day) are gone; old
+``COMPANY#<ticker>`` counter items simply expire.
 """
 
 from __future__ import annotations
 
-import os
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any
 
 from botocore.exceptions import ClientError
 
-from financial_analyst.agent.repository import AgentRepository
+from financial_analyst.agent.ai_spend import (
+    GLOBAL_SK,
+    HARD_STOP,
+    WARNING,
+    BudgetPolicy,
+    SpendLedger,
+    guardrail_pk,
+    month_of,
+    utc_day,
+)
 
-MAX_ANALYSES_PER_DAY = 20
-MAX_ANALYSES_PER_COMPANY_PER_DAY = 3
 COUNTER_TTL_DAYS = 7
 
 PROCEED = "ok"
 ALREADY_ANALYZED = "already_analyzed"
-GLOBAL_LIMIT = "global_daily_limit"
-COMPANY_LIMIT = "company_daily_limit"
-
-
-@dataclass(frozen=True)
-class Limits:
-    per_day: int = MAX_ANALYSES_PER_DAY
-    per_company_per_day: int = MAX_ANALYSES_PER_COMPANY_PER_DAY
-
-    @classmethod
-    def from_env(cls, env: dict[str, str] | None = None) -> Limits:
-        env = dict(os.environ) if env is None else env
-
-        def read(name: str, default: int) -> int:
-            try:
-                value = int(env.get(name, default))
-            except (TypeError, ValueError):
-                return default
-            return value if 0 <= value <= 1000 else default
-
-        return cls(
-            per_day=read("MAX_ANALYSES_PER_DAY", MAX_ANALYSES_PER_DAY),
-            per_company_per_day=read(
-                "MAX_ANALYSES_PER_COMPANY_PER_DAY", MAX_ANALYSES_PER_COMPANY_PER_DAY
-            ),
-        )
+BUDGET_REACHED = "monthly_ai_budget_reached"
+SAFETY_LIMIT = "daily_safety_limit"
+# Never automatic: these sources come from EventBridge rules (fixed templates).
+AUTOMATIC_SOURCES = frozenset({"eventbridge"})
+WARNING_STATES = frozenset({WARNING, HARD_STOP})
 
 
 @dataclass(frozen=True)
@@ -65,113 +54,112 @@ class Decision:
     reason: str
     day: str
     detail: str = ""
+    budget_state: str | None = None
+    month_to_date_usd: float | None = None
+    budget_override: bool = False
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
-def guardrail_pk(day: str) -> str:
-    return f"GUARDRAIL#DAILY#{day}"
+def override_allowed(override_budget: bool, source: Any) -> bool:
+    """An override needs the explicit flag AND a non-automatic source."""
+    return bool(override_budget) and str(source or "") not in AUTOMATIC_SOURCES
 
 
-def _counter_update(table_name: str, pk: str, sk: str, limit: int, expires_at: int) -> dict:
-    # Native Python values: the resource client (table.meta.client) serializes
-    # attribute values itself; pre-serialized {"N": ...} would be double-encoded.
-    return {
-        "Update": {
-            "TableName": table_name,
-            "Key": {"PK": pk, "SK": sk},
-            "UpdateExpression": ("SET #c = if_not_exists(#c, :zero) + :one, #e = :exp, #t = :type"),
-            "ConditionExpression": "attribute_not_exists(#c) OR #c < :max",
-            "ExpressionAttributeNames": {"#c": "count", "#e": "expires_at", "#t": "type"},
-            "ExpressionAttributeValues": {
+def reserve_daily_slot(table: Any, now: datetime, limit: int) -> Decision:
+    """Atomically take one slot of the global anti-runaway limit for ``now``'s UTC day."""
+    day = utc_day(now)
+    if limit <= 0:
+        return Decision(False, SAFETY_LIMIT, day, "analyses are disabled (limit 0)")
+    try:
+        table.update_item(
+            Key={"PK": guardrail_pk(day), "SK": GLOBAL_SK},
+            UpdateExpression="SET #c = if_not_exists(#c, :zero) + :one, #e = :exp, #t = :type",
+            ConditionExpression="attribute_not_exists(#c) OR #c < :max",
+            ExpressionAttributeNames={"#c": "count", "#e": "expires_at", "#t": "type"},
+            ExpressionAttributeValues={
                 ":zero": 0,
                 ":one": 1,
                 ":max": limit,
-                ":exp": expires_at,
+                ":exp": int(now.timestamp()) + COUNTER_TTL_DAYS * 86_400,
                 ":type": "GUARDRAIL",
             },
-        }
-    }
-
-
-def reserve_slot(repo: AgentRepository, ticker: str, now: datetime, limits: Limits) -> Decision:
-    """Atomically take one global + one per-company slot for ``now``'s UTC day."""
-    day = now.astimezone(UTC).strftime("%Y-%m-%d")
-    if limits.per_day <= 0:
-        return Decision(False, GLOBAL_LIMIT, day, "analyses are disabled (limit 0)")
-    if limits.per_company_per_day <= 0:
-        return Decision(False, COMPANY_LIMIT, day, "analyses are disabled (limit 0)")
-    table = repo.table
-    expires_at = int(now.timestamp()) + COUNTER_TTL_DAYS * 86_400
-    pk = guardrail_pk(day)
-    try:
-        table.meta.client.transact_write_items(
-            TransactItems=[
-                _counter_update(table.name, pk, "GLOBAL", limits.per_day, expires_at),
-                _counter_update(
-                    table.name, pk, f"COMPANY#{ticker}", limits.per_company_per_day, expires_at
-                ),
-            ]
         )
     except ClientError as exc:
-        if exc.response.get("Error", {}).get("Code") != "TransactionCanceledException":
+        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
             raise
-        reasons = [r.get("Code") for r in exc.response.get("CancellationReasons") or []]
-        if reasons and reasons[0] == "ConditionalCheckFailed":
-            return Decision(
-                False, GLOBAL_LIMIT, day, f"daily limit of {limits.per_day} analyses reached"
-            )
-        if len(reasons) > 1 and reasons[1] == "ConditionalCheckFailed":
-            return Decision(
-                False,
-                COMPANY_LIMIT,
-                day,
-                f"daily limit of {limits.per_company_per_day} analyses for {ticker} reached",
-            )
-        return _diagnose_without_reasons(repo, ticker, day, limits, exc)
+        return Decision(
+            False,
+            SAFETY_LIMIT,
+            day,
+            f"daily safety limit of {limit} analyses reached (anti-runaway; resets at 00:00 UTC)",
+        )
     return Decision(True, PROCEED, day)
 
 
-def _diagnose_without_reasons(
-    repo: AgentRepository, ticker: str, day: str, limits: Limits, exc: ClientError
-) -> Decision:
-    """Some emulators omit CancellationReasons: read the counters instead."""
-    pk = guardrail_pk(day)
-
-    def count(sk: str) -> int:
-        item = repo.table.get_item(Key={"PK": pk, "SK": sk}, ConsistentRead=True).get("Item")
-        return int((item or {}).get("count", 0))
-
-    if count("GLOBAL") >= limits.per_day:
-        return Decision(False, GLOBAL_LIMIT, day, f"daily limit of {limits.per_day} reached")
-    if count(f"COMPANY#{ticker}") >= limits.per_company_per_day:
-        return Decision(
-            False, COMPANY_LIMIT, day, f"daily limit of {limits.per_company_per_day} reached"
-        )
-    raise exc  # cancelled for another reason (e.g. a transaction conflict): retryable
-
-
-def check_guardrails(
-    repo: AgentRepository,
+def check_budget(
+    ledger: SpendLedger,
+    policy: BudgetPolicy,
     *,
-    ticker: str,
-    cik: str,
-    accession: str,
-    filing_date: str,
-    force: bool,
     now: datetime,
-    limits: Limits,
+    override_budget: bool,
 ) -> Decision:
-    """De-duplicate, then reserve a daily slot. Nothing is consumed on a skip."""
-    day = now.astimezone(UTC).strftime("%Y-%m-%d")
-    if not force:
-        existing = repo.get_analysis(cik, filing_date, accession)
-        if existing and existing.get("status") == "SUCCEEDED":
-            return Decision(
-                False,
-                ALREADY_ANALYZED,
-                day,
-                f"analysis of {accession} already exists (use force to re-run)",
-            )
-    return reserve_slot(repo, ticker, now, limits)
+    """Hard stop on the month-to-date AI spend (read only, consumes nothing)."""
+    day = utc_day(now)
+    spend = ledger.month_spend(month_of(now), now)
+    total = spend.total_usd
+    state = policy.state(total)
+    common = {"budget_state": state, "month_to_date_usd": total}
+    if state != HARD_STOP:
+        return Decision(True, PROCEED, day, **common)  # type: ignore[arg-type]
+    if override_budget:
+        return Decision(
+            True,
+            PROCEED,
+            day,
+            f"admin override of the monthly AI hard stop (${total:.2f} of "
+            f"${policy.hard_stop_usd:.2f})",
+            budget_override=True,
+            **common,  # type: ignore[arg-type]
+        )
+    return Decision(
+        False,
+        BUDGET_REACHED,
+        day,
+        f"monthly AI spend ${total:.2f} reached the ${policy.hard_stop_usd:.2f} hard stop "
+        f"for {spend.month}; automatic analyses resume next month (an admin can override)",
+        **common,  # type: ignore[arg-type]
+    )
+
+
+def admit_run(
+    table: Any,
+    policy: BudgetPolicy,
+    *,
+    now: datetime,
+    override_budget: bool,
+    existing_detail: str | None = None,
+) -> Decision:
+    """The shared gate of filing and transcript analyses (and dry runs).
+
+    ``existing_detail`` is set when a successful analysis already exists and
+    ``force`` was not requested: the run is skipped before anything is read.
+    """
+    if existing_detail:
+        return Decision(False, ALREADY_ANALYZED, utc_day(now), existing_detail)
+    budget = check_budget(SpendLedger(table), policy, now=now, override_budget=override_budget)
+    if not budget.proceed:
+        return budget
+    slot = reserve_daily_slot(table, now, policy.daily_safety_limit)
+    if not slot.proceed:
+        return Decision(
+            False,
+            slot.reason,
+            slot.day,
+            slot.detail,
+            budget.budget_state,
+            budget.month_to_date_usd,
+            budget.budget_override,
+        )
+    return budget

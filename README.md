@@ -414,6 +414,8 @@ Known gaps (nulls that are correct for the source data):
 | Earnings call analysis | `COMPANY#<cik10>` | `TRANSCRIPT_ANALYSIS#<YYYYQn>` | agent |
 | Alpha Vantage daily request counter | `SYSTEM` | `AV_BUDGET#<YYYY-MM-DD>` | ingest (30-day TTL) |
 | Transcript planning / fetch status | `SYSTEM` | `TRANSCRIPTS#STATUS` | scheduler, ingest |
+| Month-to-date AI spend (total + one marker per charged attempt) | `SPEND#AI#<YYYY-MM>` | `TOTAL` / `CHARGE#<run_id>#<attempt>` | agent, dashboard API (seed, model tests) |
+| Daily anti-runaway counter | `GUARDRAIL#DAILY#<YYYY-MM-DD>` | `GLOBAL` | agent (7-day TTL) |
 
 Financial rows are stored **as reported**: one row per (filing, period). A period that appears
 in several filings (original + comparatives, restatements) has several rows. Readers
@@ -629,19 +631,19 @@ uses e-mail usernames and a 12+ character password policy. Users can opt in to T
 | `POST /companies` `{"ticker", "sector"?}` | JWT | `202`: resolves the ticker, calls `add_company` (re-enables a disabled entry) and returns the number of filings enqueued |
 | `DELETE /companies/{ticker}` | JWT | Deletes the watchlist entry; Terraform-seeded entries are only disabled. Company data is kept, so re-adding enqueues nothing new |
 | `GET /companies/{ticker}/analyses` | public | `{"ticker", "latest", "analyses"}`: up to 10 completed AI analyses, newest filing first (memo, red flags with evidence and SEC links, `model_id`, `effort`, tokens, `estimated_cost_usd`, `generated_at`). Explicit field allow-list: no S3 keys or ARNs |
-| `GET /agent/runs` | public | `{"runs": [...]}`: the 20 most recent agent runs (`SUCCEEDED` / `FAILED` / `SKIPPED`): `run_id`, `kind` (`filing` / `transcript`), `ticker`, `form`, `quarter`, `accession`, `status`, `model_id`, `effort`, tokens, `estimated_cost_usd`, `started_at`, `completed_at`, redacted `error`, guardrail `reason` |
+| `GET /agent/runs` | public | `{"runs": [...]}`: the 20 most recent agent runs (`SUCCEEDED` / `FAILED` / `SKIPPED`): `run_id`, `kind` (`filing` / `transcript`), `ticker`, `form`, `quarter`, `accession`, `status`, `model_id`, `effort`, tokens, `estimated_cost_usd`, `started_at`, `completed_at`, redacted `error`, guardrail `reason` and `detail` |
 | `GET /companies/{ticker}/transcripts` | public | `{"ticker", "transcripts", "latest_analyzed_quarter", "stored_count"}`: every planned / stored earnings call, newest fiscal quarter first: `quarter`, `label`, `status` (`QUEUED` / `STORED` / `PENDING` / `NOT_AVAILABLE` / `ERROR` / `UNAVAILABLE`), linked filing, turn / word counts, source sentiment averages, top speakers, `analysis` summary or `null`. Never the transcript or an S3 key |
 | `GET /companies/{ticker}/guidance` | public | `{"ticker", "latest", "history"}`: structured guidance per analyzed quarter, newest first (up to 12): `quarter`, `label`, `formal_guidance_given` (`null` for older analyses), `notice` ("No formal guidance given"), `summary`, `direction`, `items` (`metric`, `metric_as_stated`, `period_type`, `period_label`, `period_key`, `value_text` as stated, `qualifier`, `kind`, `direction_vs_prior`, `direction_source`, `prior_value_text`, `speaker`, `speaker_title`, `verified`) and `qualitative_outlook`. Only `latest` carries short quotes (≤ 40 words); explicit allow-list, never transcript text or S3 keys |
 | `GET /companies/{ticker}/transcripts/{quarter}` | public | One call: metadata + the AI review (structured guidance first, then tone, themes, Q&A concerns, changes vs prior call, consistency with the reported figures, number checks, model, tokens, cost) + **at most 3 quotes of at most 40 words** (enforced server-side) |
-| `POST /companies/{ticker}/analyze` `{"accession"?, "force"?, "effort"?}` | JWT | `202`: starts the analyst state machine and returns `{"execution_name", "status": "RUNNING", "ticker", "accession", "effort", "force"}`. Never the execution ARN (it contains the account id). Guardrails run inside the workflow |
-| `GET /admin/ai/config` | JWT + `admin` group | Active runtime config + `source`, built-in default, model catalog, bounds / limits, versions, audit log, month-to-date AI spend, recent runs with traces, graph JSON |
+| `POST /companies/{ticker}/analyze` `{"accession"?, "force"?, "effort"?, "override_budget"?}` | JWT (`override_budget`: `admin` group, 403 otherwise) | `202`: starts the analyst state machine and returns `{"execution_name", "status": "RUNNING", "ticker", "accession", "effort", "force", "override_budget"}`. Never the execution ARN (it contains the account id). Guardrails run inside the workflow; `override_budget` lets this one run pass the [monthly AI hard stop](#monthly-ai-spend-guard) |
+| `GET /admin/ai/config` | JWT + `admin` group | Active runtime config + `source`, built-in default, model catalog, bounds / limits, versions, audit log, month-to-date AI spend (ledger, thresholds, state, alerts sent, analyses today), recent runs with traces, graph JSON |
 | `PUT /admin/ai/config` `{"config", "expected_version"?, "note"?}` | JWT + `admin` group | Validates and saves a new version (snapshot + `CURRENT` + audit entry in one transaction); 400 with `details` on invalid fields, 409 on a concurrent save |
 | `POST /admin/ai/config/rollback` `{"version"}` | JWT + `admin` group | Restores version N as a new version |
 | `POST /admin/ai/test-model` `{"model_id", "effort"?}` | JWT + `admin` group | 16-token Converse call: `status` = `accessible` (+ `latency_ms`, tokens, cost) / `access_not_enabled` / `not_available_for_account` / `error` |
 | `POST /admin/ai/dry-run` `{"ticker", "config"?}` | JWT + `admin` group | `202 {"dry_run_id", "status": "RUNNING", "ticker"}`: async invoke of `agent:live` with the draft config |
 | `GET /admin/ai/dry-run/{dry_run_id}` | JWT + `admin` group | Dry-run status, result preview (memo, red flags), trace, tokens, cost |
 | `GET /admin/ai/runs/{run_id}` | JWT + `admin` group | One run of the 90-day log with its per-node trace |
-| `POST /admin/ai/transcripts/analyze` `{"ticker", "quarter", "force"?}` | JWT + `admin` group | `202`: starts the analyst state machine with `kind = transcript` on a **stored** call (404 otherwise) |
+| `POST /admin/ai/transcripts/analyze` `{"ticker", "quarter", "force"?, "override_budget"?}` | JWT + `admin` group | `202`: starts the analyst state machine with `kind = transcript` on a **stored** call (404 otherwise); same `override_budget` contract as filings |
 
 **Views.** As-reported rows are deduplicated per (period type, period end). The order of
 preference is the filing's own primary period, then the latest filing date, then the
@@ -814,8 +816,8 @@ Lambda (100,000 traces/month free).
 
 Prices are Bedrock on-demand (`agent/catalog.py` is the single source of truth for ids,
 prices and capabilities; Claude Opus is excluded for budget). Nova Pro, Haiku 4.5 and
-Sonnet 5.5 show a **budget warning** in the admin panel; the daily caps stay enforced
-whatever the model. Some accounts get `AccessDeniedException` "not available for this
+Sonnet 5.5 show a **budget warning** in the admin panel; the monthly AI hard stop and the
+per-run token cap stay enforced whatever the model. Some accounts get `AccessDeniedException` "not available for this
 account" (`agreementAvailability: NOT_AVAILABLE`) for the Claude 5.x models: that is an
 account-level Bedrock restriction, reported by *Test model* as **Not available for this
 account** (distinct from a missing use-case form), and the panel blocks saving a config
@@ -833,7 +835,7 @@ that uses such a model.
   0.1` and no thinking; the admin panel hides the effort selector for them.
 * **Per-run overrides** for testing and comparisons: the Step Functions / handler input
   (and `POST /analyze` for `effort`) accepts `effort` and an allowlisted `model_id`;
-  unknown values are rejected before a daily slot is reserved.
+  unknown values are rejected before a safety-limit slot is taken.
 * **Structured output with thinking.** With thinking on, Bedrock allows only
   `tool_choice = auto`, so `structured_output` accepts the returned tool call, or JSON text,
   and falls back to one plain JSON request.
@@ -850,9 +852,12 @@ otherwise). Code: `web/components/AdminPanel.tsx`, `web/components/LangGraphView
 
 * **Model & budget.** The six allowlisted models with price per 1M tokens and estimated
   cost per analysis; the effort selector (Claude 5.x only); a budget warning for the
-  pricier models; the **month-to-date AI spend** measured from the stored token counts of
-  every run (dry runs included) against the $10 budget, and the measured cost of recent
-  runs. *Test model* sends a 16-token Converse call and shows `Accessible · N ms`, `Access
+  pricier models; the **month-to-date AI spend** (ledger: every run attempt, retries,
+  dry runs and model tests) against the **warning** and **hard stop** thresholds, with a
+  banner once either is reached, the analyses of the day vs. the safety limit and the
+  measured cost of recent runs. **Cost controls** edit the warning, the hard stop and the
+  daily safety limit (validated: positive, cents, warning below the hard stop) as part of
+  the versioned config. *Test model* sends a 16-token Converse call and shows `Accessible · N ms`, `Access
   not enabled — Bedrock use-case form required` or `Not available for this account`.
 * **LangGraph explorer & config editor.** The graph JSON (`GET /admin/ai/config`) rendered
   as a clickable SVG: nodes, plain and conditional edges and the tool loop. A **run trace**
@@ -867,8 +872,9 @@ otherwise). Code: `web/components/AdminPanel.tsx`, `web/components/LangGraphView
   a concurrent save). *Dry run on company* sends the **draft** to the agent asynchronously
   (`POST /admin/ai/dry-run`, 202; the panel polls `GET /admin/ai/dry-run/{id}`), then shows
   the summary, red flags, tokens and cost and highlights the dry-run trace on the graph.
-  Dry runs persist nothing (no analysis, no e-mail), but they spend real tokens and use a
-  daily guardrail slot.
+  Dry runs persist nothing (no analysis, no e-mail), but they spend real tokens (charged to
+  the month), take a slot of the daily safety limit and, being admin actions, are not
+  stopped by the monthly hard stop (the panel warns when it is reached).
 * **Versions & audit log.** Every save is an immutable version (`CONFIG#AI` /
   `VERSION#000001`, ...) written in **one** `TransactWriteItems` with the new `CURRENT` and
   an audit entry (`AUDIT#AI_CONFIG`: who, when, version, action, old → new per field).
@@ -882,7 +888,8 @@ otherwise). Code: `web/components/AdminPanel.tsx`, `web/components/LangGraphView
 | Default model + effort (allowlisted only), per-node model / effort overrides | Graph topology: nodes, edges, routing functions (`graph_spec.py`) |
 | System prompts of the three LLM nodes (≤ 4,000 characters each) | Tool implementations, schemas, grounding checks |
 | On / off for the two optional nodes | The model allowlist itself and its IAM scope (`catalog.py` + Terraform) |
-| Caps within hard bounds (1–6 tool rounds, 512–6,144 output tokens, 8,000–60,000 total) | Guardrails (daily caps, dedupe), IAM, infrastructure |
+| Caps within hard bounds (1–6 tool rounds, 512–6,144 output tokens, 8,000–60,000 total) | Guardrail logic (dedupe, budget gate), IAM, infrastructure |
+| Monthly AI warning / hard stop (USD, $0.01–1,000) and the daily safety limit (1–1,000) | The $10 AWS Budget, the Alpha Vantage request cap |
 
 Prompts and knobs change often and are cheap to roll back, so they get a versioned,
 audited, diffable runtime store with dry runs. Code and topology changes keep the full
@@ -911,14 +918,71 @@ Risk Factors (Item 1A) from the stored primary HTML, skipping the table of conte
 | Guardrail | Where | Default |
 |---|---|---|
 | De-duplication: an analysis of the same `(company, accession)` is skipped unless `force` | `guardrails.py` | on |
-| Daily caps: global and per company, both counters in **one** conditional `TransactWriteItems` (concurrent runs cannot exceed them; a skip consumes nothing) | DynamoDB `GUARDRAIL#DAILY#<day>` (7-day TTL) | 20 / day, 3 / company / day |
+| **Monthly AI hard stop**: automatic analyses are skipped (`SKIPPED`, reason `monthly_ai_budget_reached`) once the month-to-date AI spend reaches it; only an admin `override_budget` passes | `ai_spend.py` ledger `SPEND#AI#<YYYY-MM>` (runtime config) | $5.00 / UTC month |
+| **Monthly AI warning**: `/admin` and `/status` show it, one SNS alert per month | runtime config + alerts topic | $3.00 / UTC month |
+| **Anti-runaway safety limit**: analyses per UTC day, all kinds; one conditional `UpdateItem` (concurrent runs cannot exceed it; a skip consumes nothing); nothing overrides it | DynamoDB `GUARDRAIL#DAILY#<day>` / `GLOBAL` (7-day TTL), runtime config | 200 / day |
 | Token cap per call / per run (input + output, counted from every response) | `runtime_config.py` (editable within hard bounds) | 2,048 / 40,000 |
 | Tool-iteration cap (then "tool budget exhausted") | `graph.py` (editable, 1–6) | 4 rounds |
 | Automatic trigger only for **new** (first-time `INGESTED`), **recent** (filed ≤ 30 days ago) 10-K / 10-Q: backfills and re-ingests never start analyses | `ingest/worker.py` | `event_max_filing_age_days = 30` |
 | Automatic earnings call review only for a **new** transcript of a company's **latest** stored quarter (backfilled older calls are analyzed on demand) | `ingest/transcript_worker.py` | on |
 | Only the six allowlisted models are invocable | `catalog.py` validation + IAM `bedrock:InvokeModel*` on exactly 6 inference profiles + 6 foundation models | default `us.amazon.nova-micro-v1:0` |
-| Admin-only on-demand trigger | API Gateway JWT authorizer + handler check | Cognito admin users |
+| On-demand trigger; the budget override is admin-only | API Gateway JWT authorizer + handler check (`cognito:groups` for `override_budget`) | Cognito users / admin group |
 | Admin panel writes (config, rollback, dry runs) | JWT authorizer + `cognito:groups` contains `admin` (403 otherwise), strict server-side validation | Cognito `admin` group |
+
+The retired caps (20 analyses per day, 3 per company per day) are gone: what matters is the
+total monthly spend. Older run records keep their `global_daily_limit` /
+`company_daily_limit` reasons (labelled as retired caps in the dashboard).
+
+### Monthly AI spend guard
+
+Goal: the whole project at $5–10 a month, ideally under $5. AWS keeps the account-wide
+**$10 AWS Budget**; on top, the agent enforces a budget on **Bedrock spend** (the only real
+variable cost) per **UTC calendar month**, the convention of the rest of the project.
+
+* **Ledger** (`agent/ai_spend.py`, shared by the agent and the API): `SPEND#AI#<YYYY-MM>` /
+  `TOTAL` holds the month's total; every invocation that called Bedrock (successful,
+  failed and transient-retried attempts, dry runs, admin model tests) adds its measured cost
+  with **one** `TransactWriteItems`: a `CHARGE#<run_id>#<Lambda request id>` marker
+  (`attribute_not_exists`) + an atomic `ADD` on the total. A Step Functions retry is a new
+  invocation (new request id, real new spend, charged); a replay of the same invocation is
+  not counted twice; concurrent runs never lose an update. Reading the month is one
+  strongly consistent `GetItem`: no scans.
+* **Spend from before the ledger** (deployment mid-month): the first read of a month seeds
+  it **once** (conditional `seeded_at`) with one `Query` of the `AGENT_RUNS` partition for
+  that month, summing billable runs (`SUCCEEDED`, `FAILED`, `DRY_RUN*`) **without** the
+  `spend_recorded` flag. Ledger-aware code flags every run log item it writes, so seeding and
+  charging never double count, whichever comes first. The run log keeps 90 days, so the
+  current month is always complete. Model tests made before deployment were never logged
+  and are not included (16 tokens each, < $0.0001).
+* **Gate** (`guardrails.py`, the same for filings and earnings calls): dedupe → monthly
+  budget → daily safety limit. At or above the **hard stop** the run is skipped with
+  reason `monthly_ai_budget_reached` and a `detail` with the amounts (run log, `GET
+  /agent/runs`), before any Bedrock call and without taking a safety-limit slot.
+* **Admin override**: `override_budget: true` on `POST /companies/{ticker}/analyze`
+  (admin group only, 403 otherwise) or `POST /admin/ai/transcripts/analyze` lets that one
+  run pass the hard stop; the dashboard shows an *Override the monthly AI hard stop* box
+  and a warning to admins only. The agent ignores the flag for `source = eventbridge`
+  (automatic runs), so neither automatic nor unauthenticated requests can bypass the stop.
+  The run is charged like any other; the daily safety limit still applies.
+* **Alerts**: when a charge (or a guardrail check after a threshold change) finds the total
+  at or above the **warning** or the **hard stop**, the agent claims
+  `warning_alert_sent_at` / `hard_stop_alert_sent_at` on the total with a conditional
+  update and publishes **once per month and threshold** to the existing alerts topic
+  (`sns:Publish` on that topic only). A failed publish releases the claim, so a later run
+  retries. The message carries amounts only.
+* **Visibility**: `/admin` (spend card, banner, cost controls) and the public `/status`
+  (`ai_budget`: month, month-to-date, thresholds, state, `automatic_analyses_paused`,
+  analyses today vs. the safety limit; no e-mails, account ids or ARNs).
+* **Configuration**: `monthly_ai_warning_usd` (3.00), `monthly_ai_hard_stop_usd` (5.00) and
+  `daily_analysis_safety_limit` (200) are runtime-config fields (versioned, audited, rollback).
+  Saved versions from before them (including ones carrying the retired
+  `max_analyses_per_day` / `max_analyses_per_company_per_day`) still load: the retired
+  fields are ignored, never mapped onto the safety limit, and a rollback to such a version
+  keeps the active thresholds.
+* **Known gap**: an attempt killed by the Lambda timeout cannot report its tokens; the
+  per-run token cap bounds it.
+* The Alpha Vantage request budget (20 of the provider's 25 free requests per day) is
+  unchanged.
 
 The ingest Lambda emits `FilingIngested` **best effort**: an unset `EVENT_BUS_NAME` or an
 EventBridge error is logged and never fails the ingestion (`events:PutEvents` on the
@@ -984,13 +1048,29 @@ SFN_ARN=$(aws stepfunctions list-state-machines --profile dev --region us-east-1
   --query "stateMachines[?name=='financial-analyst-agent-analyst'].stateMachineArn" --output text)
 aws stepfunctions start-execution --profile dev --region us-east-1 --state-machine-arn "$SFN_ARN" \
   --input '{"ticker": "MSFT", "force": true, "effort": "high"}'
+
+# Forced earnings call re-analysis (operators with IAM access). Transcript runs never send an
+# e-mail (NeedsReport skips SendReport for kind = transcript), so no flag is needed:
+aws stepfunctions start-execution --profile dev --region us-east-1 --state-machine-arn "$SFN_ARN" \
+  --name "ops-AAPL-2026Q4-$(date -u +%Y%m%dT%H%M%SZ)" \
+  --input '{"kind": "transcript", "ticker": "AAPL", "quarter": "2026Q4", "force": true, "source": "operator"}'
+
+# Forced filing re-analysis WITH its e-mail report (the default) and WITHOUT it
+# (skip_email_report: true skips SendReport's e-mail for this run only, e.g. batch re-runs):
+aws stepfunctions start-execution --profile dev --region us-east-1 --state-machine-arn "$SFN_ARN" \
+  --input '{"ticker": "AAPL", "force": true, "source": "operator"}'
+aws stepfunctions start-execution --profile dev --region us-east-1 --state-machine-arn "$SFN_ARN" \
+  --input '{"ticker": "AAPL", "force": true, "source": "operator", "skip_email_report": true}'
+
+# Past the monthly AI hard stop (deliberate, counts toward the month): add "override_budget": true.
 ```
 
 ### IAM changes for Phase 4
 
 * **New workload roles** (all with the permissions boundary): the agent Lambda role (logs
   on its group; `GetItem` / `Query` on the table and `PutItem` / `UpdateItem` only on the
-  `COMPANY#*`, `AGENT_RUNS` and `GUARDRAIL#*` partitions; `s3:GetObject` on `raw/filings/*`,
+  `COMPANY#*`, `AGENT_RUNS`, `GUARDRAIL#*`, `SPEND#AI#*` and `DRY_RUN` partitions;
+  `sns:Publish` on the alerts topic only (monthly AI budget alerts); `s3:GetObject` on `raw/filings/*`,
   `GetObject` / `PutObject` on `analyses/*`; `bedrock:InvokeModel*` only on the configured
   inference profile and its foundation model; `cloudwatch:PutMetricData` conditioned on the
   `FinancialAnalystAgent/AI` namespace; X-Ray; `ses:SendEmail` on the report identity only
@@ -1195,8 +1275,8 @@ flowchart TD
   `GUIDANCE CANDIDATES`; the model decides which are guidance, and the verbatim / number checks
   still apply.
 * **Same guardrails.** Step Functions reuses the analyst state machine: `CheckGuardrails`
-  (de-duplication per `(company, quarter)` unless `force`, the **shared** daily caps of 20 / 3 per
-  company), `RunAnalysis` (transient retries), `RecordFailure` (once, with `kind`), and a new
+  (de-duplication per `(company, quarter)` unless `force`, the **shared** monthly AI hard stop
+  with the same admin `override_budget`, and the shared daily safety limit), `RunAnalysis` (transient retries), `RecordFailure` (once, with `kind`), and a new
   `NeedsReport` choice that skips the e-mail for `kind = transcript`. Run records and the agent
   run log carry `kind` (`filing` / `transcript`) and `quarter`; token counts and the cost are
   logged per run (EMF metrics, `kind` property).
@@ -1260,7 +1340,7 @@ Storage: the guidance is part of `analysis.guidance` on `COMPANY#<cik10>` /
 `generated_at`) for per-metric history queries. A re-analysis writes the quarter's items and
 then **deletes the ones it no longer has**, so no stale items remain. The agent role gained
 `dynamodb:DeleteItem`, still limited to the `COMPANY#*` / `AGENT_RUNS` / `GUARDRAIL#*` /
-`DRY_RUN` partitions. Full records stay in S3.
+`SPEND#AI#*` / `DRY_RUN` partitions. Full records stay in S3.
 
 Dashboard: at the **top** of the Earnings calls section, a **Guidance** block shows the latest
 analyzed call's guidance table: metric, period, guidance as stated, a vs-prior badge (the
@@ -1351,8 +1431,8 @@ quarter that is already stored.
 * EventBridge: one custom event per new quarter per company ($1 per million). Step Functions:
   ~5 transitions per review, inside the 4,000 free transitions.
 * Bedrock on Nova Micro: a full call is ≈ 20K input + 3K output tokens ≈ **$0.0011 per review**;
-  14 companies × 4 quarters a year ≈ $0.06/year. The shared daily caps and the per-run token cap
-  bound it on any allowlisted model.
+  14 companies × 4 quarters a year ≈ $0.06/year. The shared monthly AI hard stop and the
+  per-run token cap bound it on any allowlisted model.
 * One extra CloudWatch alarm (7 of the 10 free). No new Lambda, no NAT, no KMS keys.
 
 ## Cost notes
@@ -1384,13 +1464,14 @@ quarter that is already stored.
   default), so 20–100 runs a month cost **under $0.10**. Switching to a pricier model in
   `/admin` scales this per the table in [Model choice](#model-choice-amazon-nova-micro-by-default-upgrades-from-admin)
   (e.g. Sonnet 5.5 ≈ $0.08 per analysis); the admin panel shows the measured month-to-date
-  spend. Step
+  spend and the [monthly AI spend guard](#monthly-ai-spend-guard) stops automatic analyses
+  at $5 (warning and alert at $3). Step
   Functions Standard (~5 transitions per run, 4,000 free a month), EventBridge custom events
   ($1 per million), X-Ray (100,000 traces free), SES ($0.10 per 1,000 e-mails) and the agent
-  Lambda (a few thousand GB-seconds of the 400,000 free) are effectively $0. Worst case
-  with the guardrails maxed out every day (20 runs/day ≈ 600 runs/month) is about $0.50 on
-  Nova Micro; on the priciest allowlisted model (Sonnet 5.5) the hard 60K-token bound keeps a
-  single run well under $1, and the $10 budget alerts first.
+  Lambda (a few thousand GB-seconds of the 400,000 free) are effectively $0. Whatever the
+  model or the volume, automatic analyses stop at the $5 monthly AI hard stop (overshoot
+  bounded by the runs already in flight, each capped at 60K tokens); the 200/day safety
+  limit only catches loops, and the $10 AWS Budget alerts on the account as a whole.
   ECR storage for at most 5 tagged images is a few cents. The 5 EMF custom metrics are free
   inside the 10 free custom metrics (otherwise $0.30 each).
 
@@ -1783,7 +1864,7 @@ AWS_PROFILE=dev terraform plan -out=tfplan && AWS_PROFILE=dev terraform apply tf
 
 | Provider | Guardrail |
 |---|---|
-| **AWS** | $10 account budget (alerts at 80% actual and 100% forecast). Everything is pay-per-request: no NAT, VPC, provisioned capacity or KMS keys. 7 alarms, inside the free 10. CodeDeploy for Lambda is free. Cost Explorer calls are cached for 24 h. Agent: dedupe + daily caps (20 / 3 per company), token and tool-round caps, automatic runs only for new recent filings, Step Functions Standard inside its free tier |
+| **AWS** | $10 account budget (alerts at 80% actual and 100% forecast). Everything is pay-per-request: no NAT, VPC, provisioned capacity or KMS keys. 7 alarms, inside the free 10. CodeDeploy for Lambda is free. Cost Explorer calls are cached for 24 h. Agent: dedupe, monthly AI spend guard ($3 warning + one alert, $5 hard stop for automatic runs, admin override), 200/day anti-runaway limit, token and tool-round caps, automatic runs only for new recent filings, Step Functions Standard inside its free tier |
 | **GitHub Actions** | Public repository on standard `ubuntu-latest` runners (free). Path filters, pip/npm caches, short timeouts, PR concurrency cancellation, no cron. CD only runs for `infra/**` / `src/**` / agent image changes. The agent image job only runs when its files change and reuses the Buildx layer cache |
 | **Vercel** | Hobby plan. `web/vercel.json` sets `ignoreCommand: sh scripts/vercel-ignore-build.sh`. The build is skipped (exit 0) only when `git diff` proves nothing under `web/` changed since the last deployment (`VERCEL_GIT_PREVIOUS_SHA`) or the parent commit. A missing `HEAD^` (shallow clone or first commit) or an unknown SHA always builds |
 

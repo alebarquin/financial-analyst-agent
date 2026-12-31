@@ -26,6 +26,8 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { adminApi, api, ApiRequestError } from "@/lib/api";
 import {
   CAP_FIELDS,
+  COST_FIELDS,
+  costErrors,
   diffConfigs,
   displayValue,
   editableOf,
@@ -33,6 +35,7 @@ import {
   modelsUsed,
 } from "@/lib/adminConfig";
 import { formatCostUsd, formatCount, formatDateTime, formatRelative, friendlyModelName } from "@/lib/format";
+import { budgetFillClass } from "@/lib/budget";
 import { useAsync, useNow } from "@/lib/hooks";
 import type {
   AdminConfigResponse,
@@ -297,11 +300,12 @@ function AdminWorkspace({ data: raw, tests, runTest, token, reload }: WorkspaceP
     return null;
   }, [selection, dryRun, runCache, data.recent_runs]);
 
-  const capsInvalid = CAP_FIELDS.some(({ name }) => {
-    const v = draft[name];
-    const { min, max } = data.bounds[name];
-    return !Number.isInteger(v) || v < min || v > max;
-  });
+  const capsInvalid =
+    CAP_FIELDS.some(({ name }) => {
+      const v = draft[name];
+      const { min, max } = data.bounds[name];
+      return !Number.isInteger(v) || v < min || v > max;
+    }) || costErrors(draft, data.bounds).length > 0;
   const used = modelsUsed(draft, data.graph);
   const blocked = used.filter((m) => {
     const t = tests[m];
@@ -459,11 +463,12 @@ function ModelBudgetSection({
   onPickRun: (selection: TraceSelection) => void;
 }) {
   const now = useNow();
-  const { catalog, limits, spend } = data;
+  const { catalog, spend } = data;
   const selected = catalog.models.find((m) => m.model_id === draft.default_model_id) ?? catalog.models[0];
   const baseline = catalog.models.find((m) => m.model_id === catalog.default_model_id);
   const selectedTest = selected ? tests[selected.model_id] : undefined;
-  const pct = spend.budget_limit_usd > 0 ? Math.min(100, (spend.month_to_date_usd / spend.budget_limit_usd) * 100) : 0;
+  const pct = spend.hard_stop_usd > 0 ? Math.min(100, (spend.month_to_date_usd / spend.hard_stop_usd) * 100) : 0;
+  const warnPct = spend.hard_stop_usd > 0 ? Math.min(100, (spend.warning_usd / spend.hard_stop_usd) * 100) : 0;
 
   return (
     <section className="card panel">
@@ -594,8 +599,8 @@ function ModelBudgetSection({
                 {baseline && baseline.typical_run_cost_usd > 0
                   ? ` (${Math.round(selected.typical_run_cost_usd / baseline.typical_run_cost_usd)}× ${baseline.name})`
                   : ""}
-                . Daily caps remain enforced: {limits.max_analyses_per_day} analyses per day,{" "}
-                {limits.max_analyses_per_company_per_day} per company, plus the per-run token cap.
+                . The monthly AI hard stop ({formatCostUsd(spend.hard_stop_usd)}) and the per-run token cap still
+                apply.
               </span>
             </div>
           )}
@@ -607,29 +612,137 @@ function ModelBudgetSection({
         </div>
       )}
 
+      <BudgetBanner spend={spend} />
+
       <div className="grid-2 admin-pair">
         <div className="card tele-card spend-card">
           <span className="tele-head">
-            <Coins size={15} /> AI spend, month to date ({spend.month})
+            <Coins size={15} /> AI spend, month to date ({spend.month}, UTC)
           </span>
           <span className="tele-value">
             {formatCostUsd(spend.month_to_date_usd)}
             <span className="muted" style={{ fontSize: "1rem" }}>
               {" "}
-              / ${spend.budget_limit_usd.toFixed(2)}
+              / {formatCostUsd(spend.hard_stop_usd)} hard stop
             </span>
           </span>
-          <div className="progress-track" aria-label={`${pct.toFixed(1)}% of the monthly budget`}>
-            <div className="progress-fill" style={{ width: `${Math.max(pct, spend.month_to_date_usd > 0 ? 1 : 0)}%` }} />
+          <div
+            className="progress-track"
+            style={{ position: "relative" }}
+            aria-label={`${pct.toFixed(1)}% of the monthly AI hard stop`}
+          >
+            <div
+              className={`progress-fill ${budgetFillClass(spend.state)}`}
+              style={{ width: `${Math.max(pct, spend.month_to_date_usd > 0 ? 1 : 0)}%` }}
+            />
+            <span
+              aria-hidden
+              title={`Warning at ${formatCostUsd(spend.warning_usd)}`}
+              style={{ position: "absolute", left: `${warnPct}%`, top: 0, bottom: 0, width: 2, background: "var(--warn)" }}
+            />
           </div>
           <span className="tele-foot">
-            Measured from stored token counts · {spend.run_count_mtd} billable run{spend.run_count_mtd === 1 ? "" : "s"} (incl.
-            dry runs){spend.truncated ? " · partial (large month)" : ""}. Last {spend.recent_run_count} runs:{" "}
-            {formatCostUsd(spend.recent_runs_cost_usd)}. The $ budget is account-wide (AWS Budgets).
+            Warning {formatCostUsd(spend.warning_usd)} · hard stop {formatCostUsd(spend.hard_stop_usd)} ·{" "}
+            {spend.run_count_mtd} billable run{spend.run_count_mtd === 1 ? "" : "s"} (incl. retries, dry runs and model
+            tests){spend.seed_usd > 0 ? ` · ${formatCostUsd(spend.seed_usd)} from runs before the ledger` : ""}
+            {spend.truncated ? " · seed partial (large month)" : ""}. Analyses today: {spend.analyses_today} /{" "}
+            {spend.daily_safety_limit} (safety limit). Last {spend.recent_run_count} runs:{" "}
+            {formatCostUsd(spend.recent_runs_cost_usd)}. The AWS Budget of ${spend.budget_limit_usd.toFixed(2)} is
+            account-wide (all services).
           </span>
         </div>
         <RecentRunsTable runs={data.recent_runs} now={now} onPick={onPickRun} />
       </div>
+      <CostControls data={data} draft={draft} setDraft={setDraft} />
+    </section>
+  );
+}
+
+function BudgetBanner({ spend }: { spend: AdminConfigResponse["spend"] }) {
+  if (spend.state === "ok") return null;
+  const hard = spend.state === "hard_stop";
+  const alertAt = hard ? spend.hard_stop_alert_sent_at : spend.warning_alert_sent_at;
+  return (
+    <div className={`notice ${hard ? "notice-danger" : "notice-warn"}`} role="status" style={{ marginBottom: "0.75rem" }}>
+      <TriangleAlert size={16} />
+      <span>
+        {hard ? (
+          <>
+            <strong>Monthly AI hard stop reached:</strong> {formatCostUsd(spend.month_to_date_usd)} of{" "}
+            {formatCostUsd(spend.hard_stop_usd)}. Automatic analyses (new filings and earnings calls) are skipped until
+            next month. “Analyze now” can override it per run (tick the override box); dry runs also spend beyond it.
+          </>
+        ) : (
+          <>
+            <strong>AI spend warning:</strong> {formatCostUsd(spend.month_to_date_usd)} this month, warning at{" "}
+            {formatCostUsd(spend.warning_usd)}. Automatic analyses continue until the {formatCostUsd(spend.hard_stop_usd)}{" "}
+            hard stop.
+          </>
+        )}
+        {alertAt ? ` Alert e-mailed ${formatRelative(alertAt)}.` : ""}
+      </span>
+    </div>
+  );
+}
+
+/** Monthly AI spend thresholds and the daily safety limit (part of the versioned runtime config). */
+function CostControls({
+  data,
+  draft,
+  setDraft,
+}: {
+  data: AdminConfigResponse;
+  draft: EditableAIConfig;
+  setDraft: (d: EditableAIConfig) => void;
+}) {
+  const errors = costErrors(draft, data.bounds);
+  return (
+    <section className="card panel" aria-label="Cost controls">
+      <div className="panel-head" style={{ marginBottom: "0.6rem" }}>
+        <h3 className="panel-title">
+          <ShieldAlert size={16} /> Cost controls
+        </h3>
+        <span className="muted" style={{ fontSize: "0.75rem" }}>
+          Saved with the config (versioned, audited, rollback) · UTC calendar month
+        </span>
+      </div>
+      <div className="caps-grid">
+        {COST_FIELDS.map(({ name, label, hint, usd }) => {
+          const { min, max } = data.bounds[name];
+          const value = draft[name];
+          const invalid = !Number.isFinite(value) || value < min || value > max;
+          return (
+            <label key={name} className="field">
+              <span className="field-label">
+                {label}
+                {value !== data.config[name] && (
+                  <span className="pill pill-warn" style={{ marginLeft: 4 }}>
+                    changed
+                  </span>
+                )}
+              </span>
+              <input
+                type="number"
+                className={`input num${invalid ? " input-invalid" : ""}`}
+                min={min}
+                max={max}
+                step={usd ? 0.01 : 1}
+                value={Number.isFinite(value) ? value : ""}
+                onChange={(e) => setDraft({ ...draft, [name]: e.target.value === "" ? Number.NaN : Number(e.target.value) })}
+                aria-invalid={invalid}
+              />
+              <span className={invalid ? "text-danger" : "muted"} style={{ fontSize: "0.72rem" }}>
+                {hint}
+              </span>
+            </label>
+          );
+        })}
+      </div>
+      {errors.length > 0 && (
+        <p className="text-danger" role="alert" style={{ fontSize: "0.78rem", margin: "0.45rem 0 0" }}>
+          {errors.join(" · ")}
+        </p>
+      )}
     </section>
   );
 }
@@ -998,8 +1111,9 @@ function DryRunPanel({
         </button>
       </div>
       <p className="muted" style={{ fontSize: "0.74rem", margin: "0.45rem 0 0" }}>
-        Runs the full graph asynchronously on the newest filing. It spends real tokens and uses a daily analysis slot (
-        {data.limits.max_analyses_per_day}/day).
+        Runs the full graph asynchronously on the newest filing. It spends real tokens (charged to this month&apos;s AI
+        spend) and uses a slot of the daily safety limit ({data.config.daily_analysis_safety_limit}/day).
+        {data.spend.state === "hard_stop" && " The monthly AI hard stop is reached: this dry run spends beyond it."}
       </p>
       {disabledReason && <p className="text-warn" style={{ fontSize: "0.78rem", margin: "0.4rem 0 0" }}>{disabledReason}</p>}
       {error && (

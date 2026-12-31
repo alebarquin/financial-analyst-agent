@@ -218,11 +218,13 @@ export interface CompanyAnalysesResponse {
   analyses: AiAnalysis[];
 }
 
-/** POST /companies/{ticker}/analyze (admin JWT). */
+/** POST /companies/{ticker}/analyze (JWT; override_budget needs the admin group). */
 export interface TriggerAnalysisRequest {
   accession?: string;
   force?: boolean;
   effort?: AnalystEffort;
+  /** Pass the monthly AI hard stop for this one run (admins only, 403 otherwise). */
+  override_budget?: boolean;
 }
 
 /** 202 Accepted: the Step Functions execution started (never its ARN). */
@@ -233,7 +235,17 @@ export interface TriggerAnalysisResponse {
   accession: string | null;
   effort: AnalystEffort | null;
   force: boolean;
+  override_budget: boolean;
 }
+
+/** Guardrail skip reasons of a SKIPPED run (`global_daily_limit` / `company_daily_limit` are retired). */
+export type SkipReason =
+  | "already_analyzed"
+  | "not_found"
+  | "monthly_ai_budget_reached"
+  | "daily_safety_limit"
+  | "global_daily_limit"
+  | "company_daily_limit";
 
 export type AgentRunStatus = "SUCCEEDED" | "FAILED" | "SKIPPED" | "DRY_RUN" | "DRY_RUN_FAILED";
 
@@ -274,8 +286,10 @@ export interface AgentRun {
   completed_at: string | null;
   /** Redacted failure reason (FAILED runs). */
   error: string | null;
-  /** Guardrail reason of SKIPPED runs, e.g. "already_analyzed". */
-  reason: string | null;
+  /** Guardrail reason of SKIPPED runs, e.g. "already_analyzed" (see SkipReason). */
+  reason: SkipReason | string | null;
+  /** Human-readable guardrail detail (e.g. the month-to-date spend vs. the hard stop). */
+  detail?: string | null;
   llm_calls?: number | null;
   /** Runtime AI config version the run used (0 = built-in default). */
   config_version?: number | null;
@@ -392,8 +406,30 @@ export interface StatusResponse {
   alarms: AlarmView[];
   alarms_available: boolean;
   cost_mtd: CostMtd;
+  ai_budget: AiBudgetStatus;
   transcripts: TranscriptIngestionStatus;
 }
+
+export type AiBudgetState = "ok" | "warning" | "hard_stop";
+
+/** ai_spend.budget_view: month-to-date AI spend vs. the runtime-config thresholds. */
+export interface AiBudget {
+  /** UTC calendar month, YYYY-MM. */
+  month: string;
+  month_to_date_usd: number;
+  warning_usd: number;
+  hard_stop_usd: number;
+  state: AiBudgetState;
+  /** True at the hard stop: automatic analyses are skipped until next month. */
+  automatic_analyses_paused: boolean;
+  /** Anti-runaway cap on analyses per UTC day (all kinds). */
+  daily_safety_limit: number;
+}
+
+/** GET /status ai_budget (public: amounts only). */
+export type AiBudgetStatus =
+  | (AiBudget & { analyses_today: number; available: true })
+  | { month: string; state: "unavailable"; available: false };
 
 export type DeploymentService = "api" | "ingest" | "scheduler" | "agent";
 
@@ -481,6 +517,12 @@ export interface EditableAIConfig {
   max_output_tokens: number;
   max_total_tokens: number;
   max_tool_iterations: number;
+  /** Soft warning (admin, /status, one SNS alert per month), USD per UTC month. */
+  monthly_ai_warning_usd: number;
+  /** Automatic analyses are skipped at or above it (admin "Analyze now" can override). */
+  monthly_ai_hard_stop_usd: number;
+  /** Anti-runaway cap on analyses per UTC day; nothing overrides it. */
+  daily_analysis_safety_limit: number;
   /** Optional nodes only (read_filing_text, red_flag_check). */
   enabled_nodes: Record<string, boolean>;
   /** LLM nodes only; empty overrides are omitted. */
@@ -497,13 +539,13 @@ export interface RuntimeAIConfig extends EditableAIConfig {
 
 export type CapName = "max_output_tokens" | "max_total_tokens" | "max_tool_iterations";
 
-export type ConfigBounds = Record<CapName, { min: number; max: number }>;
+export type CostFieldName = "monthly_ai_warning_usd" | "monthly_ai_hard_stop_usd" | "daily_analysis_safety_limit";
+
+export type ConfigBounds = Record<CapName | CostFieldName, { min: number; max: number }>;
 
 export interface AdminLimits {
   prompt_max_chars: number;
   note_max_chars: number;
-  max_analyses_per_day: number;
-  max_analyses_per_company_per_day: number;
 }
 
 /** RuntimeConfigStore.list_versions: newest first (up to 15). */
@@ -535,16 +577,23 @@ export interface AuditEntry {
   changes: ConfigChange[];
 }
 
-/** admin.ai_spend: measured from the stored token counts of every billable run. */
-export interface AiSpend {
-  month: string;
-  month_to_date_usd: number;
+/** admin.ai_spend: the month-to-date AI spend ledger (seeded from the run log once). */
+export interface AiSpend extends AiBudget {
+  /** The account-wide AWS Budget (all services), for reference. */
   budget_limit_usd: number;
   recent_runs_cost_usd: number;
   recent_run_count: number;
+  /** Charged attempts + runs seeded from the run log. */
   run_count_mtd: number;
+  charged_usd: number;
+  /** Spend already in the run log when the month's ledger started. */
+  seed_usd: number;
+  seeded_at: string | null;
   truncated: boolean;
-  source: "agent_runs";
+  warning_alert_sent_at: string | null;
+  hard_stop_alert_sent_at: string | null;
+  analyses_today: number;
+  source: "ledger";
 }
 
 /** admin.admin_run_view */
@@ -912,6 +961,8 @@ export interface AnalyzeTranscriptRequest {
   ticker: string;
   quarter: string;
   force?: boolean;
+  /** Pass the monthly AI hard stop for this one run (same contract as filings). */
+  override_budget?: boolean;
 }
 
 export interface AnalyzeTranscriptResponse {
@@ -921,4 +972,5 @@ export interface AnalyzeTranscriptResponse {
   ticker: string;
   quarter: string;
   force: boolean;
+  override_budget: boolean;
 }

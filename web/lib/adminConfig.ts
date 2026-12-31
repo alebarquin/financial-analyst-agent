@@ -9,7 +9,9 @@
 
 import type {
   CapName,
+  ConfigBounds,
   ConfigChange,
+  CostFieldName,
   EditableAIConfig,
   GraphStructure,
   ModelCatalog,
@@ -24,6 +26,48 @@ export const CAP_FIELDS: { name: CapName; label: string; hint: string }[] = [
   { name: "max_total_tokens", label: "Max total tokens", hint: "Per run, input + output of every call" },
 ];
 
+/** Monthly AI spend guard (runtime_config.py USD_BOUNDS / BOUNDS). */
+export const COST_FIELDS: { name: CostFieldName; label: string; hint: string; usd: boolean }[] = [
+  {
+    name: "monthly_ai_warning_usd",
+    label: "Monthly AI warning (USD)",
+    hint: "Soft warning in /admin and /status + one SNS alert per month",
+    usd: true,
+  },
+  {
+    name: "monthly_ai_hard_stop_usd",
+    label: "Monthly AI hard stop (USD)",
+    hint: "Automatic analyses are skipped at or above it; admins can override",
+    usd: true,
+  },
+  {
+    name: "daily_analysis_safety_limit",
+    label: "Daily safety limit",
+    hint: "Anti-runaway cap on analyses per UTC day; nothing overrides it",
+    usd: false,
+  },
+];
+
+/** Client-side mirror of the server validation (the server re-validates). */
+export function costErrors(config: EditableAIConfig, bounds: ConfigBounds): string[] {
+  const errors: string[] = [];
+  for (const { name, label, usd } of COST_FIELDS) {
+    const value = config[name];
+    const { min, max } = bounds[name];
+    if (!Number.isFinite(value) || value < min || value > max) {
+      errors.push(`${label} must be between ${min} and ${max}`);
+    } else if (usd && Math.abs(value * 100 - Math.round(value * 100)) > 1e-6) {
+      errors.push(`${label} must have at most 2 decimal places`);
+    } else if (!usd && !Number.isInteger(value)) {
+      errors.push(`${label} must be a whole number`);
+    }
+  }
+  if (config.monthly_ai_warning_usd >= config.monthly_ai_hard_stop_usd) {
+    errors.push("The warning must be below the hard stop");
+  }
+  return errors;
+}
+
 const OVERRIDE_FIELDS: (keyof NodeOverride)[] = ["model_id", "effort", "system_prompt"];
 
 const EMPTY_OVERRIDE: NodeOverride = { model_id: null, effort: null, system_prompt: null };
@@ -36,6 +80,9 @@ export function editableOf(config: RuntimeAIConfig | EditableAIConfig): Editable
     max_output_tokens: config.max_output_tokens,
     max_total_tokens: config.max_total_tokens,
     max_tool_iterations: config.max_tool_iterations,
+    monthly_ai_warning_usd: config.monthly_ai_warning_usd,
+    monthly_ai_hard_stop_usd: config.monthly_ai_hard_stop_usd,
+    daily_analysis_safety_limit: config.daily_analysis_safety_limit,
     enabled_nodes: { ...config.enabled_nodes },
     node_overrides: Object.fromEntries(
       Object.entries(config.node_overrides).map(([node, o]) => [node, { ...EMPTY_OVERRIDE, ...o }]),
@@ -96,6 +143,9 @@ export function flatten(config: EditableAIConfig, graph: GraphStructure): Flat {
     max_output_tokens: config.max_output_tokens,
     max_total_tokens: config.max_total_tokens,
     max_tool_iterations: config.max_tool_iterations,
+    monthly_ai_warning_usd: config.monthly_ai_warning_usd,
+    monthly_ai_hard_stop_usd: config.monthly_ai_hard_stop_usd,
+    daily_analysis_safety_limit: config.daily_analysis_safety_limit,
   };
   for (const node of graph.optional_nodes) flat[`enabled_nodes.${node}`] = nodeEnabled(config, graph, node);
   for (const node of graph.llm_nodes) {
@@ -126,6 +176,7 @@ export function diffConfigs(
 export function displayValue(value: ConfigChange["old"], field: string): string {
   if (value === null) return field.endsWith(".system_prompt") ? "built-in default" : "inherit";
   if (typeof value === "boolean") return value ? "enabled" : "disabled";
+  if (typeof value === "number" && field.endsWith("_usd")) return "$" + value.toFixed(2);
   if (typeof value === "number") return value.toLocaleString("en-US");
   const text = value.replace(/\s+/g, " ").trim();
   return text.length > 90 ? `${text.slice(0, 90)}… (${value.length} chars)` : text;

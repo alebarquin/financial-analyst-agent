@@ -32,7 +32,7 @@ AGENT_THIRD_PARTY = ALLOWED_THIRD_PARTY | {
     "bs4",
 }
 # Shipped in BOTH packages (keep in sync with shared_agent_modules in ingestion.tf).
-SHARED_AGENT_MODULES = ("__init__", "catalog", "graph_spec", "runtime_config")
+SHARED_AGENT_MODULES = ("__init__", "ai_spend", "catalog", "graph_spec", "runtime_config")
 SHARED_IMPORTS = {f"financial_analyst.agent.{m}" for m in SHARED_AGENT_MODULES[1:]} | {
     "financial_analyst.agent"
 }
@@ -136,7 +136,7 @@ def test_shared_modules_import_without_third_party_libraries():
         "            raise ImportError(name)\n"
         "sys.meta_path.insert(0, Block())\n"
         "import financial_analyst.api.handler\n"
-        "from financial_analyst.agent import catalog, graph_spec, runtime_config\n"
+        "from financial_analyst.agent import ai_spend, catalog, graph_spec, runtime_config\n"
         "assert graph_spec.graph_structure()['nodes']\n"
     )
     result = subprocess.run(  # noqa: S603 - fixed interpreter and code

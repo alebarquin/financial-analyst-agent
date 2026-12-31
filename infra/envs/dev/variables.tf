@@ -205,18 +205,6 @@ variable "analyst_effort" {
   default     = "low"
 }
 
-variable "agent_max_analyses_per_day" {
-  description = "Guardrail: analyses per UTC day, all companies."
-  type        = number
-  default     = 20
-}
-
-variable "agent_max_analyses_per_company_per_day" {
-  description = "Guardrail: analyses per UTC day and company."
-  type        = number
-  default     = 3
-}
-
 variable "report_email" {
   description = "Sender/recipient of the analysis e-mails (SES identity). Empty = the first alert_emails address. CD sets TF_VAR_report_email from the ALERT_EMAIL secret."
   type        = string

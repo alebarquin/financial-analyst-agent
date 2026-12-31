@@ -14,6 +14,7 @@ import {
   RefreshCw,
   Rocket,
   Siren,
+  Sparkles,
   TriangleAlert,
 } from "lucide-react";
 import Link from "next/link";
@@ -29,6 +30,7 @@ import {
   friendlyAlarmName,
   friendlyModelName,
 } from "@/lib/format";
+import { budgetFillClass, isBudget, SKIP_REASON_LABELS } from "@/lib/budget";
 import { useAsync, useNow } from "@/lib/hooks";
 import type {
   AgentRun,
@@ -60,6 +62,14 @@ function overallHealth(s: StatusResponse): { level: Health; title: string; detai
       level: "danger",
       title: "Failed messages",
       detail: `${dlq} message${dlq === 1 ? "" : "s"} in the dead-letter queue.`,
+    };
+  }
+  const budget = s.ai_budget;
+  if (isBudget(budget) && budget.state === "hard_stop") {
+    return {
+      level: "warn",
+      title: "AI analyses paused",
+      detail: `Monthly AI spend ${formatCostUsd(budget.month_to_date_usd)} reached the ${formatCostUsd(budget.hard_stop_usd)} hard stop; automatic analyses resume next month.`,
     };
   }
   if (s.ingesting_companies > 0 || busy > 0) {
@@ -223,6 +233,8 @@ export function SystemStatusView() {
 
         {s.transcripts && <TranscriptsCard t={s.transcripts} now={now} />}
 
+        <AiBudgetCard budget={s.ai_budget} />
+
         <div className="card tele-card">
           <span className="tele-head">
             <DollarSign size={15} /> AWS cost, month to date
@@ -285,12 +297,50 @@ function runTone(r: AgentRun): "ok" | "warn" | "danger" {
   return "warn";
 }
 
-const RUN_REASONS: Record<string, string> = {
-  already_analyzed: "Already analyzed",
-  global_daily_limit: "Daily limit reached",
-  company_daily_limit: "Company daily limit reached",
-  not_found: "Nothing to analyze",
-};
+function AiBudgetCard({ budget }: { budget: StatusResponse["ai_budget"] | undefined }) {
+  if (!isBudget(budget)) {
+    return (
+      <div className="card tele-card">
+        <span className="tele-head">
+          <Sparkles size={15} /> AI spend, month to date
+        </span>
+        <span className="tele-value">—</span>
+        <span className="tele-foot">AI spend is unavailable right now</span>
+      </div>
+    );
+  }
+  const pct = budget.hard_stop_usd > 0 ? Math.min(100, (budget.month_to_date_usd / budget.hard_stop_usd) * 100) : 0;
+  const tone = budget.state === "hard_stop" ? "text-danger" : budget.state === "warning" ? "text-warn" : "muted";
+  return (
+    <div className="card tele-card">
+      <span className="tele-head">
+        <Sparkles size={15} /> AI spend, month to date
+      </span>
+      <span className="tele-value">
+        {formatCostUsd(budget.month_to_date_usd)}
+        <span className="muted" style={{ fontSize: "1rem" }}>
+          {" "}
+          / {formatCostUsd(budget.hard_stop_usd)}
+        </span>
+      </span>
+      <div className="progress-track" aria-label={`${pct.toFixed(1)}% of the monthly AI hard stop`}>
+        <div
+          className={`progress-fill ${budgetFillClass(budget.state)}`}
+          style={{ width: `${Math.max(pct, budget.month_to_date_usd > 0 ? 1 : 0)}%` }}
+        />
+      </div>
+      <span className={`tele-foot ${tone}`}>
+        {budget.state === "hard_stop"
+          ? "Hard stop reached: automatic analyses paused until next month (UTC)"
+          : budget.state === "warning"
+            ? `Warning: over ${formatCostUsd(budget.warning_usd)} this month`
+            : `Bedrock tokens · warning at ${formatCostUsd(budget.warning_usd)}`}
+        {" · "}
+        {budget.analyses_today} / {budget.daily_safety_limit} analyses today
+      </span>
+    </div>
+  );
+}
 
 function AgentRunsPanel({ data, error, now }: { data: AgentRunsResponse | null; error: Error | null; now: number }) {
   const runs = data?.runs ?? [];
@@ -336,7 +386,7 @@ function AgentRunCard({ run: r, now }: { run: AgentRun; now: number }) {
       ? `${formatCount(r.input_tokens)} in / ${formatCount(r.output_tokens)} out`
       : null;
   return (
-    <div className={`alarm-card${tone === "danger" ? " alarm" : ""}`} title={r.error ?? undefined}>
+    <div className={`alarm-card${tone === "danger" ? " alarm" : ""}`} title={r.error ?? r.detail ?? undefined}>
       <div className="row" style={{ justifyContent: "space-between", gap: "0.5rem" }}>
         <span className="row">
           <StatusDot status={tone} title={status} />
@@ -373,7 +423,7 @@ function AgentRunCard({ run: r, now }: { run: AgentRun; now: number }) {
       </span>
       {r.status === "SKIPPED" && r.reason && (
         <span className="muted" style={{ fontSize: "0.78rem" }}>
-          {RUN_REASONS[r.reason] ?? r.reason}
+          {SKIP_REASON_LABELS[r.reason] ?? r.reason}
         </span>
       )}
       {r.error && (

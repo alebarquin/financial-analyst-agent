@@ -37,14 +37,12 @@ module "api" {
 
   # Admin panel (/admin/ai/*, Cognito "admin" group): dry runs invoke the
   # agent's live alias; the agent defaults are runtime config version 0.
-  enable_admin_dry_runs            = true
-  agent_alias_arn                  = module.agent.alias_arn
-  agent_default_model_id           = module.agent.bedrock_model_id
-  agent_default_effort             = module.agent.analyst_effort
-  agent_timeout_seconds            = module.agent.timeout_seconds
-  budget_limit_usd                 = var.budget_limit_usd
-  max_analyses_per_day             = var.agent_max_analyses_per_day
-  max_analyses_per_company_per_day = var.agent_max_analyses_per_company_per_day
+  enable_admin_dry_runs  = true
+  agent_alias_arn        = module.agent.alias_arn
+  agent_default_model_id = module.agent.bedrock_model_id
+  agent_default_effort   = module.agent.analyst_effort
+  agent_timeout_seconds  = module.agent.timeout_seconds
+  budget_limit_usd       = var.budget_limit_usd
 
   # Earnings call transcripts: queue depths and the daily cap on GET /status.
   transcripts_queue_url = module.ingestion.transcripts_queue_url

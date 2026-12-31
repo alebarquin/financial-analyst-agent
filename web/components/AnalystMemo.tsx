@@ -25,9 +25,11 @@ import {
   formatRelative,
   friendlyModelName,
 } from "@/lib/format";
-import { useAsync, useNow } from "@/lib/hooks";
-import type { AgentRun, AiAnalysis, AnalystEffort, Confidence, RedFlag, Severity } from "@/lib/types";
+import { skipMessage } from "@/lib/budget";
+import { useAiBudget, useAsync, useNow } from "@/lib/hooks";
+import type { AgentRun, AiAnalysis, AiBudgetStatus, AnalystEffort, Confidence, RedFlag, Severity } from "@/lib/types";
 import { useAuth } from "./AuthProvider";
+import { BudgetOverride } from "./BudgetOverride";
 
 const EFFORTS: AnalystEffort[] = ["low", "medium", "high"];
 const POLL_MS = 8_000;
@@ -40,12 +42,6 @@ const SECTION_LABELS: Record<string, string> = {
   metrics: "Deterministic metrics",
   mda: "MD&A",
   risk_factors: "Risk factors",
-};
-const SKIP_REASONS: Record<string, string> = {
-  already_analyzed: "This filing is already analyzed. Tick “Re-run” to analyze it again.",
-  global_daily_limit: "The daily analysis limit is reached. Try again tomorrow (UTC).",
-  company_daily_limit: "The daily limit for this company is reached. Try again tomorrow (UTC).",
-  not_found: "No ingested 10-K or 10-Q to analyze yet.",
 };
 
 type Tracking =
@@ -66,7 +62,7 @@ export function AnalystMemoCard({
   initial: AiAnalysis | null;
   ingestedFilings: number;
 }) {
-  const { isAuthenticated, getIdToken, openSignIn } = useAuth();
+  const { isAuthenticated, isAdmin, getIdToken, openSignIn } = useAuth();
   const [version, setVersion] = useState(0);
   const history = useAsync((signal) => api.companyAnalyses(ticker, signal), `analyses:${ticker}:${version}`);
   const analyses = history.data?.analyses ?? (initial ? [initial] : []);
@@ -75,8 +71,10 @@ export function AnalystMemoCard({
 
   const [effort, setEffort] = useState<AnalystEffort>("low");
   const [force, setForce] = useState(initial !== null);
+  const [overrideBudget, setOverrideBudget] = useState(false);
   const [tracking, setTracking] = useState<Tracking>({ phase: "idle" });
   const now = useNow(5_000);
+  const budget = useAiBudget(isAdmin);
 
   const onAnalyze = async () => {
     const token = await getIdToken();
@@ -86,13 +84,20 @@ export function AnalystMemoCard({
     }
     setTracking({ phase: "starting" });
     try {
-      const started = await api.triggerAnalysis(ticker, token, { effort, force });
+      // override_budget is admin-only server-side (403 otherwise); only admins see the box.
+      const started = await api.triggerAnalysis(ticker, token, {
+        effort,
+        force,
+        ...(isAdmin && overrideBudget ? { override_budget: true } : {}),
+      });
       setTracking({ phase: "running", runId: started.execution_name, startedAt: Date.now(), run: null });
     } catch (err) {
       const message =
         err instanceof ApiRequestError && err.status === 401
           ? "Your session expired. Sign in again."
-          : err instanceof Error
+          : err instanceof ApiRequestError && err.status === 403
+            ? "Only admins can override the monthly AI hard stop."
+            : err instanceof Error
             ? err.message
             : String(err);
       setTracking({ phase: "failed", message });
@@ -105,7 +110,7 @@ export function AnalystMemoCard({
     setTracking({ phase: "done", runId });
   }, []);
 
-  useRunPolling(tracking, setTracking, onFinished);
+  useRunPolling(tracking, setTracking, onFinished, isAdmin);
 
   const running = tracking.phase === "starting" || tracking.phase === "running";
 
@@ -148,6 +153,10 @@ export function AnalystMemoCard({
             setForce={setForce}
             running={running}
             onAnalyze={() => void onAnalyze()}
+            isAdmin={isAdmin}
+            budget={budget}
+            overrideBudget={overrideBudget}
+            setOverrideBudget={setOverrideBudget}
           />
         )}
 
@@ -173,6 +182,7 @@ function useRunPolling(
   tracking: Tracking,
   setTracking: (t: Tracking) => void,
   onFinished: (runId: string) => void,
+  isAdmin: boolean,
 ) {
   const runId = tracking.phase === "running" ? tracking.runId : null;
   const startedAt = tracking.phase === "running" ? tracking.startedAt : 0;
@@ -194,7 +204,7 @@ function useRunPolling(
         } else if (run?.status === "SKIPPED") {
           setTracking({
             phase: "skipped",
-            message: SKIP_REASONS[run.reason ?? ""] ?? `Skipped (${run.reason ?? "guardrail"}).`,
+            message: skipMessage(run, "filing", isAdmin),
           });
         } else if (Date.now() - startedAt > GIVE_UP_MS) {
           setTracking({ phase: "timeout" });
@@ -212,7 +222,7 @@ function useRunPolling(
       controller.abort();
       window.clearInterval(id);
     };
-  }, [runId, startedAt, setTracking, onFinished]);
+  }, [runId, startedAt, setTracking, onFinished, isAdmin]);
 }
 
 function AnalyzeControls({
@@ -222,6 +232,10 @@ function AnalyzeControls({
   setForce,
   running,
   onAnalyze,
+  isAdmin,
+  budget,
+  overrideBudget,
+  setOverrideBudget,
 }: {
   effort: AnalystEffort;
   setEffort: (e: AnalystEffort) => void;
@@ -229,25 +243,39 @@ function AnalyzeControls({
   setForce: (f: boolean) => void;
   running: boolean;
   onAnalyze: () => void;
+  isAdmin: boolean;
+  budget: AiBudgetStatus | null;
+  overrideBudget: boolean;
+  setOverrideBudget: (v: boolean) => void;
 }) {
   return (
-    <div className="row wrap memo-controls">
-      <div className="segmented" role="group" aria-label="Thinking effort">
-        {EFFORTS.map((e) => (
-          <button key={e} type="button" aria-pressed={effort === e} disabled={running} onClick={() => setEffort(e)}>
-            {capitalize(e)}
-          </button>
-        ))}
+    <>
+      <div className="row wrap memo-controls">
+        <div className="segmented" role="group" aria-label="Thinking effort">
+          {EFFORTS.map((e) => (
+            <button key={e} type="button" aria-pressed={effort === e} disabled={running} onClick={() => setEffort(e)}>
+              {capitalize(e)}
+            </button>
+          ))}
+        </div>
+        <label className="row muted" style={{ gap: "0.35rem", fontSize: "0.82rem", cursor: "pointer" }}>
+          <input type="checkbox" checked={force} disabled={running} onChange={(e) => setForce(e.target.checked)} />
+          Re-run if already analyzed
+        </label>
+        <span className="spacer" />
+        <button type="button" className="btn btn-primary btn-sm" disabled={running} onClick={onAnalyze}>
+          {running ? <LoaderCircle size={14} className="spin" /> : <Play size={14} />} Analyze now
+        </button>
       </div>
-      <label className="row muted" style={{ gap: "0.35rem", fontSize: "0.82rem", cursor: "pointer" }}>
-        <input type="checkbox" checked={force} disabled={running} onChange={(e) => setForce(e.target.checked)} />
-        Re-run if already analyzed
-      </label>
-      <span className="spacer" />
-      <button type="button" className="btn btn-primary btn-sm" disabled={running} onClick={onAnalyze}>
-        {running ? <LoaderCircle size={14} className="spin" /> : <Play size={14} />} Analyze now
-      </button>
-    </div>
+      {isAdmin && (
+        <BudgetOverride
+          budget={budget}
+          overrideBudget={overrideBudget}
+          setOverrideBudget={setOverrideBudget}
+          running={running}
+        />
+      )}
+    </>
   );
 }
 

@@ -4,15 +4,17 @@ Actions (``event["action"]``):
 
 * ``healthcheck``     CodeDeploy pre-traffic hook: imports, graph compilation and
                       configuration only (no Bedrock, DynamoDB, S3 or SES call).
-* ``check_guardrails`` resolve the filing, de-duplicate, reserve a daily slot.
+* ``check_guardrails`` resolve the target, de-duplicate, check the monthly AI
+                      budget and reserve a slot of the daily safety limit.
 * ``run_analysis``    run the LangGraph workflow (re-checks the guardrails unless
                       ``guardrails_reserved`` is true, i.e. the Step Functions
                       check step already reserved the slot).
-* ``send_report``     e-mail a stored analysis (opt-in, SES).
+* ``send_report``     e-mail a stored analysis (opt-in, SES). ``skip_email_report``
+                      = true in the execution input skips it for that run only.
 * ``record_failure``  Step Functions catch path: record a failed run once.
 * ``dry_run``         admin panel (async invoke from the API): run the graph with a
                       validated ``draft_config``, skip ``persist`` and the e-mail,
-                      still reserve a daily guardrail slot, and write the result
+                      still take a daily safety-limit slot, and write the result
                       to ``DRY_RUN`` / ``<dry_run_id>``. Never raises for expected
                       failures (an async error would page the error alarm).
 * ``get_graph``       graph JSON (nodes, edges, Mermaid) of the compiled graph.
@@ -21,8 +23,17 @@ Actions (``event["action"]``):
 ``check_guardrails`` / ``run_analysis`` / ``record_failure`` / ``send_report``:
 ``transcript`` analyzes a stored earnings call (``quarter`` = fiscal ``YYYYQn``,
 default: the newest stored call) with the sibling graph ``transcript_graph.py``.
-Both share the runtime config, the model allowlist and the daily guardrail
-slots; run records carry ``kind`` so the dashboard and admin can tell them apart.
+Both share the runtime config, the model allowlist and the guardrails
+(``guardrails.py``); run records carry ``kind`` so the dashboard and admin can
+tell them apart.
+
+AI spend (``ai_spend.py``): every invocation that called Bedrock charges its
+cost to the month's ledger exactly once (charge id = run id + Lambda request
+id, so a Step Functions retry is a new, real charge and a replay is not), then
+publishes the once-per-month warning / hard-stop alert to the alerts topic when
+a threshold is crossed. ``override_budget`` (admin "Analyze now" only; ignored
+for ``source`` = ``eventbridge``) lets one run pass the monthly hard stop; the
+daily safety limit always applies.
 
 Every run loads the active runtime config (``runtime_config.py``) from
 DynamoDB, falling back to the env default (Amazon Nova Micro).
@@ -47,10 +58,18 @@ from datetime import UTC, datetime
 from functools import lru_cache
 from typing import Any
 
-from botocore.exceptions import ClientError
+from botocore.exceptions import BotoCoreError, ClientError
 
 from financial_analyst import __version__
 from financial_analyst.agent import email_report, graph_spec
+from financial_analyst.agent.ai_spend import (
+    RUN_FLAG,
+    BudgetPolicy,
+    SpendLedger,
+    maybe_alert,
+    month_of,
+    month_of_started_at,
+)
 from financial_analyst.agent.graph import (
     NODES,
     AgentDeps,
@@ -61,7 +80,7 @@ from financial_analyst.agent.graph import (
     export_graph_structure,
     run_analysis,
 )
-from financial_analyst.agent.guardrails import check_guardrails, reserve_slot
+from financial_analyst.agent.guardrails import WARNING_STATES, admit_run, override_allowed
 from financial_analyst.agent.repository import (
     AGENT_RUNS_PK,
     RUN_TTL_DAYS,
@@ -132,6 +151,7 @@ class TransientAgentError(RuntimeError):
 class Runtime:
     deps: AgentDeps
     ses: Any = None
+    sns: Any = None
 
 
 def _now() -> datetime:
@@ -152,7 +172,8 @@ def build_runtime() -> Runtime:
     store = Store(table, boto3.client("s3"), settings.bucket_name)
     deps = AgentDeps(repo=AgentRepository(store), settings=settings, llm_factory=build_llm)
     ses = boto3.client("ses") if settings.enable_email_reports else None
-    return Runtime(deps=deps, ses=ses)
+    sns = boto3.client("sns") if settings.alerts_topic_arn else None
+    return Runtime(deps=deps, ses=ses, sns=sns)
 
 
 # ---------------------------------------------------------------------------
@@ -375,10 +396,100 @@ def _record_run(rt: Runtime, started_at: str, run_id: str, attrs: dict[str, Any]
         log_event("run log write failed", level="WARNING", run_id=run_id, error=str(exc))
 
 
+def _policy(config: RuntimeAIConfig) -> BudgetPolicy:
+    return BudgetPolicy.from_config(config)
+
+
+def _budget_alerts(rt: Runtime, config: RuntimeAIConfig, now: datetime) -> None:
+    """Publish the month's warning / hard-stop alert once (never raises)."""
+    settings = rt.deps.settings
+    if rt.sns is None or not settings.alerts_topic_arn:
+        return
+    try:
+        ledger = SpendLedger(rt.deps.repo.table)
+        spend = ledger.month_spend(month_of(now), now)
+        maybe_alert(
+            ledger,
+            spend,
+            _policy(config),
+            sns=rt.sns,
+            topic_arn=settings.alerts_topic_arn,
+            now=now,
+            log=lambda message, **fields: log_event(message, **fields),
+        )
+    except (ClientError, BotoCoreError) as exc:  # never fail a run over an alert
+        log_event("budget alert check failed", level="WARNING", error=str(exc))
+
+
+def _charge(
+    rt: Runtime,
+    event: dict[str, Any],
+    *,
+    run_id: str,
+    started_at: str,
+    tracker: RunTracker,
+    kind: str,
+    config: RuntimeAIConfig,
+) -> None:
+    """Charge this invocation's Bedrock cost to the month once, then check the alerts."""
+    cost = tracker.cost_usd()
+    if not cost:
+        return
+    now = _now()
+    attempt = str(event.get("_attempt_id") or uuid.uuid4().hex)
+    try:
+        recorded = SpendLedger(rt.deps.repo.table).charge(
+            month_of_started_at(started_at, now),
+            f"{run_id}#{attempt}",
+            cost,
+            now=now,
+            kind=kind,
+            source=str(event.get("source") or "")[:32] or None,
+            run_id=run_id,
+        )
+    except (ClientError, BotoCoreError) as exc:  # the run's own outcome stands
+        log_event("ai spend charge failed", level="WARNING", run_id=run_id, error=str(exc))
+        return
+    log_event("ai spend charged", run_id=run_id, recorded=recorded, estimated_cost_usd=cost)
+    _budget_alerts(rt, config, now)
+
+
+def _admit(
+    rt: Runtime,
+    config: RuntimeAIConfig,
+    now: datetime,
+    *,
+    override_budget: bool,
+    existing_detail: str | None,
+) -> dict[str, Any]:
+    decision = admit_run(
+        rt.deps.repo.table,
+        _policy(config),
+        now=now,
+        override_budget=override_budget,
+        existing_detail=existing_detail,
+    )
+    if decision.budget_state in WARNING_STATES:
+        _budget_alerts(rt, config, now)  # e.g. a threshold lowered in /admin
+    if decision.budget_override:
+        log_event("monthly AI hard stop overridden", level="WARNING", detail=decision.detail)
+    return decision.as_dict()
+
+
+def _skip_record(target: dict[str, Any], decision: dict[str, Any], kind: str) -> dict[str, Any]:
+    return {
+        "status": "SKIPPED",
+        "reason": decision["reason"],
+        "detail": decision.get("detail") or None,
+        "kind": kind,
+        **target,
+    }
+
+
 def _transcript_guardrail_step(
     rt: Runtime, event: dict[str, Any], base: dict[str, Any], now: datetime
 ) -> dict[str, Any]:
-    """Resolve the stored call, de-duplicate, then reserve the shared daily slot."""
+    """Resolve the stored call, de-duplicate, then the shared budget + safety limit."""
     ticker, quarter = _ticker(event), _quarter(event)
     run_id, started_at = base["run_id"], base["started_at"]
     try:
@@ -394,28 +505,23 @@ def _transcript_guardrail_step(
             "reason": "not_found",
             "detail": str(exc),
         }
-    day = now.astimezone(UTC).strftime("%Y-%m-%d")
     existing = rt.deps.repo.get_transcript_analysis(target["cik"], str(target["quarter"]))
-    if not base["force"] and existing and existing.get("status") == "SUCCEEDED":
-        decision = {
-            "proceed": False,
-            "reason": "already_analyzed",
-            "day": day,
-            "detail": f"the {target['quarter']} call is already analyzed (use force to re-run)",
-        }
-    else:
-        decision = reserve_slot(
-            rt.deps.repo, str(target["ticker"]), now, rt.deps.settings.limits
-        ).as_dict()
+    duplicate = not base["force"] and existing and existing.get("status") == "SUCCEEDED"
+    decision = _admit(
+        rt,
+        _active_config(rt),
+        now,
+        override_budget=base["override_budget"],
+        existing_detail=(
+            f"the {target['quarter']} call is already analyzed (use force to re-run)"
+            if duplicate
+            else None
+        ),
+    )
     result = {**base, **target, **decision, "skip": not decision["proceed"]}
     log_event("guardrails checked", **result)
     if not decision["proceed"]:
-        _record_run(
-            rt,
-            started_at,
-            run_id,
-            {"status": "SKIPPED", "reason": decision["reason"], "kind": TRANSCRIPT, **target},
-        )
+        _record_run(rt, started_at, run_id, _skip_record(target, decision, TRANSCRIPT))
     return result
 
 
@@ -425,7 +531,16 @@ def _guardrail_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
     run_id, started_at, force = _run_id(event), _started_at(event, now), _flag(event.get("force"))
     # Validate overrides before reserving a slot; they travel with the result.
     overrides = _overrides(rt.deps.settings, event)
-    base = {"run_id": run_id, "started_at": started_at, "force": force, "kind": kind, **overrides}
+    source = str(event.get("source") or "")[:32] or None
+    base = {
+        "run_id": run_id,
+        "started_at": started_at,
+        "force": force,
+        "kind": kind,
+        "source": source,
+        "override_budget": override_allowed(_flag(event.get("override_budget")), source),
+        **overrides,
+    }
     if kind == TRANSCRIPT:
         return _transcript_guardrail_step(rt, event, base, now)
     ticker, accession = _ticker(event), _accession(event)
@@ -441,25 +556,27 @@ def _guardrail_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
             "reason": "not_found",
             "detail": str(exc),
         }
-    decision = check_guardrails(
-        rt.deps.repo,
-        ticker=target["ticker"],
-        cik=target["cik"],
-        accession=target["accession"],
-        filing_date=target["filing_date"],
-        force=force,
-        now=now,
-        limits=rt.deps.settings.limits,
-    )
-    result = {**base, **target, **decision.as_dict(), "skip": not decision.proceed}
-    log_event("guardrails checked", **result)
-    if not decision.proceed:
-        _record_run(
-            rt,
-            started_at,
-            run_id,
-            {"status": "SKIPPED", "reason": decision.reason, "kind": FILING, **target},
+    existing = None
+    if not force:
+        existing = rt.deps.repo.get_analysis(
+            target["cik"], target["filing_date"], target["accession"]
         )
+    duplicate = bool(existing) and existing.get("status") == "SUCCEEDED"  # type: ignore[union-attr]
+    decision = _admit(
+        rt,
+        _active_config(rt),
+        now,
+        override_budget=base["override_budget"],
+        existing_detail=(
+            f"analysis of {target['accession']} already exists (use force to re-run)"
+            if duplicate
+            else None
+        ),
+    )
+    result = {**base, **target, **decision, "skip": not decision["proceed"]}
+    log_event("guardrails checked", **result)
+    if not decision["proceed"]:
+        _record_run(rt, started_at, run_id, _skip_record(target, decision, FILING))
     return result
 
 
@@ -487,6 +604,7 @@ def _run_transcript_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
         model_id=tracker.model_id,
         config_version=config.version,
     )
+    charge = {"run_id": run_id, "started_at": started_at, "tracker": tracker, "config": config}
     try:
         final = run_transcript_analysis(
             rt.deps,
@@ -499,6 +617,8 @@ def _run_transcript_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
             config=config,
         )
     except Exception as exc:
+        # Tokens spent by a failed attempt are real spend: charge them first.
+        _charge(rt, event, kind=TRANSCRIPT, **charge)
         error = _error_text(f"{type(exc).__name__}: {exc}")
         if is_transient(exc):
             log_event("analysis hit a transient error", level="WARNING", run_id=run_id, error=error)
@@ -515,6 +635,7 @@ def _run_transcript_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
             {"kind": TRANSCRIPT, "quarter": quarter},
         )
         raise
+    _charge(rt, event, kind=TRANSCRIPT, **charge)
     record = final["record"]
     result = {
         "status": "SUCCEEDED",
@@ -562,6 +683,7 @@ def _run_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
         effort=tracker.effort,
         config_version=config.version,
     )
+    charge = {"run_id": run_id, "started_at": started_at, "tracker": tracker, "config": config}
     try:
         final = run_analysis(
             rt.deps,
@@ -574,6 +696,8 @@ def _run_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
             config=config,
         )
     except Exception as exc:
+        # Tokens spent by a failed attempt are real spend: charge them first.
+        _charge(rt, event, kind=FILING, **charge)
         error = _error_text(f"{type(exc).__name__}: {exc}")
         if is_transient(exc):
             # Step Functions retries this (backoff); the catch path records the
@@ -592,6 +716,7 @@ def _run_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
             {"form": event.get("form"), "kind": FILING},
         )
         raise
+    _charge(rt, event, kind=FILING, **charge)
     record = final["record"]
     analysis = record["analysis"]
     result = {
@@ -640,6 +765,7 @@ def _record_failure(
         "finished_at": _iso(_now()),
         **details,
         **usage,
+        RUN_FLAG: True,  # any cost of this attempt was charged by _charge
     }
     item["expires_at"] = int(_now().timestamp()) + RUN_TTL_DAYS * 86_400
     try:
@@ -699,6 +825,10 @@ def _report_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
         raise BadRequestError("s3_key must be an analyses/cik=.../accession=.../<ts>.json key")
     settings = rt.deps.settings
     base = {"run_id": event.get("run_id"), "ticker": event.get("ticker")}
+    if _flag(event.get("skip_email_report")):
+        # Operator option (Step Functions input, IAM-only): batch re-runs without e-mails.
+        log_event("email report skipped", reason="skipped_by_request", **base)
+        return {**base, "sent": False, "reason": "skipped_by_request"}
     if not settings.enable_email_reports:
         log_event("email report skipped", reason="disabled", **base)
         return {**base, "sent": False, "reason": "disabled"}
@@ -784,7 +914,12 @@ def _dry_run_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
     except TargetNotFoundError as exc:
         return finish("FAILED", error=_error_text(exc), reason="not_found")
     base["ticker"] = target["ticker"]
-    decision = reserve_slot(rt.deps.repo, str(target["ticker"]), now, rt.deps.settings.limits)
+    # Admin-initiated (only the admin API invokes it): the monthly hard stop is
+    # overridden like "Analyze now", the daily safety limit still applies.
+    active = _active_config(rt)
+    decision = admit_run(
+        rt.deps.repo.table, _policy(active), now=now, override_budget=True, existing_detail=None
+    )
     if not decision.proceed:
         return finish("FAILED", error=decision.detail, reason=decision.reason)
 
@@ -811,6 +946,15 @@ def _dry_run_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
         )
     except Exception as exc:  # reported in the DRY_RUN item, never raised (async invoke)
         error = _error_text(f"{type(exc).__name__}: {exc}")
+    _charge(
+        rt,
+        {**event, "source": "admin_dry_run"},
+        run_id=run_id,
+        started_at=started_at,
+        tracker=tracker,
+        kind="dry_run",
+        config=active,
+    )
     usage = tracker.summary()
     trace = tracker.trace_view()
     # The run log keeps dry runs too (status DRY_RUN*): they spend real tokens and
@@ -885,6 +1029,8 @@ def handler(event: Any, context: Any = None) -> dict[str, Any]:
     if not isinstance(event, dict):
         raise BadRequestError("event must be a JSON object")
     event = flatten_event(event)
+    # One id per invocation (never taken from the input): the AI spend charge id.
+    event["_attempt_id"] = str(getattr(context, "aws_request_id", "") or uuid.uuid4().hex)
     action = event.get("action")
     if action == "healthcheck":
         result = healthcheck()

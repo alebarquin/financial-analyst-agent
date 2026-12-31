@@ -13,7 +13,12 @@ group). API Gateway enforces the JWT authorizer on the routes as well.
 * ``GET  /admin/ai/dry-run/{id}``     poll the ``DRY_RUN`` item the agent writes
 * ``GET  /admin/ai/runs/{run_id}``    one run with its per-node trace
 * ``POST /admin/ai/transcripts/analyze`` start the analyst workflow on a stored
-                                      earnings call (``kind = transcript``)
+                                      earnings call (``kind = transcript``);
+                                      ``override_budget`` passes the monthly hard stop
+
+Spend (``ai_spend.py``): the month-to-date AI spend comes from the ledger item
+(one ``GetItem``; the first read of a month seeds it from the run log once).
+Model tests charge their few tokens to the same ledger.
 
 Responses never contain ARNs, account ids, table or function names.
 """
@@ -33,12 +38,20 @@ from boto3.dynamodb.conditions import Attr, Key
 from botocore.exceptions import BotoCoreError, ClientError
 
 from financial_analyst.agent import catalog, graph_spec
+from financial_analyst.agent.ai_spend import (
+    BudgetPolicy,
+    SpendLedger,
+    budget_view,
+    daily_count,
+    month_of,
+)
 from financial_analyst.agent.runtime_config import (
     BOUNDS,
     DRY_RUN_PK,
     DRY_RUN_TTL_SECONDS,
     NOTE_MAX_CHARS,
     PROMPT_MAX_CHARS,
+    USD_BOUNDS,
     ConfigConflictError,
     ConfigNotFoundError,
     ConfigValidationError,
@@ -72,10 +85,7 @@ ADMIN_MAX_BODY_BYTES = 32_768
 TEST_MODEL_MAX_TOKENS = 16
 TEST_MODEL_PROMPT = "Reply OK"
 RECENT_RUNS_LIMIT = 20
-SPEND_MAX_PAGES = 20
 RUN_LOOKUP_MAX_PAGES = 10
-# SKIPPED runs never called Bedrock.
-BILLABLE_STATUSES = frozenset({"SUCCEEDED", "FAILED"}) | DRY_RUN_STATUSES
 DRY_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 # Account-level Bedrock restriction (agreementAvailability NOT_AVAILABLE): no
 # form unlocks it, unlike a missing Anthropic use-case submission.
@@ -153,38 +163,29 @@ def _recent_runs(deps: ApiDeps) -> list[dict[str, Any]]:
     return [admin_run_view(i) for i in resp.get("Items", [])]
 
 
-def ai_spend(deps: ApiDeps, recent: list[dict[str, Any]], now: datetime) -> dict[str, Any]:
-    """Month-to-date AI spend measured from the stored token counts of every run."""
-    month = now.astimezone(UTC).strftime("%Y-%m")
-    total, count, truncated = Decimal(0), 0, False
-    kwargs: dict[str, Any] = {
-        "KeyConditionExpression": Key("PK").eq(AGENT_RUNS_PK) & Key("SK").begins_with(month),
-        "ProjectionExpression": "#s, estimated_cost_usd",
-        "ExpressionAttributeNames": {"#s": "status"},
-    }
-    for page in range(SPEND_MAX_PAGES):
-        resp = deps.store.table.query(**kwargs)
-        for item in resp.get("Items", []):
-            if item.get("status") not in BILLABLE_STATUSES:
-                continue
-            count += 1
-            total += Decimal(str(item.get("estimated_cost_usd") or 0))
-        if "LastEvaluatedKey" not in resp:
-            break
-        kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
-        truncated = page == SPEND_MAX_PAGES - 1
+def ai_spend(
+    deps: ApiDeps, recent: list[dict[str, Any]], now: datetime, config: RuntimeAIConfig
+) -> dict[str, Any]:
+    """Month-to-date AI spend (ledger), thresholds, state and today's safety-limit count."""
+    policy = BudgetPolicy.from_config(config)
+    spend = SpendLedger(deps.store.table).month_spend(month_of(now), now)
     recent_cost = sum(
         (Decimal(str(r.get("estimated_cost_usd") or 0)) for r in recent), start=Decimal(0)
     )
     return {
-        "month": month,
-        "month_to_date_usd": float(total.quantize(Decimal("0.000001"))),
+        **budget_view(spend, policy),
         "budget_limit_usd": deps.budget_limit_usd,
         "recent_runs_cost_usd": float(recent_cost.quantize(Decimal("0.000001"))),
         "recent_run_count": len(recent),
-        "run_count_mtd": count,
-        "truncated": truncated,
-        "source": "agent_runs",
+        "run_count_mtd": spend.run_count,
+        "charged_usd": float(spend.charged_usd),
+        "seed_usd": float(spend.seed_usd),
+        "seeded_at": spend.seeded_at,
+        "truncated": spend.seed_truncated,
+        "warning_alert_sent_at": spend.warning_alert_sent_at,
+        "hard_stop_alert_sent_at": spend.hard_stop_alert_sent_at,
+        "analyses_today": daily_count(deps.store.table, now),
+        "source": "ledger",
     }
 
 
@@ -198,16 +199,16 @@ def get_config(deps: ApiDeps) -> dict[str, Any]:
         "source": source,
         "builtin_default": _builtin(deps).as_dict(),
         "catalog": catalog.catalog_view(),
-        "bounds": {k: {"min": low, "max": high} for k, (low, high) in BOUNDS.items()},
+        "bounds": {
+            k: {"min": low, "max": high} for k, (low, high) in (BOUNDS | USD_BOUNDS).items()
+        },
         "limits": {
             "prompt_max_chars": PROMPT_MAX_CHARS,
             "note_max_chars": NOTE_MAX_CHARS,
-            "max_analyses_per_day": deps.max_analyses_per_day,
-            "max_analyses_per_company_per_day": deps.max_analyses_per_company_per_day,
         },
         "versions": store.list_versions(),
         "audit": store.list_audit(),
-        "spend": ai_spend(deps, recent, _now()),
+        "spend": ai_spend(deps, recent, _now(), config),
         "recent_runs": recent,
         "graph": graph_spec.graph_structure(),
         "transcript_graph": graph_spec.transcript_graph_structure(),
@@ -361,6 +362,10 @@ def check_model_access(deps: ApiDeps, body: Any) -> dict[str, Any]:
     usage = resp.get("usage") or {}
     content = ((resp.get("output") or {}).get("message") or {}).get("content") or []
     reply = "".join(str(c.get("text", "")) for c in content if isinstance(c, dict))[:40]
+    cost = catalog.estimate_cost_usd(
+        model_id, int(usage.get("inputTokens") or 0), int(usage.get("outputTokens") or 0)
+    )
+    _charge_model_test(deps, cost)
     return {
         **base,
         "ok": True,
@@ -368,11 +373,21 @@ def check_model_access(deps: ApiDeps, body: Any) -> dict[str, Any]:
         "latency_ms": int((resp.get("metrics") or {}).get("latencyMs") or latency_ms),
         "input_tokens": int(usage.get("inputTokens") or 0),
         "output_tokens": int(usage.get("outputTokens") or 0),
-        "estimated_cost_usd": catalog.estimate_cost_usd(
-            model_id, int(usage.get("inputTokens") or 0), int(usage.get("outputTokens") or 0)
-        ),
+        "estimated_cost_usd": cost,
         "reply": reply,
     }
+
+
+def _charge_model_test(deps: ApiDeps, cost: float) -> None:
+    """A model test spends real (tiny) tokens: charge them to the month once."""
+    now = _now()
+    try:
+        SpendLedger(deps.store.table).charge(
+            month_of(now), f"model-test#{uuid.uuid4().hex}", cost, now=now, kind="model_test",
+            source="admin",
+        )  # fmt: skip
+    except (ClientError, BotoCoreError):
+        log.warning("model test cost could not be charged to the AI spend ledger")
 
 
 # ---------------------------------------------------------------------------
@@ -497,13 +512,17 @@ QUARTER_RE = re.compile(r"^\d{4}Q[1-4]$")
 
 
 def start_transcript_analysis(deps: ApiDeps, body: Any, actor: str) -> dict[str, Any]:
-    """``POST /admin/ai/transcripts/analyze`` ``{"ticker", "quarter", "force"?}``: 202.
+    """``POST /admin/ai/transcripts/analyze``: 202, starts a transcript analysis.
 
-    Starts the analyst state machine with ``kind = transcript``; the guardrails
-    (dedupe, shared daily caps) run inside the workflow. Never returns the ARN.
+    Body ``{"ticker", "quarter", "force"?, "override_budget"?}``. Starts the
+    analyst state machine with ``kind = transcript``; the
+    guardrails (dedupe, monthly AI budget, daily safety limit) run inside the
+    workflow, exactly as for filings. ``override_budget`` (admin only; this
+    route requires the admin group) lets the run pass the monthly hard stop.
+    Never returns the ARN.
     """
     body = _object(body)
-    unknown = sorted(set(body) - {"ticker", "quarter", "force"})
+    unknown = sorted(set(body) - {"ticker", "quarter", "force", "override_budget"})
     if unknown:
         raise ApiError(400, f"unknown field(s): {', '.join(unknown)}")
     quarter = str(body.get("quarter") or "").strip().upper()
@@ -512,6 +531,9 @@ def start_transcript_analysis(deps: ApiDeps, body: Any, actor: str) -> dict[str,
     force = body.get("force", False)
     if not isinstance(force, bool):
         raise ApiError(400, "force must be true or false")
+    override_budget = body.get("override_budget", False)
+    if not isinstance(override_budget, bool):
+        raise ApiError(400, "override_budget must be true or false")
     company = find_watchlist_company(deps, body.get("ticker"))
     item = deps.store.table.get_item(
         Key={"PK": company_pk(company["cik"]), "SK": tr.transcript_sk(quarter)}
@@ -529,6 +551,8 @@ def start_transcript_analysis(deps: ApiDeps, body: Any, actor: str) -> dict[str,
         "force": force,
         "source": "admin",
     }
+    if override_budget:
+        payload["override_budget"] = True
     try:
         deps.sfn.start_execution(
             stateMachineArn=deps.analyst_state_machine_arn, name=name, input=json.dumps(payload)
@@ -536,7 +560,10 @@ def start_transcript_analysis(deps: ApiDeps, body: Any, actor: str) -> dict[str,
     except Exception as exc:
         log.warning("could not start a transcript analysis", extra={"error": redact(str(exc), 300)})
         raise ApiError(502, "could not start the analysis, try again later") from exc
-    log.info("transcript analysis started", extra={"ticker": ticker, "quarter": quarter})
+    log.info(
+        "transcript analysis started",
+        extra={"ticker": ticker, "quarter": quarter, "override_budget": override_budget},
+    )
     return {
         "execution_name": name,
         "status": "RUNNING",
@@ -544,4 +571,5 @@ def start_transcript_analysis(deps: ApiDeps, body: Any, actor: str) -> dict[str,
         "ticker": ticker,
         "quarter": quarter,
         "force": force,
+        "override_budget": override_budget,
     }

@@ -101,19 +101,30 @@ def test_api_lambda_gets_the_env_and_permissions_admin_py_reads():
         "AGENT_TIMEOUT_SECONDS",
         "BEDROCK_REGION",
         "BUDGET_LIMIT_USD",
-        "MAX_ANALYSES_PER_DAY",
-        "MAX_ANALYSES_PER_COMPANY_PER_DAY",
     ):
         assert re.search(rf"\b{name}\s+=", main), name
+    # The retired daily caps are gone everywhere (the runtime config holds the limits).
+    for retired in ("MAX_ANALYSES_PER_DAY", "MAX_ANALYSES_PER_COMPANY_PER_DAY"):
+        assert retired not in main and retired not in _read(AGENT / "main.tf")
     assert '"CONFIG#AI", "AUDIT#AI_CONFIG", "DRY_RUN"' in iam
+    assert 'values   = ["SPEND#AI#*"]' in iam  # AI spend ledger: seed + model-test charges
     assert 'actions   = ["lambda:InvokeFunction"]' in iam
     assert "resources = [var.agent_alias_arn]" in iam
     api_tf = _read(DEV / "api.tf")
-    assert "agent_alias_arn                  = module.agent.alias_arn" in api_tf
-    assert "enable_admin_dry_runs            = true" in api_tf
+    assert re.search(r"agent_alias_arn\s+= module\.agent\.alias_arn", api_tf)
+    assert re.search(r"enable_admin_dry_runs\s+= true", api_tf)
 
 
 def test_agent_writes_dry_run_items_but_never_the_config():
     iam = _read(AGENT / "iam.tf")
-    assert 'values   = ["COMPANY#*", "AGENT_RUNS", "GUARDRAIL#*", "DRY_RUN"]' in iam
+    assert 'values   = ["COMPANY#*", "AGENT_RUNS", "GUARDRAIL#*", "SPEND#AI#*", "DRY_RUN"]' in iam
     assert 'CONFIG#AI"' not in iam
+
+
+def test_agent_publishes_budget_alerts_to_the_alerts_topic_only():
+    iam, main = _read(AGENT / "iam.tf"), _read(AGENT / "main.tf")
+    block = iam[iam.index('sid       = "PublishBudgetAlerts"') :]
+    block = block[: block.index("}")]
+    assert 'actions   = ["sns:Publish"]' in block
+    assert "resources = [var.alerts_topic_arn]" in block
+    assert re.search(r"\bALERTS_TOPIC_ARN\s+=\s+var\.alerts_topic_arn", main)

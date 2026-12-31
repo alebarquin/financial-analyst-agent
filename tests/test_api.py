@@ -1577,7 +1577,7 @@ def test_agent_runs_newest_first_and_redacted(api):
     assert set(old) == {
         "run_id", "status", "ticker", "form", "accession", "model_id", "effort", "input_tokens",
         "output_tokens", "estimated_cost_usd", "started_at", "completed_at", "error", "reason",
-        "llm_calls", "config_version", "trace", "kind", "quarter",
+        "llm_calls", "config_version", "trace", "kind", "quarter", "detail",
     }  # fmt: skip
     assert old["kind"] == "filing" and old["quarter"] is None  # pre-transcript run items
     assert old["trace"] == []

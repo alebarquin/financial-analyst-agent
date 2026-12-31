@@ -2,7 +2,8 @@
 # Automatic trigger: the ingest Lambda puts a FilingIngested event on this
 # custom bus when it stores a NEW, recent 10-K / 10-Q (backfills and re-ingests
 # never emit); the rule starts the analyst state machine. Custom events cost
-# $1 per million; the guardrails still dedupe and cap the daily analyses.
+# $1 per million; the guardrails still dedupe, enforce the monthly AI spend
+# hard stop (never overridable from these events) and the daily safety limit.
 ###############################################################################
 resource "aws_cloudwatch_event_bus" "events" {
   name = local.event_bus_name

@@ -228,18 +228,6 @@ variable "budget_limit_usd" {
   default     = 10
 }
 
-variable "max_analyses_per_day" {
-  description = "Agent guardrail shown in the admin panel (keep equal to the agent module)."
-  type        = number
-  default     = 20
-}
-
-variable "max_analyses_per_company_per_day" {
-  description = "Agent guardrail shown in the admin panel (keep equal to the agent module)."
-  type        = number
-  default     = 3
-}
-
 ###############################################################################
 # Earnings call transcripts (GET /status)
 ###############################################################################

@@ -1640,6 +1640,14 @@ h3 {
   background: linear-gradient(90deg, var(--ok), var(--cyan));
 }
 
+.progress-fill.progress-ok {
+  background: linear-gradient(90deg, var(--ok), var(--cyan));
+}
+
+.progress-fill.progress-danger {
+  background: var(--danger);
+}
+
 .progress-indeterminate {
   width: 35%;
   animation: indeterminate 1.4s ease-in-out infinite;

@@ -11,7 +11,6 @@ from langchain_core.messages import ToolMessage
 
 from financial_analyst.agent import catalog, email_report, graph, handler
 from financial_analyst.agent.graph import AgentDeps, RunTracker, parse_analysis_json
-from financial_analyst.agent.guardrails import Limits
 from financial_analyst.agent.repository import AGENT_RUNS_PK, AgentRepository, analysis_sk
 from financial_analyst.agent.schemas import AnalysisOutput, estimate_cost_usd
 from financial_analyst.agent.settings import AgentSettings, uses_adaptive_thinking
@@ -82,7 +81,6 @@ def _settings(**overrides) -> AgentSettings:
         "table_name": TABLE,
         "bucket_name": BUCKET,
         "model_id": HAIKU_5_5,
-        "limits": Limits(per_day=20, per_company_per_day=3),
     }
     return AgentSettings(**{**base, **overrides})
 
@@ -403,10 +401,11 @@ def test_check_guardrails_then_run_analysis(runtime, aws):
     assert skipped["Item"]["status"] == "SKIPPED"
 
 
-def test_run_analysis_checks_guardrails_itself_when_not_reserved(runtime):
-    runtime.deps.settings = _settings(limits=Limits(per_day=0, per_company_per_day=3))
+def test_run_analysis_checks_guardrails_itself_when_not_reserved(runtime, aws):
+    # The anti-runaway safety limit (200 / UTC day by default) is exhausted.
+    aws["table"].put_item(Item={"PK": "GUARDRAIL#DAILY#2026-12-31", "SK": "GLOBAL", "count": 200})
     result = handler.handler({"action": "run_analysis", "ticker": "AAPL"})
-    assert result["status"] == "SKIPPED" and result["reason"] == "global_daily_limit"
+    assert result["status"] == "SKIPPED" and result["reason"] == "daily_safety_limit"
 
 
 def test_unknown_company_is_a_clean_skip(runtime):

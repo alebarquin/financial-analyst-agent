@@ -46,7 +46,8 @@ data "aws_iam_policy_document" "agent" {
     resources = ["${aws_cloudwatch_log_group.agent.arn}:*"]
   }
 
-  # Watchlist, filing index, financial rows, analyses, run log, daily counters.
+  # Watchlist, filing index, financial rows, analyses, run log, daily counter,
+  # AI spend ledger and the runtime config.
   statement {
     sid       = "ReadTable"
     effect    = "Allow"
@@ -55,8 +56,9 @@ data "aws_iam_policy_document" "agent" {
   }
 
   # Writes only to the partitions the agent owns: analysis items (COMPANY#),
-  # the run log (AGENT_RUNS), the guardrail counters (GUARDRAIL#DAILY#...,
-  # updated in one TransactWriteItems, which is authorized per item) and the
+  # the run log (AGENT_RUNS), the daily safety-limit counter (GUARDRAIL#DAILY#...),
+  # the month-to-date AI spend ledger (SPEND#AI#<YYYY-MM>: charge marker + total
+  # in one TransactWriteItems, which is authorized per item) and the
   # admin-panel dry-run results (DRY_RUN). The runtime config (CONFIG#AI) is
   # read-only here: only the API Lambda writes it. DeleteItem removes stale
   # GUIDANCE#<quarter>#<nn> items when a re-analysis yields fewer guidance items.
@@ -69,8 +71,17 @@ data "aws_iam_policy_document" "agent" {
     condition {
       test     = "ForAllValues:StringLike"
       variable = "dynamodb:LeadingKeys"
-      values   = ["COMPANY#*", "AGENT_RUNS", "GUARDRAIL#*", "DRY_RUN"]
+      values   = ["COMPANY#*", "AGENT_RUNS", "GUARDRAIL#*", "SPEND#AI#*", "DRY_RUN"]
     }
+  }
+
+  # Once-per-month AI budget alerts (warning / hard stop) to the existing
+  # alerts topic only.
+  statement {
+    sid       = "PublishBudgetAlerts"
+    effect    = "Allow"
+    actions   = ["sns:Publish"]
+    resources = [var.alerts_topic_arn]
   }
 
   # Filing HTML and the stored earnings call transcripts (read-only).

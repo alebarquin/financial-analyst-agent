@@ -5,9 +5,12 @@ New items (same table, see ``ingest/store.py`` for the existing ones):
 * ``COMPANY#<cik10>`` / ``ANALYSIS#<filing_date>#<accession>``  analysis summary
   (latest analysis = ``Query`` on ``ANALYSIS#`` descending, ``Limit=1``;
   a forced re-run overwrites the item, S3 keeps every version)
-* ``AGENT_RUNS`` / ``<started_at>#<run_id>``                    run log (90-day TTL)
-* ``GUARDRAIL#DAILY#<YYYY-MM-DD>`` / ``GLOBAL`` | ``COMPANY#<ticker>``  daily
-  counters (``guardrails.py``, 7-day TTL)
+* ``AGENT_RUNS`` / ``<started_at>#<run_id>``                    run log (90-day TTL);
+  ``spend_recorded`` = true marks runs whose cost is in the AI spend ledger
+* ``GUARDRAIL#DAILY#<YYYY-MM-DD>`` / ``GLOBAL``  daily safety-limit counter
+  (``guardrails.py``, 7-day TTL)
+* ``SPEND#AI#<YYYY-MM>`` / ``TOTAL`` | ``CHARGE#<id>``  month-to-date AI spend
+  ledger (``ai_spend.py``)
 
 * ``COMPANY#<cik10>`` / ``TRANSCRIPT_ANALYSIS#<YYYYQn>``  earnings call analysis
   (``TRANSCRIPT#<YYYYQn>`` items are written by the ingest worker); the structured
@@ -31,6 +34,7 @@ from typing import Any
 
 from boto3.dynamodb.conditions import Key
 
+from financial_analyst.agent.ai_spend import RUN_FLAG
 from financial_analyst.api.service import sec_filing_url
 from financial_analyst.ingest import transcripts as tr
 from financial_analyst.ingest.store import Store, company_pk, filing_prefix, json_default
@@ -302,5 +306,8 @@ class AgentRepository:
                 "run_id": run_id,
                 "started_at": started_at,
                 "expires_at": now_epoch + RUN_TTL_DAYS * 86_400,
+                # Written by ledger-aware code: the cost is charged separately
+                # (ai_spend.py), so the month seed must not count it again.
+                RUN_FLAG: True,
             }
         )

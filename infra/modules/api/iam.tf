@@ -128,6 +128,22 @@ data "aws_iam_policy_document" "api" {
     }
   }
 
+  # Month-to-date AI spend ledger (SPEND#AI#<YYYY-MM>): the first read of a
+  # month seeds its total once from the run log, and model tests charge their
+  # tokens (marker Put + total Update in one TransactWriteItems).
+  statement {
+    sid       = "AiSpendLedgerWrites"
+    effect    = "Allow"
+    actions   = ["dynamodb:PutItem", "dynamodb:UpdateItem"]
+    resources = [var.table_arn]
+
+    condition {
+      test     = "ForAllValues:StringLike"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["SPEND#AI#*"]
+    }
+  }
+
   # POST /admin/ai/test-model: a 16-token Converse call (authorized as InvokeModel).
   statement {
     sid       = "BedrockTestAllowlistedModels"

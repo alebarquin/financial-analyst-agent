@@ -7,7 +7,8 @@ Routes (see infra/modules/api):
                  /companies/{ticker}/transcripts, /companies/{ticker}/transcripts/{quarter},
                  /companies/{ticker}/guidance
 * JWT (Cognito): POST /companies, DELETE /companies/{ticker},
-                 POST /companies/{ticker}/analyze (starts the AI analyst)
+                 POST /companies/{ticker}/analyze (starts the AI analyst;
+                 ``override_budget`` requires the ``admin`` group)
 * JWT + admin group: /admin/ai/* (admin panel, see ``admin.py``)
 
 API Gateway enforces the JWT authorizer; the handler additionally refuses the
@@ -128,7 +129,8 @@ def _list_analyses(deps, event, params):
 
 def _analyze(deps, event, params):
     _require_jwt(event)
-    return 202, service.start_analysis(deps, params["ticker"], _body(event))
+    is_admin = admin.ADMIN_GROUP in admin.groups_of(admin.jwt_claims(event))
+    return 202, service.start_analysis(deps, params["ticker"], _body(event), is_admin=is_admin)
 
 
 def _agent_runs(deps, event, params):
@@ -327,10 +329,6 @@ def build_api_deps() -> ApiDeps:
         agent_effort=env.get("AGENT_DEFAULT_EFFORT", ""),
         agent_timeout_seconds=int(_env_number(env, "AGENT_TIMEOUT_SECONDS", 300, 1, 900)),
         budget_limit_usd=_env_number(env, "BUDGET_LIMIT_USD", 10.0, 0, 100_000),
-        max_analyses_per_day=int(_env_number(env, "MAX_ANALYSES_PER_DAY", 20, 0, 1000)),
-        max_analyses_per_company_per_day=int(
-            _env_number(env, "MAX_ANALYSES_PER_COMPANY_PER_DAY", 3, 0, 1000)
-        ),
         bedrock_factory=lambda: _bedrock_client(env),
         lambda_factory=lambda: boto3.client("lambda"),
         transcripts_queue_url=env.get("TRANSCRIPTS_QUEUE_URL", ""),
