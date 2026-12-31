@@ -41,9 +41,13 @@ def appspec(function_name: str, current: str = "3", target: str = "4") -> str:
     )
 
 
+SHA256 = "196c6c6487b7a1f0a9eb5610acba31ac0acb144a9850acb916f407ae82b455c8"
+
+
 class FakeCodeDeploy:
-    def __init__(self, content: str | None) -> None:
+    def __init__(self, content: str | None, info: dict[str, Any] | None = None) -> None:
         self.content = content
+        self.info = info or {}
         self.reported: list[dict[str, Any]] = []
         self.fail_get = False
 
@@ -51,14 +55,26 @@ class FakeCodeDeploy:
         assert deploymentId == "d-ABC123"
         if self.fail_get:
             raise RuntimeError("AccessDenied for arn:aws:iam::123456789012:role/x")
-        revision = {"revisionType": "AppSpecContent"}
+        revision: dict[str, Any] = {"revisionType": "AppSpecContent"}
         if self.content is not None:
             revision["appSpecContent"] = {"content": self.content}
-        return {"deploymentInfo": {"deploymentId": deploymentId, "revision": revision}}
+        return {"deploymentInfo": {"deploymentId": deploymentId, "revision": revision, **self.info}}
 
     def put_lifecycle_event_hook_execution_status(self, **kwargs: Any) -> dict[str, Any]:
         self.reported.append(kwargs)
         return {"lifecycleEventHookExecutionId": kwargs["lifecycleEventHookExecutionId"]}
+
+
+def aws_codedeploy(group: Any = "api", description: Any = "CD: api v1 -> v2") -> FakeCodeDeploy:
+    """The real GetDeployment shape: only the AppSpec sha256 is returned, never its content."""
+    info: dict[str, Any] = {
+        "applicationName": "financial-analyst-agent-lambdas",
+        "deploymentGroupName": group,
+        "revision": {"revisionType": "AppSpecContent", "appSpecContent": {"sha256": SHA256}},
+    }
+    if description is not None:
+        info["description"] = description
+    return FakeCodeDeploy(None, info)
 
 
 class FakeLambda:
@@ -251,6 +267,73 @@ def test_service_falls_back_to_project_prefix():
     assert hook.service_for("financial-analyst-agent-ingest", {}) == "ingest"
     with pytest.raises(hook.SmokeTestError):
         hook.service_for("financial-analyst-agent-other", {})
+
+
+# --- real GetDeployment shape (no inline AppSpec content) ----------------------
+def test_real_aws_shape_resolves_target_from_group_and_description():
+    cd = aws_codedeploy()
+    lam = FakeLambda(API_OK)
+    result = hook.handle(EVENT, cd, lam, ENV)
+    assert reported(cd) == "Succeeded"
+    assert result["service"] == "api"
+    assert (result["version"], result["previous_version"]) == ("2", "1")
+    assert {(c["FunctionName"], c["Qualifier"]) for c in lam.calls} == {
+        ("financial-analyst-agent-api", "2")
+    }
+
+
+def test_read_target_from_description():
+    target = hook.read_target(aws_codedeploy("ingest", "CD: ingest v12 -> v13"), "d-ABC123", ENV)
+    assert target == hook.Target(
+        function_name="financial-analyst-agent-ingest",
+        target_version="13",
+        current_version="12",
+        alias="live",
+    )
+
+
+def test_read_target_group_falls_back_to_project_prefix():
+    env = {"PROJECT_PREFIX": "demo-"}
+    target = hook.read_target(
+        aws_codedeploy("scheduler", "CD: scheduler v3 -> v4"), "d-ABC123", env
+    )
+    assert target.function_name == "demo-scheduler"
+
+
+def test_read_target_defaults_to_os_environ(monkeypatch):
+    monkeypatch.setenv("API_FUNCTION_NAME", "custom-api")
+    assert hook.read_target(aws_codedeploy(), "d-ABC123").function_name == "custom-api"
+
+
+def test_inline_appspec_takes_precedence_over_description():
+    cd = FakeCodeDeploy(
+        appspec("financial-analyst-agent-api", "5", "6"),
+        {"deploymentGroupName": "api", "description": "CD: api v1 -> v2"},
+    )
+    target = hook.read_target(cd, "d-ABC123", ENV)
+    assert (target.target_version, target.current_version) == ("6", "5")
+
+
+@pytest.mark.parametrize(
+    "description", [None, "", "manual deploy", "CD: api v1 to v2", "CD: api vX -> vY"]
+)
+def test_missing_or_malformed_description_reports_failed(description):
+    cd = aws_codedeploy(description=description)
+    lam = FakeLambda(API_OK)
+    assert hook.handle(EVENT, cd, lam, ENV)["status"] == "Failed"
+    assert reported(cd) == "Failed" and lam.calls == []
+    with pytest.raises(hook.SmokeTestError, match="description"):
+        hook.read_target(aws_codedeploy(description=description), "d-ABC123", ENV)
+
+
+@pytest.mark.parametrize("group", [None, "", "other", "API"])
+def test_unknown_deployment_group_reports_failed(group):
+    cd = aws_codedeploy(group=group)
+    lam = FakeLambda(API_OK)
+    result = hook.handle(EVENT, cd, lam, ENV)
+    assert result["status"] == "Failed" and reported(cd) == "Failed" and lam.calls == []
+    with pytest.raises(hook.SmokeTestError, match="deployment group"):
+        hook.read_target(aws_codedeploy(group=group), "d-ABC123", ENV)
 
 
 def test_lambda_entry_point(monkeypatch):

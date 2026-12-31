@@ -1366,3 +1366,51 @@ def test_deployment_view_tolerates_missing_appspec():
     )
     assert (view["version"], view["previous_version"], view["started_at"]) == (None, None, None)
     assert view["rolled_back"] is False
+
+
+# Real BatchGetDeployments shape: the AppSpec content is never echoed back.
+AWS_REVISION = {
+    "revisionType": "AppSpecContent",
+    "appSpecContent": {
+        "sha256": "196c6c6487b7a1f0a9eb5610acba31ac0acb144a9850acb916f407ae82b455c8"
+    },
+}
+
+
+def test_deployments_versions_from_description_on_real_aws_shape(api):
+    fake = FakeCodeDeploy(
+        [
+            _info(
+                "d-AWS",
+                "api",
+                "Succeeded",
+                5,
+                revision=AWS_REVISION,
+                description="CD: api v1 -> v2",
+            )
+        ]
+    )
+    code, body = call(with_codedeploy(api, fake), "GET", "/deployments")
+    assert code == 200
+    (deployment,) = body["deployments"]
+    assert (deployment["version"], deployment["previous_version"]) == ("2", "1")
+    assert "sha256" not in json.dumps(body)
+
+
+@pytest.mark.parametrize("description", [None, "", "manual deploy", "CD: api v1 to v2"])
+def test_deployment_view_without_versions_in_description(description):
+    view = service.deployment_view(
+        {"deploymentId": "d-X", "revision": AWS_REVISION, "description": description}
+    )
+    assert (view["version"], view["previous_version"]) == (None, None)
+
+
+def test_deployment_view_prefers_inline_appspec_over_description():
+    view = service.deployment_view(
+        {
+            "deploymentId": "d-X",
+            "revision": {"appSpecContent": {"content": _appspec("5", "6")}},
+            "description": "CD: api v1 -> v2",
+        }
+    )
+    assert (view["version"], view["previous_version"]) == ("6", "5")

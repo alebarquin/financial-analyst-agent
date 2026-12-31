@@ -4,10 +4,12 @@ CodeDeploy invokes this function (``financial-analyst-agent-deploy-hook``) with:
 
     {"DeploymentId": "d-...", "LifecycleEventHookExecutionId": "..."}
 
-before any traffic moves to the new version. The hook reads the deployment's
-AppSpec (``Name`` and ``TargetVersion`` of the ``AWS::Lambda::Function``
-resource), invokes ``Name:TargetVersion`` directly (the ``live`` alias still
-points at the old version, so users are never affected) and reports
+before any traffic moves to the new version. The hook resolves the target
+function and version (from the deployment group and its ``"CD: <service>
+vN -> vM"`` description, since GetDeployment never returns the inline AppSpec
+content; inline AppSpec content is still used if present), invokes
+``Name:TargetVersion`` directly (the ``live`` alias still points at the old
+version, so users are never affected) and reports
 ``Succeeded`` or ``Failed`` back to CodeDeploy:
 
 * api: synthetic HTTP API v2.0 events ``GET /health`` (HTTP 200 and
@@ -26,6 +28,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from functools import lru_cache
@@ -40,6 +43,9 @@ SUCCEEDED = "Succeeded"
 FAILED = "Failed"
 SERVICES = ("api", "ingest", "scheduler")
 HOOK_USER_AGENT = "codedeploy-pre-traffic-hook"
+# Matches the description written by scripts/deploy_lambdas.py:
+# "CD: {service} v{current} -> v{target}".
+DESCRIPTION_RE = re.compile(r"\bv(\d+)\s*->\s*v(\d+)\b")
 
 
 class SmokeTestError(RuntimeError):
@@ -92,13 +98,44 @@ def parse_appspec(content: str) -> Target:
     raise SmokeTestError("AppSpec has no AWS::Lambda::Function resource")
 
 
-def read_target(codedeploy: Any, deployment_id: str) -> Target:
+def function_for_group(group: Any, env: Mapping[str, str]) -> str:
+    """Map a deployment group (api / ingest / scheduler) onto its function name."""
+    if group not in SERVICES:
+        raise SmokeTestError("the deployment group is not one this hook knows")
+    explicit = env.get(f"{group.upper()}_FUNCTION_NAME")
+    return explicit or f"{env.get('PROJECT_PREFIX', 'financial-analyst-agent-')}{group}"
+
+
+def read_target(
+    codedeploy: Any,
+    deployment_id: str,
+    env: Mapping[str, str] | None = None,
+) -> Target:
+    """Resolve the function and versions a deployment shifts traffic between.
+
+    GetDeployment never echoes ``appSpecContent.content`` (only its ``sha256``),
+    so the target is normally resolved from the deployment group and the
+    description written by ``scripts/deploy_lambdas.py``
+    (``"CD: {service} v{current} -> v{target}"``). Inline AppSpec content is
+    still honoured when present.
+    """
+    env = os.environ if env is None else env
     info = codedeploy.get_deployment(deploymentId=deployment_id)["deploymentInfo"]
     revision = info.get("revision") or {}
     content = (revision.get("appSpecContent") or {}).get("content")
-    if not content:
-        raise SmokeTestError("deployment has no inline AppSpec content")
-    return parse_appspec(content)
+    if content:
+        return parse_appspec(content)
+    match = DESCRIPTION_RE.search(str(info.get("description") or ""))
+    if not match:
+        raise SmokeTestError(
+            "deployment has no inline AppSpec content and no 'vN -> vM' description"
+        )
+    return Target(
+        function_name=function_for_group(info.get("deploymentGroupName"), env),
+        target_version=match.group(2),
+        current_version=match.group(1),
+        alias="live",
+    )
 
 
 def service_for(function_name: str, env: Mapping[str, str]) -> str:
@@ -241,7 +278,7 @@ def handle(
 
     status, checks, service, target = FAILED, [], None, None
     try:
-        target = read_target(codedeploy, deployment_id)
+        target = read_target(codedeploy, deployment_id, env)
         service = service_for(target.function_name, env)
         checks = run_checks(lambda_client, service, target)
         status = SUCCEEDED if checks and all(c.ok for c in checks) else FAILED
