@@ -23,7 +23,7 @@ RUN set -eux; \
 COPY requirements-agent.txt /tmp/requirements-agent.txt
 RUN set -eux; \
     python -m pip install --no-cache-dir --upgrade pip 'setuptools>=78.1.1'; \
-    find /var/lang /usr -depth -name 'setuptools-70.3.0*' -exec rm -rf {} +; \
+    python -c 'import pathlib, shutil; [shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink() for root in ("/var/lang", "/usr") for p in sorted(pathlib.Path(root).rglob("setuptools-70.3.0*")) if p.exists() or p.is_symlink()]'; \
     python -m pip install --no-cache-dir --only-binary=:all: \
         --target "${LAMBDA_TASK_ROOT}" -r /tmp/requirements-agent.txt; \
     rm -f /tmp/requirements-agent.txt
