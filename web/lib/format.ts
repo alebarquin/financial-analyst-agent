@@ -157,3 +157,33 @@ export function friendlyAlarmName(name: string | null | undefined): string {
   const words = stripped.replace(/[-_]+/g, " ").trim();
   return words.charAt(0).toUpperCase() + words.slice(1);
 }
+
+/** Per-run LLM cost: "$0.0024" (4 decimals; tiny amounts never read as $0). */
+export function formatCostUsd(value: Num): string {
+  if (!isNum(value)) return DASH;
+  if (value > 0 && value < 0.0001) return "<$0.0001";
+  return `$${value.toFixed(value >= 1 ? 2 : 4)}`;
+}
+
+/** "10-K · FY2025" or "10-Q · Q3 FY2025". */
+export function filingLabel(form: string | null, fiscalYear: number | null, fiscalPeriod?: string | null): string {
+  const parts = [form ?? "Filing"];
+  if (fiscalYear !== null) {
+    parts.push(fiscalPeriod && /^Q[1-4]$/.test(fiscalPeriod) ? `${fiscalPeriod} FY${fiscalYear}` : `FY${fiscalYear}`);
+  }
+  return parts.join(" · ");
+}
+
+/** "us.anthropic.claude-haiku-5-5" -> "Claude Haiku 5.5" (raw id kept as a tooltip). */
+export function friendlyModelName(modelId: string | null | undefined): string {
+  if (!modelId) return DASH;
+  const claude = /claude-([a-z]+)-(\d+)-(\d+)(?:-\d{8})?/.exec(modelId);
+  if (claude) {
+    const family = claude[1] ?? "";
+    return `Claude ${family.charAt(0).toUpperCase()}${family.slice(1)} ${claude[2]}.${claude[3]}`;
+  }
+  if (modelId.includes("nova-2-lite")) return "Amazon Nova 2 Lite";
+  if (modelId.includes("nova-lite")) return "Amazon Nova Lite";
+  if (modelId.includes("nova-micro")) return "Amazon Nova Micro";
+  return modelId;
+}

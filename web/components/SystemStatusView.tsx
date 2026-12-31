@@ -2,6 +2,7 @@
 
 import {
   Bell,
+  Bot,
   CalendarClock,
   CircleCheck,
   Database,
@@ -14,18 +15,28 @@ import {
   Siren,
   TriangleAlert,
 } from "lucide-react";
+import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { api } from "@/lib/api";
 import {
+  formatCostUsd,
   formatCount,
   formatDate,
   formatDateTime,
   formatMoney,
   formatRelative,
   friendlyAlarmName,
+  friendlyModelName,
 } from "@/lib/format";
 import { useAsync, useNow } from "@/lib/hooks";
-import type { AlarmView, DeploymentsResponse, DeploymentView, StatusResponse } from "@/lib/types";
+import type {
+  AgentRun,
+  AgentRunsResponse,
+  AlarmView,
+  DeploymentsResponse,
+  DeploymentView,
+  StatusResponse,
+} from "@/lib/types";
 import { ErrorState, Skeleton, StatusDot } from "./ui";
 
 const AUTO_REFRESH_MS = 60_000;
@@ -67,14 +78,18 @@ export function SystemStatusView() {
   const status = useAsync((signal) => api.status(signal), "status");
   // Separate request: deployment history never blocks the pipeline status.
   const deployments = useAsync((signal) => api.deployments(signal), "deployments");
+  // Separate request as well: the AI agent run log never blocks the status page.
+  const agentRuns = useAsync((signal) => api.agentRuns(signal), "agent-runs");
   const { reload: reloadStatus } = status;
   const { reload: reloadDeployments } = deployments;
+  const { reload: reloadAgentRuns } = agentRuns;
   const reload = useCallback(
     (silent?: boolean) => {
       reloadStatus(silent);
       reloadDeployments(silent);
+      reloadAgentRuns(silent);
     },
-    [reloadStatus, reloadDeployments],
+    [reloadStatus, reloadDeployments, reloadAgentRuns],
   );
   const now = useNow(10_000);
   const [loadedAt, setLoadedAt] = useState<number | null>(null);
@@ -99,7 +114,7 @@ export function SystemStatusView() {
       <div>
         <h1 className="page-title">System status</h1>
         <p className="page-sub">
-          Live view of the ingestion pipeline and its deployments.
+          Live view of the ingestion pipeline, the AI analyst and their deployments.
           {loadedAt && <> Updated {formatRelative(new Date(loadedAt).toISOString(), now)}.</>}
         </p>
       </div>
@@ -246,16 +261,118 @@ export function SystemStatusView() {
         )}
       </section>
 
-      <DeploymentsPanel
-        data={deployments.data}
-        error={deployments.error}
-        now={now}
-      />
+      <div className="grid-2 status-panels">
+        <AgentRunsPanel data={agentRuns.data} error={agentRuns.error} now={now} />
+        <DeploymentsPanel data={deployments.data} error={deployments.error} now={now} />
+      </div>
     </>
   );
 }
 
-const SERVICE_LABELS: Record<string, string> = { api: "API", ingest: "Ingest", scheduler: "Scheduler" };
+const SERVICE_LABELS: Record<string, string> = {
+  api: "API",
+  ingest: "Ingest",
+  scheduler: "Scheduler",
+  agent: "AI agent",
+};
+
+function runTone(r: AgentRun): "ok" | "warn" | "danger" {
+  if (r.status === "SUCCEEDED") return "ok";
+  if (r.status === "FAILED") return "danger";
+  return "warn";
+}
+
+const RUN_REASONS: Record<string, string> = {
+  already_analyzed: "Already analyzed",
+  global_daily_limit: "Daily limit reached",
+  company_daily_limit: "Company daily limit reached",
+  not_found: "Nothing to analyze",
+};
+
+function AgentRunsPanel({ data, error, now }: { data: AgentRunsResponse | null; error: Error | null; now: number }) {
+  const runs = data?.runs ?? [];
+  const spent = runs.reduce((sum, r) => sum + (r.estimated_cost_usd ?? 0), 0);
+  return (
+    <section className="card panel">
+      <div className="panel-head">
+        <h2 className="panel-title">
+          <Bot size={17} /> AI agent runs
+        </h2>
+        {runs.length > 0 && (
+          <span className="muted" style={{ fontSize: "0.8rem" }}>
+            Step Functions · last {runs.length} · {formatCostUsd(spent)} in tokens
+          </span>
+        )}
+      </div>
+      {!data && !error ? (
+        <Skeleton height={80} />
+      ) : !data ? (
+        <div className="notice notice-warn">
+          <TriangleAlert size={16} /> The agent run log is unavailable right now.
+        </div>
+      ) : runs.length === 0 ? (
+        <div className="chart-empty" style={{ height: 80 }}>
+          No analyses yet: new 10-K / 10-Q filings trigger one automatically
+        </div>
+      ) : (
+        <div className="alarm-grid">
+          {runs.map((r) => (
+            <AgentRunCard key={r.run_id} run={r} now={now} />
+          ))}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function AgentRunCard({ run: r, now }: { run: AgentRun; now: number }) {
+  const tone = runTone(r);
+  const status = r.status ?? "Unknown";
+  const tokens =
+    r.input_tokens !== null || r.output_tokens !== null
+      ? `${formatCount(r.input_tokens)} in / ${formatCount(r.output_tokens)} out`
+      : null;
+  return (
+    <div className={`alarm-card${tone === "danger" ? " alarm" : ""}`} title={r.error ?? undefined}>
+      <div className="row" style={{ justifyContent: "space-between", gap: "0.5rem" }}>
+        <span className="row">
+          <StatusDot status={tone} title={status} />
+          {r.ticker ? (
+            <Link href={`/company/${encodeURIComponent(r.ticker)}`} className="link">
+              <strong style={{ fontSize: "0.9rem" }}>{r.ticker}</strong>
+            </Link>
+          ) : (
+            <strong style={{ fontSize: "0.9rem" }}>—</strong>
+          )}
+          {r.form && <span className="pill pill-mono">{r.form}</span>}
+        </span>
+        <span className={`pill pill-${tone === "ok" ? "ok" : tone === "danger" ? "danger" : "warn"}`}>{status}</span>
+      </div>
+      {r.model_id && (
+        <span className="muted" style={{ fontSize: "0.78rem" }} title={r.model_id}>
+          {friendlyModelName(r.model_id)}
+          {r.effort ? ` · ${r.effort} effort` : ""}
+        </span>
+      )}
+      {tokens && (
+        <span className="num" style={{ fontSize: "0.8rem" }}>
+          {tokens} · {formatCostUsd(r.estimated_cost_usd)}
+        </span>
+      )}
+      <span className="muted" style={{ fontSize: "0.78rem" }}>
+        Started {formatDateTime(r.started_at)} ({formatRelative(r.started_at, now)})
+      </span>
+      {r.status === "SKIPPED" && r.reason && (
+        <span className="muted" style={{ fontSize: "0.78rem" }}>
+          {RUN_REASONS[r.reason] ?? r.reason}
+        </span>
+      )}
+      {r.error && (
+        <span style={{ fontSize: "0.75rem", color: "var(--danger)", overflowWrap: "anywhere" }}>{r.error}</span>
+      )}
+    </div>
+  );
+}
 
 function deploymentTone(d: DeploymentView): "ok" | "warn" | "danger" {
   if (d.status === "Succeeded") return d.rolled_back ? "danger" : "ok";

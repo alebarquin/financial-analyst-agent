@@ -5,8 +5,8 @@ Next.js 15 frontend for the dashboard HTTP API (`src/financial_analyst/api`).
 | Route | What it shows |
 |---|---|
 | `/` | Watchlist: cards or table, filter, sector pills, sort, add / remove (admin) |
-| `/company/[ticker]` | Annual / quarterly KPIs, charts, normalized line items, SEC filings |
-| `/status` | Scheduler, queue / DLQ depth, alarms, month-to-date cost, CodeDeploy deployments |
+| `/company/[ticker]` | Annual / quarterly KPIs, charts, normalized line items, SEC filings, **AI Analyst Memo** (summary, strengths, risks, red flags with evidence + SEC links, outlook, confidence, model / effort / tokens / cost; history selector; admin *Analyze now* with live progress) |
+| `/status` | Scheduler, queue / DLQ depth, alarms, month-to-date cost, AI agent runs, CodeDeploy deployments |
 | `/about` | Interactive architecture diagram and stack |
 
 ## Run locally
@@ -35,8 +35,8 @@ Add the dashboard origin (e.g. `http://localhost:3000`, the Vercel URL) to the A
 Admin sign-in is a small fetch-only Cognito client (`lib/auth.ts`): `USER_PASSWORD_AUTH`,
 the `NEW_PASSWORD_REQUIRED` challenge for the first login with an admin-created temporary
 password, optional TOTP, refresh and token revocation. Tokens live in `sessionStorage` only
-and are sent as `Authorization: Bearer <idToken>` on `POST /companies` and
-`DELETE /companies/{ticker}`.
+and are sent as `Authorization: Bearer <idToken>` on `POST /companies`,
+`DELETE /companies/{ticker}` and `POST /companies/{ticker}/analyze`.
 
 ## Checks
 

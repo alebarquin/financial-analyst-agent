@@ -3,6 +3,12 @@
 Returns ``{"batchItemFailures": [...]}`` (ReportBatchItemFailures): only failed
 messages are retried and, after ``maxReceiveCount`` receives, moved to the DLQ.
 Malformed messages are reported as failures, never dropped silently.
+
+Phase 4: when a filing becomes ``INGESTED`` for the first time (not a re-ingest
+or redelivery), is a 10-K or 10-Q and was filed recently (backfills never
+trigger analyses), a ``FilingIngested`` event goes to ``EVENT_BUS_NAME``; an
+EventBridge rule starts the AI analyst state machine. Best effort: a missing
+bus or an EventBridge error is logged and never fails the ingestion.
 """
 
 from __future__ import annotations
@@ -11,7 +17,7 @@ import gzip
 import json
 import logging
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 from financial_analyst.ingest import store as st
@@ -20,6 +26,10 @@ from financial_analyst.ingest.runtime import Deps, build_deps
 from financial_analyst.ingest.xbrl import ANNUAL, QUARTERLY, YTD, base_form, normalize_filing
 
 log = logging.getLogger(__name__)
+
+EVENT_SOURCE = "financial-analyst-agent.ingest"
+EVENT_DETAIL_TYPE = "FilingIngested"
+ANALYZABLE_FORMS = frozenset({"10-K", "10-Q"})
 
 
 class XbrlFactsNotAvailableError(RuntimeError):
@@ -123,7 +133,7 @@ def process_message(deps: Deps, msg: FilingMessage) -> dict[str, Any]:
         t: sum(1 for r in norm.rows if r["period_type"] == t) for t in (ANNUAL, QUARTERLY, YTD)
     }
     # Status last: it is the commit marker for this filing.
-    deps.store.mark_filing(
+    previous = deps.store.mark_filing(
         msg.cik,
         msg.filing_date,
         msg.accession,
@@ -147,7 +157,9 @@ def process_message(deps: Deps, msg: FilingMessage) -> dict[str, Any]:
             "primary_document_key": primary_key,
             "companyfacts_source": source,
         },
+        return_old=True,
     )
+    first_ingest = (previous or {}).get("status") != "INGESTED"
     result = {
         "accession": msg.accession,
         "ticker": msg.ticker,
@@ -155,8 +167,77 @@ def process_message(deps: Deps, msg: FilingMessage) -> dict[str, Any]:
         "rows": len(norm.rows),
         **counts,
     }
+    if status == "INGESTED" and first_ingest:
+        result["event_emitted"] = emit_filing_ingested(
+            deps, msg, norm.fiscal_year, norm.fiscal_period
+        )
     log.info("filing ingested", extra=result)
     return result
+
+
+def _today() -> date:
+    return datetime.now(UTC).date()
+
+
+def should_emit(settings: Any, form: str, filing_date: str, today: date | None = None) -> bool:
+    """New 10-K / 10-Q filed within ``event_max_filing_age_days`` (amendments excluded)."""
+    if not settings.event_bus_name or form.strip().upper() not in ANALYZABLE_FORMS:
+        return False
+    if settings.event_max_filing_age_days <= 0:
+        return True
+    try:
+        filed = date.fromisoformat(filing_date)
+    except (TypeError, ValueError):
+        return False
+    cutoff = (today or _today()) - timedelta(days=settings.event_max_filing_age_days)
+    return filed >= cutoff
+
+
+def emit_filing_ingested(
+    deps: Deps, msg: FilingMessage, fiscal_year: Any = None, fiscal_period: Any = None
+) -> bool:
+    """Best-effort ``FilingIngested`` event. Never raises."""
+    settings = deps.settings
+    if not should_emit(settings, msg.form, msg.filing_date):
+        return False
+    if deps.events is None:
+        log.warning("EVENT_BUS_NAME is set but no EventBridge client is configured")
+        return False
+    detail = {
+        "ticker": msg.ticker,
+        "cik": msg.cik,
+        "accession": msg.accession,
+        "form": msg.form.strip().upper(),
+        "filing_date": msg.filing_date,
+        "report_date": msg.report_date,
+        "fiscal_year": fiscal_year,
+        "fiscal_period": fiscal_period,
+    }
+    try:
+        resp = deps.events.put_events(
+            Entries=[
+                {
+                    "Source": EVENT_SOURCE,
+                    "DetailType": EVENT_DETAIL_TYPE,
+                    "Detail": json.dumps(detail, default=str),
+                    "EventBusName": settings.event_bus_name,
+                }
+            ]
+        )
+    except Exception as exc:  # best effort: ingestion already succeeded
+        log.warning(
+            "FilingIngested event not sent",
+            extra={"accession": msg.accession, "error_type": type(exc).__name__},
+        )
+        return False
+    if resp.get("FailedEntryCount"):
+        code = (resp.get("Entries") or [{}])[0].get("ErrorCode")
+        log.warning(
+            "FilingIngested event rejected", extra={"accession": msg.accession, "error": code}
+        )
+        return False
+    log.info("FilingIngested event sent", extra={"accession": msg.accession, "form": msg.form})
+    return True
 
 
 def handle_batch(event: Any, context: Any, deps: Deps) -> dict[str, Any]:

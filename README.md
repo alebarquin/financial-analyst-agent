@@ -10,13 +10,15 @@ This is a public DevOps / platform-engineering portfolio project. It is built
 Step Functions, EventBridge, SQS/SNS, SES, DynamoDB, S3, CloudWatch, CodeDeploy, Bedrock,
 GitHub Actions with OIDC, and LangGraph / LangChain.
 
-> **Status:** Phase 1 (foundation), Phase 2 (ingestion), the dashboard (API + web) and
-> automatic CD with CodeDeploy blue/green / canary and automatic rollback are implemented.
-> Everything else is **planned**.
+> **Status:** Phase 1 (foundation), Phase 2 (ingestion), the dashboard (API + web),
+> automatic CD with CodeDeploy blue/green / canary and automatic rollback, and the
+> **Phase 4 AI analyst agent** (Step Functions + LangGraph + Claude Haiku 5.5 on Bedrock)
+> are implemented. Everything else is **planned**.
 
 ## Architecture
 
-Solid boxes are implemented (phases 1–2). Dashed boxes are planned.
+Everything shown is implemented. The agent's internals are in
+[Phase 4: AI Analyst Agent](#phase-4-ai-analyst-agent).
 
 ```mermaid
 flowchart LR
@@ -38,9 +40,12 @@ flowchart LR
         SNS["SNS: alerts<br/>(e-mail)"]
         TF[("S3<br/>Terraform state")]
 
-        SFN["Step Functions +<br/>LangGraph agent on Bedrock"]:::planned
-        API["API Gateway /<br/>dashboard"]:::planned
-        SES["SES report"]:::planned
+        BUS["EventBridge bus<br/>FilingIngested"]
+        SFN["Step Functions Standard<br/>analyst workflow"]
+        AGT["Lambda: agent<br/>(container, LangGraph)"]
+        BR["Bedrock<br/>Claude Haiku 5.5"]
+        API["API Gateway + Lambda<br/>dashboard API"]
+        SES["SES report<br/>(opt-in)"]
     end
 
     EB -- "invoke (scoped role)" --> SCH
@@ -56,12 +61,15 @@ flowchart LR
     CW --> SNS
     GH -- "terraform plan" --> TF
 
-    API -. "add_company" .-> SCH
-    DDB -.-> SFN
-    S3 -.-> SFN
-    SFN -.-> SES
-
-    classDef planned stroke-dasharray: 5 5
+    API -- "add_company" --> SCH
+    ING -- "new 10-K / 10-Q" --> BUS
+    BUS --> SFN
+    API -- "POST /analyze (JWT)" --> SFN
+    SFN -- "agent:live" --> AGT
+    AGT --> BR
+    AGT --> DDB
+    AGT --> S3
+    AGT --> SES
 ```
 
 ## Phases
@@ -70,7 +78,7 @@ flowchart LR
 |---|---|---|
 | 1 | Repo layout, remote state bucket (S3 native locking), AWS Budget, GitHub OIDC deploy + plan roles, CI (fmt / validate / plan / ruff / pytest) | **Done** |
 | 2 | Ingest: EventBridge Scheduler → scheduler Lambda → SQS (+ DLQ) → ingest Lambda → SEC EDGAR `submissions` + `companyfacts` + primary document → S3 / DynamoDB; XBRL normalization; `add_company`; alarms → SNS | **Done** |
-| 3 | Agent: Step Functions + LangGraph on Bedrock: ratios, period comparison, red flags, MD&A / risk factors, SES report | **In progress**: agent runtime, ECR and image CI done ([details](#ai-analyst-agent-srcfinancial_analystagent)); Lambda + Step Functions next |
+| 3 | Agent: Step Functions + LangGraph on Bedrock: ratios, period comparison, red flags, MD&A / risk factors, SES report | **Done** (see [Phase 4: AI Analyst Agent](#phase-4-ai-analyst-agent)) |
 | 4 | Quality and supply chain: wider pytest coverage, Trivy (IaC + dependencies), packaging of Lambda artifacts | **In progress**: Trivy gate on the agent container image |
 | 5 | Delivery: CodeDeploy canary / blue-green for Lambda aliases with CloudWatch-alarm rollback, gated apply from GitHub Actions | **Done** (see [CI/CD](#cicd-githubworkflows)) |
 | 6 | Observability and secrets: OpenTelemetry → CloudWatch / X-Ray, dashboards and alarms, Secrets Manager / SSM | Planned |
@@ -91,6 +99,7 @@ infra/
     api/                # Dashboard HTTP API: Cognito, API Gateway (HTTP API), API Lambda
     codedeploy/         # CodeDeploy app + deployment groups, pre-traffic hook Lambda, service role
     ecr/                # Private ECR repository (scan on push, lifecycle: 5 tagged, untagged 1 day)
+    agent/              # AI analyst: container Lambda, Step Functions, EventBridge bus/rule, SES, IAM
 src/financial_analyst/
   config.py             # SEC endpoints, User-Agent, defaults
   ingest/               # sec_client, filings, xbrl (normalization), store, scheduler, worker
@@ -109,7 +118,7 @@ requirements-agent.txt  # pinned agent runtime libraries (also installed for tes
 web/                    # Next.js dashboard (Vercel); vercel.json = ignored build step
 .github/workflows/
   ci.yml                # PR / push checks with path filters, PR plan comment
-  cd.yml                # push to main: checks -> apply -> CodeDeploy -> live smoke test
+  cd.yml                # push to main: checks -> agent image -> apply -> CodeDeploy -> smoke test
 ```
 
 ## Phase 1 details
@@ -586,12 +595,15 @@ uses e-mail usernames and a 12+ character password policy. Users can opt in to T
 |---|---|---|
 | `GET /health` | public | `{"status": "ok", "service": "financial-analyst-agent-api", "version": "0.1.0", "release": "1"}`; HTTP 500 `{"status": "error", "reason": "forced_failure", ...}` when `FORCE_HEALTH_FAIL=true` (Terraform `api_force_health_fail`, rollback demo only) |
 | `GET /companies` | public | Enabled watchlist sorted by ticker: status (`ready` / `ingesting` / `empty`), `latest_fy` headline metrics, 5-point sparkline, summary counts and sectors |
-| `GET /companies/{ticker}` | public | Company + state, deduplicated `annual` / `quarterly` series with ratios and YoY, filings with SEC links, `ai_analysis` placeholder |
+| `GET /companies/{ticker}` | public | Company + state, deduplicated `annual` / `quarterly` series with ratios and YoY, filings with SEC links, `ai_analysis` (latest completed analysis, or `null`) |
 | `GET /search/tickers?q=` | public | Up to 15 matches from SEC `company_tickers.json`: exact ticker, then ticker prefix, then name substring (from 2 characters) |
 | `GET /status` | public | Watchlist counts, filings, last check, queue / DLQ depth, project alarms, month-to-date cost |
-| `GET /deployments` | public | Up to 15 most recent CodeDeploy deployments of the `api` / `ingest` / `scheduler` groups, newest first: `id`, `service`, `status`, `version`, `previous_version`, `started_at`, `ended_at`, `rolled_back`, `rollback_reason` (redacted), `is_rollback`, plus `available`. Cached 30 s in memory; no ARNs, account ids or URLs |
+| `GET /deployments` | public | Up to 15 most recent CodeDeploy deployments of the `api` / `ingest` / `scheduler` / `agent` groups, newest first: `id`, `service`, `status`, `version`, `previous_version`, `started_at`, `ended_at`, `rolled_back`, `rollback_reason` (redacted), `is_rollback`, plus `available`. Cached 30 s in memory; no ARNs, account ids or URLs |
 | `POST /companies` `{"ticker", "sector"?}` | JWT | `202`: resolves the ticker, calls `add_company` (re-enables a disabled entry) and returns the number of filings enqueued |
 | `DELETE /companies/{ticker}` | JWT | Deletes the watchlist entry; Terraform-seeded entries are only disabled. Company data is kept, so re-adding enqueues nothing new |
+| `GET /companies/{ticker}/analyses` | public | `{"ticker", "latest", "analyses"}`: up to 10 completed AI analyses, newest filing first (memo, red flags with evidence and SEC links, `model_id`, `effort`, tokens, `estimated_cost_usd`, `generated_at`). Explicit field allow-list: no S3 keys or ARNs |
+| `GET /agent/runs` | public | `{"runs": [...]}`: the 20 most recent agent runs (`SUCCEEDED` / `FAILED` / `SKIPPED`): `run_id`, `ticker`, `form`, `accession`, `status`, `model_id`, `effort`, tokens, `estimated_cost_usd`, `started_at`, `completed_at`, redacted `error`, guardrail `reason` |
+| `POST /companies/{ticker}/analyze` `{"accession"?, "force"?, "effort"?}` | JWT | `202`: starts the analyst state machine and returns `{"execution_name", "status": "RUNNING", "ticker", "accession", "effort", "force"}`. Never the execution ARN (it contains the account id). Guardrails run inside the workflow |
 
 **Views.** As-reported rows are deduplicated per (period type, period end). The order of
 preference is the filing's own primary period, then the latest filing date, then the
@@ -644,56 +656,219 @@ aws cognito-idp admin-create-user --profile dev --region us-east-1 \
   --user-attributes Name=email,Value="<your-email>" Name=email_verified,Value=true
 ```
 
-## AI analyst agent (`src/financial_analyst/agent`)
+## Phase 4: AI Analyst Agent
 
-The agent turns the ingested data of one filing into a short analyst memo. It ships as a
-**container image** (`Dockerfile.agent`, `public.ecr.aws/lambda/python:3.13`, `linux/arm64`)
-because it needs LangGraph / LangChain, and the zip of the other Lambdas excludes it
-(`tests/test_packaging.py` enforces both). The Lambda and the Step Functions workflow land
-in the next PR; this PR ships the runtime, the ECR repository and the image pipeline.
+The agent turns the ingested data of one filing into a short, cited analyst memo. It
+runs **automatically** for every new 10-K / 10-Q, or **on demand** when a signed-in admin
+clicks *Analyze now* on a company page. Code: `src/financial_analyst/agent`; infrastructure:
+`infra/modules/agent` (wired in `infra/envs/dev/agent.tf`).
 
+### Agent architecture
+
+```mermaid
+flowchart LR
+    subgraph SFN["Step Functions STANDARD: financial-analyst-agent-analyst (X-Ray on)"]
+        direction TB
+        CG["CheckGuardrails"] --> CH{"ShouldRun"}
+        CH -- "skip" --> SK(["Skipped"])
+        CH -- "run" --> RA["RunAnalysis<br/>retry transient x2, backoff 2.0"]
+        RA --> SR["SendReport"]
+        SR --> OK(["Completed"])
+        SR -. "catch" .-> EW(["CompletedWithEmailWarning"])
+        CG -. "catch" .-> RF["RecordFailure"]
+        RA -. "catch" .-> RF
+        RF --> AF(["AnalysisFailed"])
+    end
+
+    ING["Lambda: ingest<br/>new 10-K / 10-Q stored"] -- "PutEvents FilingIngested" --> BUS["EventBridge custom bus<br/>financial-analyst-agent-events"]
+    BUS -- "rule: source ingest,<br/>detail.form 10-K / 10-Q" --> SFN
+    WEB["Dashboard<br/>Analyze now (admin)"] -- "POST /companies/:ticker/analyze<br/>Cognito JWT" --> API["HTTP API + Lambda: api"]
+    API -- "states:StartExecution" --> SFN
+
+    SFN -- "invoke agent:live" --> AG["Lambda: agent<br/>container image on ECR<br/>arm64, 1024 MB, 300 s"]
+    AG -- "Converse + tools<br/>adaptive thinking" --> BR["Amazon Bedrock<br/>us.anthropic.claude-haiku-5-5"]
+    AG <-->|"rows, filing index,<br/>analyses, run log, counters"| DDB[("DynamoDB")]
+    AG <-->|"filing HTML in,<br/>analysis JSON out"| S3[("S3")]
+    AG -- "opt-in" --> SES["SES e-mail report"]
+    AG -- "traces / EMF metrics" --> OBS["X-Ray + CloudWatch<br/>alarm agent-errors"]
 ```
-load_context -> compute_metrics -> read_filing_text -> llm_analysis
-             -> structured_output -> red_flag_check -> persist
+
+### LangGraph state graph
+
+```mermaid
+flowchart LR
+    START(("Start")) --> LC["load_context<br/>company, filing, rows"]
+    LC --> CM["compute_metrics<br/>(pure Python)"]
+    CM --> FT["read_filing_text<br/>MD&A + Risk Factors"]
+    FT --> LLM["llm_analysis<br/>Claude tool loop"]
+    LLM -- "tool calls (max 4 rounds)" --> TOOLS["get_metrics<br/>get_period_comparison<br/>get_filing_section"]
+    TOOLS -- "exact numbers / text" --> LLM
+    LLM -- "draft" --> SO["structured_output<br/>AnalysisOutput (Pydantic)"]
+    SO --> RC["red_flag_check<br/>evidence grounding"]
+    RC --> PS["persist<br/>S3 + DynamoDB + EMF"]
+    PS --> DONE(("End"))
 ```
 
-* **No LLM arithmetic.** `metrics.py` computes every number from the DynamoDB
-  `FIN#...` rows: margins, ROE / ROA (average balances), YoY growth and 3-year CAGR, FCF,
-  FCF margin and conversion, capex / revenue, net debt, D/E, diluted share change, and for
-  banks (sector or bank line items) NIM, efficiency-ratio and provision proxies. A
-  rule-based pre-screen (profit with negative FCF, revenue down > 5%, dilution > 3%,
-  margin compression > 300 bps, rising leverage, credit provisions, ...) produces red flags
-  that are kept as facts.
-* **Filing text.** `filing_text.py` extracts MD&A (10-K Item 7 / 10-Q Item 2) and Risk
-  Factors (Item 1A) from the stored primary HTML, skipping the table of contents, and
-  trims them to 12,000 / 8,000 characters (`AGENT_MDA_MAX_CHARS`, `AGENT_RISK_MAX_CHARS`).
-  A missing section falls back to an excerpt with a note.
-* **Bounded tool loop.** `ChatBedrockConverse` (default `amazon.nova-lite-v1:0`,
-  `BEDROCK_MODEL_ID`) with three tools: `get_metrics`, `get_period_comparison`,
-  `get_filing_section`. At most 4 tool rounds, 2,048 output tokens per call and 40,000
-  tokens per run; usage is counted from every response's `usage_metadata` and priced with
-  the on-demand table in `schemas.py`.
-* **Grounding.** `red_flags.py` checks every number in the model's output against the
-  numbers it was shown (rounding tolerated). Model red flags with an invented number are
-  dropped; ungrounded numbers in the narrative downgrade the confidence to `low`. Each red
-  flag carries the SEC EDGAR URL of the filing.
-* **Guardrails.** `guardrails.py` skips filings already analyzed (unless `force`) and
-  allows 20 analyses per UTC day and 3 per company, with both counters taken in one
-  conditional `TransactWriteItems`.
-* **Outputs.** Full record in S3 (`analyses/cik=<cik10>/accession=<acc>/<ts>.json`);
+`red_flag_check` runs **after** `structured_output` because it reconciles the model's
+structured red flags with the deterministic pre-screen (and downgrades the confidence when
+the narrative cites a number that cannot be matched).
+
+### Why Step Functions **Standard** (not Express)
+
+| | Standard | Express |
+|---|---|---|
+| Pricing | $0.025 per 1,000 state transitions, **4,000 transitions free every month, forever** | $1.00 per million requests **plus** duration (GB-seconds), no free tier |
+| This project | ~5 transitions per run × 20–100 runs/month = 100–500 transitions = **$0.00** | a few cents, but never zero (and every run waits minutes on Bedrock: billed duration) |
+| History | Full visual execution history (90 days) in the console | CloudWatch Logs only |
+| Semantics | Exactly-once, up to 1 year | At-least-once, max 5 minutes (too close to the 300 s agent Lambda) |
+
+Every task invokes the **`live` alias** of the agent, so the workflow always runs the
+version CodeDeploy approved. Retries: Lambda service errors (all tasks) and, for
+`RunAnalysis`, `TransientAgentError` (Bedrock throttling / timeouts, raised by the handler)
+with 2 retries, 10 s interval and backoff 2.0. Deterministic failures are **not** retried
+(they would spend the same tokens again); they go to `RecordFailure`, which writes the
+`FAILED` run item once (conditional put) and ends in `AnalysisFailed`. A failed e-mail
+(unverified identity, SES sandbox) ends in `CompletedWithEmailWarning`: the analysis is
+already stored, so it **never fails the run**. Logs: `/aws/vendedlogs/states/...` at level
+`ERROR` without execution data (14 days). X-Ray tracing is on for the state machine and the
+Lambda (100,000 traces/month free).
+
+### Model: Claude Haiku 5.5 with adaptive thinking
+
+* **Default `us.anthropic.claude-haiku-5-5`** (`BEDROCK_MODEL_ID`, Terraform
+  `agent_bedrock_model_id`). `anthropic.claude-haiku-5-5` supports only `INFERENCE_PROFILE`
+  throughput (no direct `ON_DEMAND`), so the **regional inference profile** is required.
+* **Price** (in-region, standard context): **$0.11 / 1M input, $0.55 / 1M output**
+  (`global.` profile: $0.10 / $0.50). Thinking tokens bill as output. Every call stays far
+  below the 200K long-context threshold: the filing sections are capped at 12,000 + 8,000
+  characters (~5K tokens) and a whole run at 60,000 tokens.
+* **Adaptive thinking + configurable effort.** For Claude 5.x models the agent sends
+  `additional_model_request_fields = {"thinking": {"type": "adaptive"}, "output_config":
+  {"effort": <effort>}}` and **no `temperature`** (Bedrock rejects it with thinking).
+  `ANALYST_EFFORT` (Terraform `analyst_effort`) is `low` (default), `medium` or `high`; an
+  invalid value fails the deploy-time healthcheck. `max_tokens` is 4,096 per call (thinking
+  + answer). Other models (Nova, Claude 4.x) keep `temperature = 0.1` and no thinking.
+* **Per-run overrides** for testing and comparisons: the Step Functions / handler input
+  (and `POST /analyze` for `effort`) accepts `effort` and `model_id`. `model_id` must be the
+  configured model or one of `agent_extra_allowed_bedrock_models` (`ALLOWED_MODEL_IDS`),
+  exactly the models the execution role may invoke; unknown values are rejected before a
+  daily slot is reserved.
+* **Structured output with thinking.** With thinking on, Bedrock allows only
+  `tool_choice = auto`, so `structured_output` accepts the returned tool call, or JSON text,
+  and falls back to one plain JSON request.
+* Every record (S3, DynamoDB, API, run log) carries `model_id`, `effort`, `input_tokens`,
+  `output_tokens`, `estimated_cost_usd` and `generated_at`.
+
+### Deterministic metrics: no LLM arithmetic
+
+`metrics.py` computes every number from the DynamoDB `FIN#...` rows: margins, ROE / ROA
+(average balances), YoY growth and 3-year CAGR, FCF, FCF margin and conversion, capex /
+revenue, net debt, D/E, diluted share change, and for banks (sector or bank line items)
+NIM, efficiency-ratio and provision proxies. A rule-based pre-screen (profit with negative
+FCF, revenue down > 5%, dilution > 3%, margin compression > 300 bps, rising leverage,
+credit provisions, ...) produces red flags that are kept as facts. The model may only
+**cite** numbers returned by the tools; `red_flags.py` checks every number in its output
+against them (rounding tolerated). Model red flags with an invented number are dropped and
+ungrounded narrative numbers downgrade the confidence to `low`. Each red flag carries the
+SEC EDGAR URL of the filing. `filing_text.py` extracts MD&A (10-K Item 7 / 10-Q Item 2) and
+Risk Factors (Item 1A) from the stored primary HTML, skipping the table of contents.
+
+### Guardrails (cost and safety)
+
+| Guardrail | Where | Default |
+|---|---|---|
+| De-duplication: an analysis of the same `(company, accession)` is skipped unless `force` | `guardrails.py` | on |
+| Daily caps: global and per company, both counters in **one** conditional `TransactWriteItems` (concurrent runs cannot exceed them; a skip consumes nothing) | DynamoDB `GUARDRAIL#DAILY#<day>` (7-day TTL) | 20 / day, 3 / company / day |
+| Token cap per call / per run (input + output, counted from every response) | `settings.py` | 4,096 / 60,000 |
+| Tool-iteration cap (then "tool budget exhausted") | `graph.py` | 4 rounds |
+| Automatic trigger only for **new** (first-time `INGESTED`), **recent** (filed ≤ 30 days ago) 10-K / 10-Q: backfills and re-ingests never start analyses | `ingest/worker.py` | `event_max_filing_age_days = 30` |
+| Only the configured model(s) are invocable | IAM `bedrock:InvokeModel*` on the inference profile + its foundation model | `us.anthropic.claude-haiku-5-5` |
+| Admin-only on-demand trigger | API Gateway JWT authorizer + handler check | Cognito admin users |
+
+The ingest Lambda emits `FilingIngested` **best effort**: an unset `EVENT_BUS_NAME` or an
+EventBridge error is logged and never fails the ingestion (`events:PutEvents` on the
+project bus only).
+
+### Outputs and observability
+
+* Full record in S3 (`analyses/cik=<cik10>/accession=<acc>/<ts>.json`, every version kept);
   `COMPANY#<cik10>` / `ANALYSIS#<filing_date>#<accession>` in DynamoDB (latest = query
-  descending); a run log under `AGENT_RUNS` (90-day TTL); CloudWatch EMF metrics in
-  `FinancialAnalystAgent/AI` (`InputTokens`, `OutputTokens`, `EstimatedCostUsd`,
-  `AnalysisSuccess`, `AnalysisFailure`). The DynamoDB table now has TTL on `expires_at`.
-* **E-mail.** Opt-in (`ENABLE_EMAIL_REPORTS=true` + `REPORT_EMAIL`); SES sandbox
-  rejections are logged and skipped. Addresses are never logged.
-* **Handler actions:** `healthcheck` (no AWS calls; for the CodeDeploy hook),
-  `check_guardrails`, `run_analysis`, `send_report`, `record_failure`. Logs are JSON and
-  redacted.
+  descending; read by `GET /companies/{ticker}` and `/analyses`); a run log under
+  `AGENT_RUNS` (90-day TTL; `GET /agent/runs`, the dashboard's *AI agent runs* panel).
+* CloudWatch EMF metrics in `FinancialAnalystAgent/AI` (`InputTokens`, `OutputTokens`,
+  `EstimatedCostUsd`, `AnalysisSuccess`, `AnalysisFailure`; one `Service` dimension).
+* Alarm `financial-analyst-agent-agent-errors` (Lambda `Errors` on the `live` alias, ≥ 1 in
+  5 minutes → SNS); it is also the agent's CodeDeploy rollback alarm. 6 of the 10 free
+  alarms are used.
+* Logs are JSON and redacted (account ids, ARNs, e-mails, API hosts); responses never
+  contain table or bucket names, ARNs or addresses.
 
-The ECR repository (`infra/modules/ecr`) has mutable tags so CD can push `<sha>` and
-`latest`, but Lambda will always be pinned to the image **digest**. Its URL contains the
-account id, so `agent_ecr_repository_url` is a sensitive output and CD masks it.
+### Deployment: container Lambda + CodeDeploy
+
+* `financial-analyst-agent-agent`: `package_type = "Image"`, `arm64`, 1024 MB, 300 s,
+  `publish = true`, X-Ray `Active`, `live` alias with `ignore_changes = [function_version,
+  routing_config]` (CodeDeploy owns it, like `api` / `ingest` / `scheduler`). The image is
+  `Dockerfile.agent` (`public.ecr.aws/lambda/python:3.13`, `linux/arm64`; the zip of the
+  other Lambdas excludes the agent, `tests/test_packaging.py` enforces both).
+* CD builds and pushes the image **before** `terraform apply` and passes the immutable
+  digest (`-var agent_image_uri=<repo>@sha256:...`, masked). A changed image publishes a new
+  version; `deploy_lambdas.py` shifts `agent:live` with `CodeDeployDefault.LambdaAllAtOnce`
+  after the pre-traffic hook invoked `agent:<TargetVersion>` with `{"action":
+  "healthcheck"}` (imports, graph topology and configuration; no Bedrock / AWS calls) and
+  got `status == "ok"`. Plans without the variable (CI, workstation) use `<repo>:latest`.
+  The first apply that creates the function needs an image in the repository: the CD run of
+  the ECR PR already pushed `latest`; on a fresh account apply once with
+  `-target=module.agent_ecr`, push an image, then apply everything.
+* **Trivy gate.** `ci.yml` / `agent-image` builds the same image for `linux/arm64` on every
+  change to its inputs and fails on any fixable `HIGH` / `CRITICAL` vulnerability (SARIF
+  uploaded to code scanning). Nothing is pushed from CI.
+* ECR keeps 5 tagged images (mutable tags `<sha12>` + `latest`, but Lambda is always pinned
+  to the digest). Its URL contains the account id: sensitive output, masked in CD.
+
+### SES e-mail reports (sandbox)
+
+`report_email` (sensitive; defaults to the first `alert_emails` address, and CD sets
+`TF_VAR_report_email` from the `ALERT_EMAIL` secret) creates an `aws_sesv2_email_identity`,
+which sends a **verification e-mail**. Click the link, then set `enable_email_reports =
+true` (`ENABLE_EMAIL_REPORTS`). The address is sender and recipient, so it works in the SES
+sandbox. Until then `SendReport` is a no-op; if sending fails the run still succeeds
+(`CompletedWithEmailWarning`). Addresses are never logged or returned.
+
+### Trying it
+
+```bash
+# On demand (admin): sign in on the dashboard and click "Analyze now", or:
+TOKEN="<cognito-id-token>"
+curl -sS -X POST "$API/companies/AAPL/analyze" -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' -d '{"effort": "medium", "force": true}'
+curl -sS "$API/agent/runs" | jq '.runs[0]'
+curl -sS "$API/companies/AAPL/analyses" | jq '.latest.analysis.summary'
+
+# Direct execution (dev account only), e.g. to compare efforts:
+SFN_ARN=$(aws stepfunctions list-state-machines --profile dev --region us-east-1 \
+  --query "stateMachines[?name=='financial-analyst-agent-analyst'].stateMachineArn" --output text)
+aws stepfunctions start-execution --profile dev --region us-east-1 --state-machine-arn "$SFN_ARN" \
+  --input '{"ticker": "MSFT", "force": true, "effort": "high"}'
+```
+
+### IAM changes for Phase 4
+
+* **New workload roles** (all with the permissions boundary): the agent Lambda role (logs
+  on its group; `GetItem` / `Query` on the table and `PutItem` / `UpdateItem` only on the
+  `COMPANY#*`, `AGENT_RUNS` and `GUARDRAIL#*` partitions; `s3:GetObject` on `raw/filings/*`,
+  `GetObject` / `PutObject` on `analyses/*`; `bedrock:InvokeModel*` only on the configured
+  inference profile and its foundation model; `cloudwatch:PutMetricData` conditioned on the
+  `FinancialAnalystAgent/AI` namespace; X-Ray; `ses:SendEmail` on the report identity only
+  when one exists), the state machine role (`lambda:InvokeFunction` on `agent:live` only,
+  vended log delivery, X-Ray) and the EventBridge target role (`states:StartExecution` on
+  the analyst state machine only).
+* **Existing roles:** `ingest` gains `events:PutEvents` on the project bus; `api` gains
+  `states:StartExecution` on the analyst state machine.
+* **`ci-deploy-services`** gains `SfnLogDelivery` (`logs:CreateLogDelivery`,
+  `Get/Update/Delete/ListLogDeliveries`, `logs:PutResourcePolicy` on `*`: no resource types
+  exist for these actions) so the deploy role can create a state machine with CloudWatch
+  logging. CI cannot change its own policies: an administrator applies it locally **before**
+  merging (same command as above). The policy stays under the 6,144-character limit.
 
 ## Cost notes
 
@@ -705,8 +880,8 @@ account id, so `agent_ecr_repository_url` is a sensitive output and CD masks it.
   log groups with 14-day retention, and an S3 bucket of a few hundred MB. That is well under
   $1/month, mostly within the free tier. There are no NAT gateways, VPCs, provisioned
   capacity or KMS keys.
-* CloudWatch alarms: **5 in total** (DLQ, three alias-scoped error alarms, API p95 latency),
-  inside the 10 free alarms. The error alarms double as CodeDeploy rollback alarms instead of
+* CloudWatch alarms: **6 in total** (DLQ, four alias-scoped error alarms incl. the agent,
+  API p95 latency), inside the 10 free alarms. The error alarms double as CodeDeploy rollback alarms instead of
   being duplicated.
 * CD is free on AWS: CodeDeploy for Lambda has no charge, Lambda versions only use code
   storage (about 25 KB each; not billed, 75 GB quota) and the pre-traffic hook runs a few
@@ -716,13 +891,16 @@ account id, so `agent_ecr_repository_url` is a sensitive output and CD masks it.
   ($0.01 each) are cached for 24 h, so they add up to about $0.30/month at most.
 * See [Multi-provider cost guardrails](#multi-provider-cost-guardrails) for the monthly
   table across AWS, GitHub Actions and Vercel.
-* Later phases use pay-per-request services (Step Functions Standard at low volume, SES). The main variable cost will be **Bedrock tokens**. The
-  $10 budget alerts protect against surprises.
-* Agent: a typical run is about 15-30k input and 1-2k output tokens, i.e. about $0.002 on
-  Nova Lite; the daily limit (20 runs) caps it at about $1.50/month even on
-  `us.anthropic.claude-haiku-4-5`. ECR storage for at most 5 tagged images is a few cents
-  per month. The 5 EMF custom metrics cost $0.30 each per month once the agent runs
-  (about $1.50).
+* Agent (Phase 4): the only real variable cost is **Bedrock tokens**. A typical Claude
+  Haiku 5.5 run at `low` effort is about 15–30K input and 2–5K output tokens (thinking
+  included), i.e. **about $0.003–0.006**; 20–100 runs a month cost **$0.06–0.60**. Step
+  Functions Standard (~5 transitions per run, 4,000 free a month), EventBridge custom events
+  ($1 per million), X-Ray (100,000 traces free), SES ($0.10 per 1,000 e-mails) and the agent
+  Lambda (a few thousand GB-seconds of the 400,000 free) are effectively $0. Worst case
+  with the guardrails maxed out every day (20 runs/day ≈ 600 runs/month at ~$0.01) is about
+  $6, and the 60K-token cap bounds a single run at about $0.03; the $10 budget alerts first.
+  ECR storage for at most 5 tagged images is a few cents. The 5 EMF custom metrics are free
+  inside the 10 free custom metrics (otherwise $0.30 each).
 
 ## Local development
 
@@ -923,17 +1101,18 @@ flowchart TD
     PR -->|merge| MAIN["push to main<br/>(infra/** or src/**)"]
     MAIN --> CHK["cd: checks<br/>secret-scan, ruff, pytest, fmt, validate"]
     CHK --> ENV["environment: dev<br/>(OIDC sub …:environment:dev,<br/>main only, optional reviewers)"]
-    ENV --> APPLY["terraform apply<br/>(S3 state lock) publishes<br/>new Lambda versions"]
+    ENV --> IMG["agent image build + push<br/>(linux/arm64, ECR digest)"]
+    IMG --> APPLY["terraform apply<br/>(S3 state lock) publishes<br/>new Lambda versions<br/>(agent pinned to the digest)"]
     APPLY --> DL["scripts/deploy_lambdas.py<br/>latest version ≠ live alias?"]
     DL -->|no| SMOKE
     DL -->|yes| CD["CodeDeploy deployment<br/>(inline AppSpec)"]
     CD --> HOOK{"BeforeAllowTraffic hook<br/>smoke-tests fn:TargetVersion"}
     HOOK -->|Failed| RB["automatic rollback<br/>live stays on the old version"]
-    HOOK -->|Succeeded| SHIFT["api: canary 10% for 5 min<br/>ingest / scheduler: all at once"]
+    HOOK -->|Succeeded| SHIFT["api: canary 10% for 5 min<br/>ingest / scheduler / agent: all at once"]
     SHIFT --> ALARM{"alias-scoped alarms<br/>errors, API p95 latency"}
     ALARM -->|ALARM| RB
     ALARM -->|OK| DONE["live alias = new version"]
-    DONE --> SMOKE["live smoke test<br/>GET /health, GET /companies"]
+    DONE --> SMOKE["live smoke test<br/>GET /health, /companies, /agent/runs"]
     RB --> FAIL["CD job fails (exit 1)"]
 ```
 
@@ -947,7 +1126,7 @@ flowchart TD
 | `ci` / `terraform-static` | `terraform fmt -check -recursive`, then `init -backend=false` + `validate` for `bootstrap` and `envs/dev`. Only when `infra` changed. |
 | `ci` / `terraform-plan` | Only when `infra` changed. Refuses any role ARN outside the dev account, assumes the role through OIDC (`AWS_DEPLOY_ROLE_ARN` on `main`, `AWS_PLAN_ROLE_ARN` on PRs), checks with STS that the credentials are in that account, then runs `terraform plan -lock=false`. Raw output never reaches the log. `scripts/redact_tf_output.py` removes the account id, e-mails, execute-api hosts, Cognito ids, and every id / ARN / URL / endpoint attribute value. On a same-repo PR it **creates or updates one comment**, found by a `<!-- terraform-plan:envs/dev -->` marker, with the resource summary and the redacted plan. `pull-requests: write` is granted to this job only. Skipped for fork and Dependabot PRs. |
 | `cd` / `checks` | One runner: gitleaks + identifier check, ruff, pytest, terraform fmt + validate. |
-| `cd` / `deploy` | Runs in `environment: dev` with `contents: read` and `id-token: write`. Checks the role ARN and the STS account against the `AWS_ACCOUNT_ID` secret, runs `terraform init` (bucket from the secret), then `terraform apply -auto-approve`. The apply holds the S3 native state lock (`-lock-timeout=5m`, never `-lock=false`) and its output is redacted before it reaches the log and the job summary. Next it runs `scripts/deploy_lambdas.py` and a live smoke test. The smoke test reads `api_endpoint`, masks it with `::add-mask::` straight away, and calls `GET /health` (expects 200 and `status: ok`) and `GET /companies` (expects 200 and a `companies` list). The URL is never printed. Finally, if `agent_ecr_repository_url` exists, it masks the registry, logs in to ECR (token via stdin) and builds + pushes the agent image (`linux/arm64`, tags `<sha12>` and `latest`, no attestations so Lambda accepts the manifest); only the tag and a short digest are printed. |
+| `cd` / `deploy` | Runs in `environment: dev` with `contents: read` and `id-token: write`. Checks the role ARN and the STS account against the `AWS_ACCOUNT_ID` secret, runs `terraform init` (bucket from the secret). If `agent_ecr_repository_url` exists in the state, it masks the registry, logs in to ECR (token via stdin) and builds + pushes the agent image (`linux/arm64`, tags `<sha12>` and `latest`, no attestations so Lambda accepts the manifest), then masks `<repo>@sha256:<digest>`; only the tag and a short digest are printed. Then `terraform apply -auto-approve -var agent_image_uri=<digest URI>` (with `TF_VAR_report_email` from the `ALERT_EMAIL` secret). The apply holds the S3 native state lock (`-lock-timeout=5m`, never `-lock=false`) and its output is redacted before it reaches the log and the job summary. Next it runs `scripts/deploy_lambdas.py` and a live smoke test. The smoke test reads `api_endpoint`, masks it with `::add-mask::` straight away, and calls `GET /health` (expects 200 and `status: ok`), `GET /companies` (expects 200 and a `companies` list) and `GET /agent/runs` (expects 200 and a `runs` list). The URL is never printed. |
 
 **Lean by design.** All jobs use standard `ubuntu-latest` runners with short `timeout-minutes`:
 5 for `changes`, 10 for checks and plans, 15 for the agent image, 30 for deploy (CodeDeploy plus an arm64 image build). Jobs use pip and npm caches.
@@ -960,7 +1139,7 @@ default token is `contents: read`.
 
 ### Blue/green and canary with CodeDeploy (`infra/modules/codedeploy`)
 
-* **Versions and aliases.** All three Lambdas (`api`, `ingest`, `scheduler`) have
+* **Versions and aliases.** All four Lambdas (`api`, `ingest`, `scheduler`, `agent`) have
   `publish = true`. Every code or configuration change publishes an immutable version. Each
   function has a `live` alias, and every trigger points at that alias, never `$LATEST`:
   the HTTP API integration (`lambda:InvokeFunction` permission with `qualifier = live`), the
@@ -990,6 +1169,7 @@ default token is `contents: read`.
   | `api` | `CodeDeployDefault.LambdaCanary10Percent5Minutes` | 10% of real HTTP traffic for 5 minutes, watched by the error and p95 latency alarms, then 100% |
   | `ingest` | `CodeDeployDefault.LambdaAllAtOnce` | Asynchronous SQS worker with no user-facing latency. A canary would only split queue batches between versions. The pre-traffic hook already proves the new version starts and handles a batch, and the alias-scoped error alarm rolls it back, so deploys stay fast with no mixed-version window |
   | `scheduler` | `CodeDeployDefault.LambdaAllAtOnce` | Runs once a day, so a canary would see no traffic. The hook's `healthcheck` invocation is the real test |
+  | `agent` | `CodeDeployDefault.LambdaAllAtOnce` | A few Step Functions runs a month, so a canary would see no traffic. The hook's `healthcheck` (container imports, graph topology, configuration) gates it; `agent-errors` rolls it back |
 
   Every group uses `BLUE_GREEN` + `WITH_TRAFFIC_CONTROL`, with automatic rollback on
   `DEPLOYMENT_FAILURE` and `DEPLOYMENT_STOP_ON_ALARM`.
@@ -1001,10 +1181,11 @@ default token is `contents: read`.
   `GET /companies` must return 200 with a `companies` list. For `ingest`, it sends an empty
   SQS batch `{"Records": []}`, which must return `{"batchItemFailures": []}`. For
   `scheduler`, it sends `{"action": "healthcheck"}`, which validates the configuration
-  without SEC, SQS or DynamoDB calls. The hook always reports `Succeeded` or `Failed` with
+  without SEC, SQS or DynamoDB calls. For `agent`, it sends `{"action": "healthcheck"}` to
+  the container image and requires `status == "ok"` (no Bedrock or AWS calls). The hook always reports `Succeeded` or `Failed` with
   `PutLifecycleEventHookExecutionStatus`, `Failed` on any exception, so CodeDeploy never
   waits for a timeout.
-* **Automatic rollback, layer 2: CloudWatch alarms.** The three existing error alarms are
+* **Automatic rollback, layer 2: CloudWatch alarms.** The error alarms (api, ingest, scheduler and, since Phase 4, agent) are
   scoped to the alias (`FunctionName` + `Resource = "<function>:live"`), so they double as
   rollback alarms instead of being duplicated. One new alarm,
   `financial-analyst-agent-api-latency-p95`, watches `Duration` p95 on the API alias (more
@@ -1110,19 +1291,21 @@ AWS_PROFILE=dev terraform plan -out=tfplan && AWS_PROFILE=dev terraform apply tf
 
 | Provider | Guardrail |
 |---|---|
-| **AWS** | $10 account budget (alerts at 80% actual and 100% forecast). Everything is pay-per-request: no NAT, VPC, provisioned capacity or KMS keys. 5 alarms, inside the free 10. CodeDeploy for Lambda is free. Cost Explorer calls are cached for 24 h |
+| **AWS** | $10 account budget (alerts at 80% actual and 100% forecast). Everything is pay-per-request: no NAT, VPC, provisioned capacity or KMS keys. 6 alarms, inside the free 10. CodeDeploy for Lambda is free. Cost Explorer calls are cached for 24 h. Agent: dedupe + daily caps (20 / 3 per company), token and tool-round caps, automatic runs only for new recent filings, Step Functions Standard inside its free tier |
 | **GitHub Actions** | Public repository on standard `ubuntu-latest` runners (free). Path filters, pip/npm caches, short timeouts, PR concurrency cancellation, no cron. CD only runs for `infra/**` / `src/**` / agent image changes. The agent image job only runs when its files change and reuses the Buildx layer cache |
 | **Vercel** | Hobby plan. `web/vercel.json` sets `ignoreCommand: sh scripts/vercel-ignore-build.sh`. The build is skipped (exit 0) only when `git diff` proves nothing under `web/` changed since the last deployment (`VERCEL_GIT_PREVIOUS_SHA`) or the parent commit. A missing `HEAD^` (shallow clone or first commit) or an unknown SHA always builds |
 
 | Item (dev, typical month) | Estimate |
 |---|---|
-| Lambda (4 arm64 functions incl. the deploy hook), API Gateway HTTP API, SQS, SNS, Cognito Lite, CodeDeploy | $0 (free tier / free) |
+| Lambda (5 arm64 functions incl. the deploy hook and the agent container), API Gateway HTTP API, SQS, SNS, Cognito Lite, CodeDeploy | $0 (free tier / free) |
 | DynamoDB on-demand + PITR, S3 (a few hundred MB), CloudWatch Logs (14 days) | about $0.05–0.30 |
-| CloudWatch alarms (5) | $0 (10 free) |
+| CloudWatch alarms (6) | $0 (10 free) |
 | ECR (≤ 5 tagged images, untagged expire after 1 day; basic scan free) | about $0.02–0.05 |
-| Agent: Bedrock tokens (Nova Lite) + 5 EMF custom metrics, once the agent Lambda runs | about $0.05 + $1.50 |
+| Agent: Bedrock tokens (Claude Haiku 5.5, 20–100 runs) | about $0.06–0.60 |
+| Agent: Step Functions Standard (≤ 4,000 transitions), EventBridge, X-Ray, SES | $0 (free tier) |
+| Agent: 5 EMF custom metrics | $0 inside the 10 free custom metrics (else $1.50) |
 | Cost Explorer API (cached 24 h) | at most about $0.30 |
-| **AWS total** | **about $0.10–0.60** (target ≤ $5, hard cap $10 budget) |
+| **AWS total** | **about $0.20–1.30** typical, ≤ $5 even with heavy use (hard cap: $10 budget) |
 | GitHub Actions (public repo, standard runners) | $0 |
 | Vercel (Hobby, ignored build step) | $0 |
 

@@ -251,18 +251,31 @@ class Store:
         self.table.delete_item(Key={"PK": company_pk(cik), "SK": filing_sk(filing_date, accession)})
 
     def mark_filing(
-        self, cik: str, filing_date: str, accession: str, attrs: dict[str, Any]
-    ) -> None:
-        """Upsert attributes on the filing-index item (creates it if missing)."""
+        self,
+        cik: str,
+        filing_date: str,
+        accession: str,
+        attrs: dict[str, Any],
+        return_old: bool = False,
+    ) -> dict[str, Any] | None:
+        """Upsert attributes on the filing-index item (creates it if missing).
+
+        ``return_old`` returns the attributes of the item before the update
+        (``ALL_OLD``: the previous item; no extra read, no extra IAM permission).
+        """
         names = {f"#a{i}": k for i, k in enumerate(attrs)}
         values = {f":v{i}": v for i, v in enumerate(attrs.values())}
         expr = "SET " + ", ".join(f"#a{i} = :v{i}" for i in range(len(attrs)))
-        self.table.update_item(
+        resp = self.table.update_item(
             Key={"PK": company_pk(cik), "SK": filing_sk(filing_date, accession)},
             UpdateExpression=expr,
             ExpressionAttributeNames=names,
             ExpressionAttributeValues=values,
+            **({"ReturnValues": "ALL_OLD"} if return_old else {}),
         )
+        if not return_old:
+            return None
+        return (resp or {}).get("Attributes") or {}
 
     # -- financial rows ----------------------------------------------------
     def put_financial_rows(

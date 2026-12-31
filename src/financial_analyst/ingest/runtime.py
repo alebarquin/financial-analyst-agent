@@ -23,6 +23,11 @@ class Settings:
     sec_max_rps: float = 1.0
     # The ingest handler stops starting new messages below this remaining time.
     min_remaining_ms: int = 45_000
+    # Phase 4: custom EventBridge bus for FilingIngested events ("" = disabled).
+    event_bus_name: str = ""
+    # Only filings filed within this many days trigger an analysis (backfills of
+    # older filings never do). 0 = no age limit.
+    event_max_filing_age_days: int = 30
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Settings:
@@ -41,6 +46,8 @@ class Settings:
             ),
             sec_max_rps=float(env.get("SEC_MAX_RPS", "1")),
             min_remaining_ms=int(env.get("MIN_REMAINING_MS", "45000")),
+            event_bus_name=env.get("EVENT_BUS_NAME", "").strip(),
+            event_max_filing_age_days=int(env.get("EVENT_MAX_FILING_AGE_DAYS", "30")),
         )
         if not 1 <= settings.backfill_years <= 20:
             raise ValueError("BACKFILL_YEARS must be between 1 and 20")
@@ -53,6 +60,7 @@ class Deps:
     store: Store
     sec: SecClient
     sqs: Any = None
+    events: Any = None  # EventBridge client (only when EVENT_BUS_NAME is set)
 
 
 @lru_cache(maxsize=1)
@@ -70,4 +78,11 @@ def build_deps() -> Deps:
     table = boto3.resource("dynamodb").Table(settings.table_name)
     s3 = boto3.client("s3") if settings.bucket_name else None
     sqs = boto3.client("sqs") if settings.queue_url else None
-    return Deps(settings=settings, store=Store(table, s3, settings.bucket_name), sec=sec, sqs=sqs)
+    events = boto3.client("events") if settings.event_bus_name else None
+    return Deps(
+        settings=settings,
+        store=Store(table, s3, settings.bucket_name),
+        sec=sec,
+        sqs=sqs,
+        events=events,
+    )

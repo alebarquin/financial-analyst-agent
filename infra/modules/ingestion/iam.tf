@@ -136,6 +136,18 @@ data "aws_iam_policy_document" "ingest" {
     actions   = ["s3:ListBucket"]
     resources = [var.bucket_arn]
   }
+
+  # Phase 4: FilingIngested events, on the project's custom bus only.
+  dynamic "statement" {
+    for_each = var.event_bus_name != "" ? [1] : []
+
+    content {
+      sid       = "PutFilingIngestedEvents"
+      effect    = "Allow"
+      actions   = ["events:PutEvents"]
+      resources = [var.event_bus_arn]
+    }
+  }
 }
 
 resource "aws_iam_role_policy" "ingest" {

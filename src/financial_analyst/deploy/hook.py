@@ -17,6 +17,9 @@ version, so users are never affected) and reports
 * ingest: an empty SQS batch ``{"Records": []}`` (dry run, must return
   ``{"batchItemFailures": []}``).
 * scheduler: ``{"action": "healthcheck"}`` (no SEC or SQS calls).
+* agent: ``{"action": "healthcheck"}`` (container image: imports, LangGraph
+  compilation and configuration only; no Bedrock, DynamoDB, S3 or SES call)
+  must return ``status == "ok"``.
 
 Any exception is reported as ``Failed`` so CodeDeploy never waits for the hook
 timeout; a ``Failed`` hook makes CodeDeploy stop the deployment and keep (or
@@ -41,7 +44,7 @@ log.setLevel(logging.INFO)
 
 SUCCEEDED = "Succeeded"
 FAILED = "Failed"
-SERVICES = ("api", "ingest", "scheduler")
+SERVICES = ("api", "ingest", "scheduler", "agent")
 HOOK_USER_AGENT = "codedeploy-pre-traffic-hook"
 # Matches the description written by scripts/deploy_lambdas.py:
 # "CD: {service} v{current} -> v{target}".
@@ -99,7 +102,7 @@ def parse_appspec(content: str) -> Target:
 
 
 def function_for_group(group: Any, env: Mapping[str, str]) -> str:
-    """Map a deployment group (api / ingest / scheduler) onto its function name."""
+    """Map a deployment group (api / ingest / scheduler / agent) onto its function name."""
     if group not in SERVICES:
         raise SmokeTestError("the deployment group is not one this hook knows")
     explicit = env.get(f"{group.upper()}_FUNCTION_NAME")
@@ -139,7 +142,7 @@ def read_target(
 
 
 def service_for(function_name: str, env: Mapping[str, str]) -> str:
-    """Map a function name onto api / ingest / scheduler."""
+    """Map a function name onto api / ingest / scheduler / agent."""
     for service in SERVICES:
         if env.get(f"{service.upper()}_FUNCTION_NAME") == function_name:
             return service
@@ -238,12 +241,23 @@ def check_scheduler_healthcheck(lambda_client: Any, target: Target) -> str:
     return "healthcheck ok"
 
 
+def check_agent_healthcheck(lambda_client: Any, target: Target) -> str:
+    result = invoke(lambda_client, target, {"action": "healthcheck"})
+    if not isinstance(result, dict) or result.get("status") != "ok":
+        problems = result.get("problems") if isinstance(result, dict) else None
+        count = len(problems) if isinstance(problems, list) else 0
+        raise SmokeTestError(f"agent healthcheck did not return ok ({count} problem(s))")
+    nodes = result.get("graph_nodes")
+    return f"healthcheck ok, {len(nodes) if isinstance(nodes, list) else 0} graph nodes"
+
+
 Check = Callable[[Any, Target], str]
 
 CHECKS: dict[str, list[tuple[str, Check]]] = {
     "api": [("GET /health", check_api_health), ("GET /companies", check_api_companies)],
     "ingest": [("empty SQS batch", check_ingest_dry_run)],
     "scheduler": [("healthcheck action", check_scheduler_healthcheck)],
+    "agent": [("agent healthcheck", check_agent_healthcheck)],
 }
 
 

@@ -182,3 +182,67 @@ variable "api_force_health_fail" {
   type        = bool
   default     = false
 }
+
+###############################################################################
+# Phase 4: AI analyst agent
+###############################################################################
+variable "agent_image_uri" {
+  description = "Agent container image. CD passes the digest it just pushed (<ecr-repo>@sha256:...); empty = <ecr-repo>:latest."
+  type        = string
+  default     = ""
+  sensitive   = true # the ECR registry host contains the account id
+}
+
+variable "agent_bedrock_model_id" {
+  description = "Bedrock model / inference profile of the agent. Claude Haiku 5.5 only supports INFERENCE_PROFILE throughput: keep the regional profile us.anthropic.claude-haiku-5-5."
+  type        = string
+  default     = "us.anthropic.claude-haiku-5-5"
+}
+
+variable "agent_extra_allowed_bedrock_models" {
+  description = "Extra model ids a run may select with a per-run model_id override (IAM allows exactly these plus agent_bedrock_model_id)."
+  type        = list(string)
+  default     = []
+}
+
+variable "analyst_effort" {
+  description = "Default adaptive-thinking effort (ANALYST_EFFORT) of Claude 5.x models: low, medium or high. Runs may override it."
+  type        = string
+  default     = "low"
+}
+
+variable "agent_max_analyses_per_day" {
+  description = "Guardrail: analyses per UTC day, all companies."
+  type        = number
+  default     = 20
+}
+
+variable "agent_max_analyses_per_company_per_day" {
+  description = "Guardrail: analyses per UTC day and company."
+  type        = number
+  default     = 3
+}
+
+variable "report_email" {
+  description = "Sender/recipient of the analysis e-mails (SES identity). Empty = the first alert_emails address. CD sets TF_VAR_report_email from the ALERT_EMAIL secret."
+  type        = string
+  default     = ""
+  sensitive   = true
+
+  validation {
+    condition     = var.report_email == "" || can(regex("^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$", var.report_email))
+    error_message = "report_email must be empty or an e-mail address."
+  }
+}
+
+variable "enable_email_reports" {
+  description = "Send an e-mail per analysis (ENABLE_EMAIL_REPORTS). Enable after clicking the SES verification e-mail."
+  type        = bool
+  default     = false
+}
+
+variable "event_max_filing_age_days" {
+  description = "Only filings filed within this many days trigger an automatic analysis (backfills never do)."
+  type        = number
+  default     = 30
+}

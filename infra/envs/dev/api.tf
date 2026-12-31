@@ -29,4 +29,8 @@ module "api" {
   codedeploy_app_name = local.codedeploy_app_name
   app_release         = var.app_release
   force_health_fail   = var.api_force_health_fail
+
+  # Phase 4: POST /companies/{ticker}/analyze starts the analyst workflow.
+  enable_analyst            = true
+  analyst_state_machine_arn = module.agent.state_machine_arn
 }

@@ -109,7 +109,8 @@ def fn(service: str) -> str:
 
 def make(live=None, versions=None, scripts=None):
     versions = versions or {fn(s): ["1", "2", "3", "10"] for s in dl.SERVICES}
-    live = live or {fn(s): "10" for s in dl.SERVICES}
+    # Services a test does not mention are up to date.
+    live = {**{fn(s): "10" for s in dl.SERVICES}, **(live or {})}
     lam = FakeLambda(versions, dict(live))
     cd = FakeCodeDeploy(lam, scripts or {})
     return lam, cd
@@ -379,6 +380,23 @@ def test_main_redacts_unexpected_errors(capsys):
     assert dl.main([], env=env, session_factory=factory([], lam=lam, cd=None)) == 1
     err = capsys.readouterr().err
     assert ACCOUNT not in err and "function:x" in err
+
+
+def test_agent_is_a_deployable_service():
+    assert dl.SERVICES == ("api", "ingest", "scheduler", "agent")
+    lam, cd = make(
+        live={fn("agent"): "4"},
+        scripts={"agent": [{"status": "InProgress"}, {"status": "Succeeded"}]},
+    )
+    outcomes, _ = run(lam, cd)
+    assert [c["deploymentGroupName"] for c in cd.created] == ["agent"]
+    created = cd.created[0]
+    assert created["description"] == "CD: agent v4 -> v10"
+    props = json.loads(created["revision"]["appSpecContent"]["content"])["Resources"][0]["agent"][
+        "Properties"
+    ]
+    assert props["Name"] == "financial-analyst-agent-agent" and props["TargetVersion"] == "10"
+    assert outcomes["agent"].ok and outcomes["api"].status == "UpToDate"
 
 
 def test_main_rejects_unknown_services():

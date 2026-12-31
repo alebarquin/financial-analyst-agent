@@ -2,7 +2,8 @@
 # Dashboard API: Cognito (admin-created users only) + HTTP API + Lambda.
 #
 # Reads are public (the data is public SEC filings); watchlist changes
-# (POST /companies, DELETE /companies/{ticker}) require a Cognito JWT.
+# (POST /companies, DELETE /companies/{ticker}) and on-demand analyses
+# (POST /companies/{ticker}/analyze) require a Cognito JWT.
 ###############################################################################
 locals {
   function_name = "${var.project_name}-api"
@@ -17,6 +18,10 @@ locals {
     "GET /deployments"           = false
     "POST /companies"            = true
     "DELETE /companies/{ticker}" = true
+    # Phase 4: AI analyst
+    "GET /companies/{ticker}/analyses" = false
+    "GET /agent/runs"                  = false
+    "POST /companies/{ticker}/analyze" = true
   }
 }
 
@@ -185,6 +190,8 @@ resource "aws_lambda_function" "api" {
       APP_RELEASE         = var.app_release
       FORCE_HEALTH_FAIL   = var.force_health_fail ? "true" : "false"
       CODEDEPLOY_APP_NAME = var.codedeploy_app_name
+      # Phase 4: POST /companies/{ticker}/analyze starts this state machine.
+      ANALYST_STATE_MACHINE_ARN = var.analyst_state_machine_arn
     }
   }
 

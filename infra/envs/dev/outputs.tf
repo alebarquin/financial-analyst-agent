@@ -116,3 +116,23 @@ output "agent_ecr_repository_name" {
   value       = module.agent_ecr.repository_name
   sensitive   = true
 }
+
+output "agent_function_name" {
+  description = "AI analyst Lambda (container image)."
+  value       = module.agent.function_name
+}
+
+output "agent_state_machine_name" {
+  description = "AI analyst Step Functions state machine (Standard)."
+  value       = module.agent.state_machine_name
+}
+
+output "agent_event_bus_name" {
+  description = "Custom EventBridge bus of the FilingIngested events."
+  value       = module.agent.event_bus_name
+}
+
+output "agent_email_identity_created" {
+  description = "An SES identity exists for the report e-mail: confirm its verification e-mail, then set enable_email_reports = true."
+  value       = module.agent.email_identity_created
+}

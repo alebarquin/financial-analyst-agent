@@ -86,6 +86,7 @@ class AnalysisRecord(BaseModel):
     fiscal_year: int | None = None
     filing_url: str | None = None
     model_id: str
+    effort: str | None = None
     llm_calls: int = 0
     input_tokens: int = 0
     output_tokens: int = 0
@@ -102,9 +103,14 @@ class AnalysisRecord(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Bedrock on-demand pricing (USD per 1M tokens, us-east-1)
+# Bedrock on-demand pricing (USD per 1M tokens, us-east-1; thinking bills as output)
 # ---------------------------------------------------------------------------
+# Claude Haiku 5.5: in-region ("us." profile / base id) vs global profile,
+# standard context (every call here stays far below the 200K long-context tier).
 MODEL_PRICING_PER_MILLION: dict[str, tuple[Decimal, Decimal]] = {
+    "us.anthropic.claude-haiku-5-5": (Decimal("0.11"), Decimal("0.55")),
+    "anthropic.claude-haiku-5-5": (Decimal("0.11"), Decimal("0.55")),
+    "global.anthropic.claude-haiku-5-5": (Decimal("0.10"), Decimal("0.50")),
     "amazon.nova-lite-v1:0": (Decimal("0.06"), Decimal("0.24")),
     "us.amazon.nova-2-lite-v1:0": (Decimal("0.30"), Decimal("2.50")),
     "amazon.nova-micro-v1:0": (Decimal("0.035"), Decimal("0.14")),

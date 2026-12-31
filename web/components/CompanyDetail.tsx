@@ -1,7 +1,6 @@
 "use client";
 
 import {
-  BookOpenText,
   Check,
   ChevronLeft,
   FileSearch,
@@ -10,7 +9,6 @@ import {
   Landmark,
   LoaderCircle,
   Plus,
-  Sparkles,
   Trash2,
   TrendingUp,
   TriangleAlert,
@@ -30,6 +28,7 @@ import {
 } from "@/lib/format";
 import { useAsync, useNow } from "@/lib/hooks";
 import type { CompanyDetailResponse, FinancialRow } from "@/lib/types";
+import { AnalystMemoCard } from "./AnalystMemo";
 import { useAuth } from "./AuthProvider";
 import {
   BankIncomeMixChart,
@@ -246,7 +245,11 @@ function CompanyBody({ data }: { data: CompanyDetailResponse }) {
             </div>
           </section>
 
-          <AnalystMemoCard data={data} />
+          <AnalystMemoCard
+            ticker={company.ticker ?? ""}
+            initial={data.ai_analysis}
+            ingestedFilings={data.filings.filter((f) => f.status === "INGESTED").length}
+          />
 
           <LineItemsTable rows={rows} isBank={isBank} />
         </>
@@ -380,43 +383,5 @@ function KpiStrip({ row, isBank }: { row: FinancialRow; isBank: boolean }) {
       />
       <Kpi label="Diluted EPS" value={formatEps(row.eps_diluted)} />
     </div>
-  );
-}
-
-function AnalystMemoCard({ data }: { data: CompanyDetailResponse }) {
-  const ai = data.ai_analysis;
-  const citations = data.filings.filter((f) => f.status === "INGESTED").length;
-  const sections = [
-    { icon: Sparkles, title: "Executive thesis", lines: [92, 78, 64] },
-    { icon: Gauge, title: "Margin & cash flow drivers", lines: [86, 70, 80] },
-    { icon: BookOpenText, title: "Filing citations", lines: [60, 74, 52] },
-  ];
-  return (
-    <section className="shimmer-border" aria-label="AI analyst memo, coming soon">
-      <div className="shimmer-inner">
-        <div className="panel-head" style={{ marginBottom: "0.35rem" }}>
-          <h2 className="panel-title">
-            <Sparkles size={17} color="var(--violet-soft)" /> {ai.title}
-          </h2>
-          <span className="pill pill-violet">Phase {ai.phase} · Coming Soon</span>
-        </div>
-        <p className="muted" style={{ margin: 0, fontSize: "0.88rem" }}>
-          {ai.summary}
-          {citations > 0 && ` ${citations} ingested filings ready to cite.`}
-        </p>
-        <div className="memo-sections">
-          {sections.map(({ icon: Icon, title, lines }) => (
-            <div className="memo-section" key={title}>
-              <h4>
-                <Icon size={14} color="var(--cyan)" /> {title}
-              </h4>
-              {lines.map((w, i) => (
-                <div key={i} className="ghost-line" style={{ width: `${w}%` }} />
-              ))}
-            </div>
-          ))}
-        </div>
-      </div>
-    </section>
   );
 }

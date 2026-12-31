@@ -14,7 +14,7 @@ from financial_analyst.agent.graph import AgentDeps, RunTracker, parse_analysis_
 from financial_analyst.agent.guardrails import Limits
 from financial_analyst.agent.repository import AGENT_RUNS_PK, AgentRepository, analysis_sk
 from financial_analyst.agent.schemas import AnalysisOutput, estimate_cost_usd
-from financial_analyst.agent.settings import AgentSettings
+from financial_analyst.agent.settings import AgentSettings, uses_adaptive_thinking
 from financial_analyst.ingest.store import Store, company_pk, fin_sk
 from tests.agent_helpers import (
     AAPL_ACCESSION,
@@ -141,7 +141,7 @@ def _emf_lines(captured: str) -> list[dict]:
 def test_full_run_tools_structured_output_and_persistence(store, aws, capsys):
     model = FakeChatModel(_happy_script(), structured_result(sample_analysis(_llm_flags())))
     deps = _deps(store, model)
-    tracker = RunTracker(model_id=deps.settings.model_id)
+    tracker = RunTracker(model_id=deps.settings.model_id, effort=deps.settings.effort)
 
     final = graph.run_analysis(
         deps,
@@ -176,8 +176,10 @@ def test_full_run_tools_structured_output_and_persistence(store, aws, capsys):
     ]
 
     record = final["record"]
-    expected_cost = estimate_cost_usd("amazon.nova-lite-v1:0", 13_200, 1_100)
+    expected_cost = estimate_cost_usd("us.anthropic.claude-haiku-5-5", 13_200, 1_100)
+    assert expected_cost == pytest.approx((13_200 * 0.11 + 1_100 * 0.55) / 1_000_000)
     assert record["estimated_cost_usd"] == expected_cost
+    assert record["model_id"] == "us.anthropic.claude-haiku-5-5" and record["effort"] == "low"
     assert record["filing_url"] == FILING_URL
     assert record["fiscal_year"] == 2024 and record["period_end"] == "2024-09-28"
     titles = [f["title"] for f in record["analysis"]["red_flags"]]
@@ -200,6 +202,7 @@ def test_full_run_tools_structured_output_and_persistence(store, aws, capsys):
     )["Item"]
     assert item["status"] == "SUCCEEDED" and item["s3_key"] == key
     assert item["red_flag_count"] == 1 and item["input_tokens"] == 13_200
+    assert item["effort"] == "low" and item["model_id"] == "us.anthropic.claude-haiku-5-5"
     assert AgentRepository(store).latest_analysis(AAPL_CIK)["accession"] == AAPL_ACCESSION
 
     # Run log.
@@ -207,6 +210,7 @@ def test_full_run_tools_structured_output_and_persistence(store, aws, capsys):
         "Item"
     ]
     assert run["status"] == "SUCCEEDED" and int(run["expires_at"]) > int(NOW.timestamp())
+    assert run["effort"] == "low" and run["form"] == "10-K"
 
     # CloudWatch EMF metrics.
     emf = _emf_lines(capsys.readouterr().out)
@@ -512,6 +516,187 @@ def test_email_html_escapes_model_text():
     html = email_report.build_html(record)
     assert "<script>" not in html and "&lt;script&gt;" in html
     assert "1 high-severity" in email_report.subject(record)
+
+
+def test_default_model_is_claude_haiku_5_5_with_adaptive_thinking():
+    settings = AgentSettings.from_env({"TABLE_NAME": "t", "BUCKET_NAME": "b"})
+    assert settings.model_id == "us.anthropic.claude-haiku-5-5"
+    assert settings.effort == "low" and settings.adaptive_thinking
+    assert settings.max_output_tokens == 4096
+    kwargs = graph.llm_kwargs(settings)
+    assert kwargs == {
+        "max_tokens": 4096,
+        "additional_model_request_fields": {
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "low"},
+        },
+    }
+    assert "temperature" not in kwargs  # Bedrock rejects temperature with thinking
+
+
+@pytest.mark.parametrize("effort", ["low", "medium", "high"])
+def test_effort_env_is_passed_to_the_model(effort):
+    settings = AgentSettings.from_env(
+        {"TABLE_NAME": "t", "BUCKET_NAME": "b", "ANALYST_EFFORT": effort.upper()}
+    )
+    assert settings.problems() == []
+    fields = graph.llm_kwargs(settings)["additional_model_request_fields"]
+    assert fields["output_config"] == {"effort": effort}
+
+
+def test_invalid_effort_env_is_a_healthcheck_problem():
+    settings = AgentSettings.from_env(
+        {"TABLE_NAME": "t", "BUCKET_NAME": "b", "ANALYST_EFFORT": "max"}
+    )
+    assert "ANALYST_EFFORT must be low, medium or high" in settings.problems()
+
+
+def test_non_claude_5_models_keep_temperature_and_no_thinking():
+    settings = AgentSettings(model_id="amazon.nova-lite-v1:0")
+    assert not settings.adaptive_thinking
+    assert graph.llm_kwargs(settings) == {"max_tokens": 4096, "temperature": 0.1}
+
+
+@pytest.mark.parametrize(
+    ("model_id", "expected"),
+    [
+        ("us.anthropic.claude-haiku-5-5", True),
+        ("global.anthropic.claude-haiku-5-5", True),
+        ("anthropic.claude-sonnet-5-5", True),
+        ("us.anthropic.claude-haiku-4-5-20251001-v1:0", False),
+        ("us.amazon.nova-2-lite-v1:0", False),
+    ],
+)
+def test_adaptive_thinking_detection(model_id, expected):
+    assert uses_adaptive_thinking(model_id) is expected
+
+
+def test_build_llm_passes_thinking_fields_without_temperature(monkeypatch):
+    import langchain_aws
+
+    captured = {}
+
+    class FakeConverse:
+        def __init__(self, **kwargs):
+            captured.update(kwargs)
+
+    monkeypatch.setattr(langchain_aws, "ChatBedrockConverse", FakeConverse)
+    graph.build_llm(AgentSettings(effort="medium"))
+    assert captured["model_id"] == "us.anthropic.claude-haiku-5-5"
+    assert captured["additional_model_request_fields"]["output_config"] == {"effort": "medium"}
+    assert "temperature" not in captured and captured["max_tokens"] == 4096
+
+
+def test_per_run_overrides_are_validated():
+    settings = AgentSettings(
+        allowed_model_ids=("us.anthropic.claude-haiku-5-5", "amazon.nova-lite-v1:0")
+    )
+    assert settings.for_run() is settings
+    assert settings.for_run(effort="HIGH").effort == "high"
+    assert settings.for_run(model_id="amazon.nova-lite-v1:0").model_id == "amazon.nova-lite-v1:0"
+    with pytest.raises(ValueError, match="effort"):
+        settings.for_run(effort="extreme")
+    with pytest.raises(ValueError, match="allowed"):
+        settings.for_run(model_id="us.amazon.nova-2-lite-v1:0")
+
+
+def test_allowed_model_ids_from_env():
+    settings = AgentSettings.from_env(
+        {
+            "BEDROCK_MODEL_ID": "us.anthropic.claude-haiku-5-5",
+            "ALLOWED_MODEL_IDS": " amazon.nova-lite-v1:0, ,",
+        }
+    )
+    assert settings.allowed_model_ids == ("us.anthropic.claude-haiku-5-5", "amazon.nova-lite-v1:0")
+
+
+def test_run_analysis_effort_override_is_recorded(runtime, aws):
+    check = handler.handler(
+        {"action": "check_guardrails", "ticker": "AAPL", "run_id": "sfn-e", "effort": "medium"}
+    )
+    assert check["proceed"] and check["effort"] == "medium" and check["skip"] is False
+    result = handler.handler({"action": "run_analysis", **check, "guardrails_reserved": True})
+    assert result["effort"] == "medium" and result["model_id"] == "us.anthropic.claude-haiku-5-5"
+    item = aws["table"].get_item(
+        Key={"PK": company_pk(AAPL_CIK), "SK": analysis_sk("2024-11-01", AAPL_ACCESSION)}
+    )["Item"]
+    assert item["effort"] == "medium"
+
+
+def test_bad_effort_override_is_rejected_before_reserving_a_slot(runtime, aws):
+    with pytest.raises(handler.BadRequestError, match="effort"):
+        handler.handler({"action": "check_guardrails", "ticker": "AAPL", "effort": "max"})
+    with pytest.raises(handler.BadRequestError, match="allowed"):
+        handler.handler({"action": "check_guardrails", "ticker": "AAPL", "model_id": "x.y-v1:0"})
+    counters = aws["table"].scan()["Items"]
+    assert not [i for i in counters if str(i["PK"]).startswith("GUARDRAIL#")]
+
+
+def test_step_functions_request_is_flattened(runtime):
+    execution_input = {"ticker": "AAPL", "force": False, "source": "eventbridge"}
+    check = handler.handler(
+        {"action": "check_guardrails", "request": execution_input, "run_id": "exec-1"}
+    )
+    assert check["proceed"] and check["run_id"] == "exec-1"
+    state = {**execution_input, "check": check}
+    result = handler.handler(
+        {"action": "run_analysis", "request": state, "guardrails_reserved": True}
+    )
+    assert result["status"] == "SUCCEEDED" and result["run_id"] == "exec-1"
+    report = handler.handler({"action": "send_report", "request": {**state, "analysis": result}})
+    assert report == {"run_id": "exec-1", "ticker": "AAPL", "sent": False, "reason": "disabled"}
+
+
+def test_flatten_event_precedence():
+    event = {
+        "action": "record_failure",
+        "request": {
+            "ticker": "aapl",
+            "action": "ignored",
+            "check": {"ticker": "AAPL", "run_id": "r1"},
+            "analysis": {"run_id": "r2"},
+            "error": {"Error": "X", "Cause": "y"},
+        },
+    }
+    flat = handler.flatten_event(event)
+    assert flat["action"] == "record_failure" and flat["ticker"] == "AAPL"
+    assert flat["run_id"] == "r2" and flat["error"] == {"Error": "X", "Cause": "y"}
+    assert "check" not in flat and "request" not in flat
+    assert handler.flatten_event({"action": "a"}) == {"action": "a"}
+
+
+def test_lambda_error_cause_is_reduced_to_its_message():
+    cause = json.dumps(
+        {
+            "errorMessage": "boom for arn:aws:iam::123456789012:role/x",
+            "errorType": "AgentError",
+            "stackTrace": ['  File "/var/task/secret.py"'],
+        }
+    )
+    text = handler._error_text({"Error": "AgentError", "Cause": cause})
+    assert text.startswith("AgentError: boom") and "stackTrace" not in text
+    assert "123456789012" not in text
+
+
+def test_transient_bedrock_errors_are_raised_for_step_functions_retry(runtime, aws):
+    throttled = ClientError(
+        {"Error": {"Code": "ThrottlingException", "Message": "slow down"}}, "Converse"
+    )
+
+    class Boom:
+        def bind_tools(self, tools):
+            return self
+
+        def invoke(self, messages):
+            raise throttled
+
+    runtime.deps.llm_factory = lambda _s: Boom()
+    check = handler.handler({"action": "check_guardrails", "ticker": "AAPL", "run_id": "t-1"})
+    with pytest.raises(handler.TransientAgentError):
+        handler.handler({"action": "run_analysis", **check, "guardrails_reserved": True})
+    run = aws["table"].get_item(Key={"PK": AGENT_RUNS_PK, "SK": f"{check['started_at']}#t-1"})
+    assert "Item" not in run  # recorded only by the catch path after the last retry
+    assert handler.is_transient(RuntimeError("wrapped")) is False
 
 
 def test_settings_from_env():

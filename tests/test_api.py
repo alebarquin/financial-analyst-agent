@@ -688,7 +688,7 @@ def test_company_detail(api):
         "https://www.sec.gov/Archives/edgar/data/320193/000032019324000123/doc.htm"
     )
     assert filings[0]["status"] == "INGESTED" and filings[0]["row_count"] == 3
-    assert body["ai_analysis"]["status"] == "coming_soon" and body["ai_analysis"]["phase"] == 4
+    assert body["ai_analysis"] is None  # no analysis has run yet
 
 
 def test_company_detail_bank_and_index_url(api):
@@ -1414,3 +1414,272 @@ def test_deployment_view_prefers_inline_appspec_over_description():
         }
     )
     assert (view["version"], view["previous_version"]) == ("6", "5")
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: AI analyst endpoints
+# ---------------------------------------------------------------------------
+def put_analysis(api: ApiDeps, cik: str, filing_date: str, accession: str, **extra: Any) -> None:
+    memo = {
+        "summary": "Revenue grew 2.02% to $391.04B.",
+        "strengths": ["Operating margin of 31.51% (metrics)."],
+        "risks": ["Exposure to global economic conditions (risk_factors)."],
+        "red_flags": [
+            {
+                "title": "Net income declined",
+                "severity": "low",
+                "detail": "Net income fell versus FY2023.",
+                "evidence": "net_income_yoy = -3.36%",
+                "filing_section": "metrics",
+                "filing_url": "https://www.sec.gov/Archives/edgar/data/320193/x/doc.htm",
+            }
+        ],
+        "outlook": "Watch Services growth.",
+        "confidence": "high",
+        "confidence_rationale": "Complete XBRL data.",
+    }
+    api.store.table.put_item(
+        Item={
+            "PK": f"COMPANY#{cik}",
+            "SK": f"ANALYSIS#{filing_date}#{accession}",
+            "type": "ANALYSIS",
+            "status": "SUCCEEDED",
+            "run_id": f"run-{accession}",
+            "ticker": "AAPL",
+            "cik": cik,
+            "accession": accession,
+            "form": "10-K",
+            "filing_date": filing_date,
+            "fiscal_year": Decimal(filing_date[:4]),
+            "fiscal_period": "FY",
+            "filing_url": "https://www.sec.gov/Archives/edgar/data/320193/x/doc.htm",
+            "generated_at": "2026-12-31T12:30:05Z",
+            "model_id": "us.anthropic.claude-haiku-5-5",
+            "effort": "low",
+            "llm_calls": Decimal(4),
+            "input_tokens": Decimal(13200),
+            "output_tokens": Decimal(1100),
+            "estimated_cost_usd": Decimal("0.002057"),
+            "s3_key": f"analyses/cik={cik}/accession={accession}/20261231T123005Z.json",
+            "confidence": "high",
+            "red_flag_count": Decimal(1),
+            "high_red_flag_count": Decimal(0),
+            "analysis": memo,
+            **extra,
+        }
+    )
+
+
+def put_run(api: ApiDeps, started_at: str, run_id: str, **attrs: Any) -> None:
+    api.store.table.put_item(
+        Item={
+            "PK": "AGENT_RUNS",
+            "SK": f"{started_at}#{run_id}",
+            "type": "AGENT_RUN",
+            "run_id": run_id,
+            "started_at": started_at,
+            **attrs,
+        }
+    )
+
+
+class FakeSfn:
+    def __init__(self, fail: Exception | None = None) -> None:
+        self.fail = fail
+        self.calls: list[dict[str, Any]] = []
+
+    def start_execution(self, **kwargs: Any) -> dict[str, Any]:
+        if self.fail:
+            raise self.fail
+        self.calls.append(kwargs)
+        arn = "arn:aws:states:us-east-1:123456789012:execution:financial-analyst-agent-analyst:x"
+        return {"executionArn": arn, "startDate": datetime(2026, 12, 31, tzinfo=UTC)}
+
+
+STATE_MACHINE_ARN = (
+    "arn:aws:states:us-east-1:123456789012:stateMachine:financial-analyst-agent-analyst"
+)
+
+
+def with_sfn(api: ApiDeps, fake: FakeSfn) -> ApiDeps:
+    api.sfn = fake
+    api.analyst_state_machine_arn = STATE_MACHINE_ARN
+    return api
+
+
+def test_company_detail_includes_latest_analysis(api):
+    seed_company(api, AAPL, "AAPL", "Apple Inc.", "Information Technology")
+    put_analysis(api, AAPL, "2023-11-03", "0000320193-23-000106")
+    put_analysis(api, AAPL, "2024-11-01", "0000320193-24-000123")
+    code, body = call(api, "GET", "/companies/AAPL")
+    assert code == 200
+    ai = body["ai_analysis"]
+    assert ai["accession"] == "0000320193-24-000123" and ai["fiscal_year"] == 2024
+    assert ai["model_id"] == "us.anthropic.claude-haiku-5-5" and ai["effort"] == "low"
+    assert ai["input_tokens"] == 13_200 and ai["estimated_cost_usd"] == pytest.approx(0.002057)
+    assert ai["analysis"]["red_flags"][0]["severity"] == "low"
+    assert ai["analysis"]["confidence_rationale"] == "Complete XBRL data."
+    assert "s3_key" not in ai and "PK" not in ai
+
+
+def test_list_analyses_newest_first_without_internal_keys(api):
+    seed_company(api, AAPL, "AAPL", "Apple Inc.", "Information Technology")
+    put_analysis(api, AAPL, "2023-11-03", "0000320193-23-000106")
+    put_analysis(api, AAPL, "2024-11-01", "0000320193-24-000123")
+    code, body = call(api, "GET", "/companies/aapl/analyses")
+    assert code == 200 and body["ticker"] == "AAPL"
+    assert [a["accession"] for a in body["analyses"]] == [
+        "0000320193-24-000123",
+        "0000320193-23-000106",
+    ]
+    assert body["latest"] == body["analyses"][0]
+    text = json.dumps(body)
+    assert "analyses/cik=" not in text and "arn:aws" not in text
+
+
+def test_list_analyses_empty_and_unknown_company(api):
+    seed_company(api, AAPL, "AAPL", "Apple Inc.", "Information Technology")
+    assert call(api, "GET", "/companies/AAPL/analyses") == (
+        200,
+        {"ticker": "AAPL", "latest": None, "analyses": []},
+    )
+    assert call(api, "GET", "/companies/MSFT/analyses")[0] == 404
+
+
+def test_analyses_limit_is_10(api):
+    seed_company(api, AAPL, "AAPL", "Apple Inc.", "Information Technology")
+    for i in range(12):
+        put_analysis(api, AAPL, f"20{10 + i}-11-01", f"0000320193-{10 + i}-000100")
+    _, body = call(api, "GET", "/companies/AAPL/analyses")
+    assert len(body["analyses"]) == 10 and body["latest"]["filing_date"] == "2021-11-01"
+
+
+def test_agent_runs_newest_first_and_redacted(api):
+    put_run(api, "2026-12-30T10:00:00Z", "r-old", status="SUCCEEDED", ticker="AAPL",
+            form="10-K", model_id="us.anthropic.claude-haiku-5-5", effort="low",
+            input_tokens=Decimal(13200), output_tokens=Decimal(1100),
+            estimated_cost_usd=Decimal("0.002057"), finished_at="2026-12-30T10:01:10Z",
+            s3_key="analyses/cik=0000320193/accession=x/1.json")  # fmt: skip
+    put_run(api, "2026-12-31T09:00:00Z", "r-new", status="FAILED", ticker="MSFT",
+            error="AccessDenied for arn:aws:iam::123456789012:role/x")  # fmt: skip
+    put_run(api, "2026-12-31T08:00:00Z", "r-skip", status="SKIPPED", ticker="AAPL",
+            reason="already_analyzed")  # fmt: skip
+    code, body = call(api, "GET", "/agent/runs")
+    assert code == 200
+    runs = body["runs"]
+    assert [r["run_id"] for r in runs] == ["r-new", "r-skip", "r-old"]
+    assert runs[0]["status"] == "FAILED" and "123456789012" not in runs[0]["error"]
+    assert "arn:aws" not in runs[0]["error"]
+    assert runs[1]["reason"] == "already_analyzed" and runs[1]["error"] is None
+    old = runs[2]
+    assert old["completed_at"] == "2026-12-30T10:01:10Z" and old["input_tokens"] == 13_200
+    assert old["effort"] == "low" and "s3_key" not in old
+    assert set(old) == {
+        "run_id", "status", "ticker", "form", "accession", "model_id", "effort", "input_tokens",
+        "output_tokens", "estimated_cost_usd", "started_at", "completed_at", "error", "reason",
+    }  # fmt: skip
+
+
+def test_agent_runs_limit_20(api):
+    for i in range(25):
+        put_run(api, f"2026-12-{i + 1:02d}T00:00:00Z", f"r{i}", status="SUCCEEDED")
+    _, body = call(api, "GET", "/agent/runs")
+    assert len(body["runs"]) == 20 and body["runs"][0]["run_id"] == "r24"
+
+
+def test_analyze_requires_jwt(api):
+    seed_company(api, AAPL, "AAPL", "Apple Inc.", "Information Technology")
+    fake = FakeSfn()
+    code, _ = call(with_sfn(api, fake), "POST", "/companies/AAPL/analyze", body={}, auth=False)
+    assert code == 401 and fake.calls == []
+
+
+def test_analyze_starts_the_state_machine(api, monkeypatch):
+    seed_company(api, AAPL, "AAPL", "Apple Inc.", "Information Technology")
+    monkeypatch.setattr(service, "_now", lambda: datetime(2026, 12, 31, 12, 0, tzinfo=UTC))
+    fake = FakeSfn()
+    code, body = call(
+        with_sfn(api, fake),
+        "POST",
+        "/companies/aapl/analyze",
+        body={"accession": "0000320193-24-000123", "force": True, "effort": "MEDIUM"},
+    )
+    assert code == 202
+    assert body["status"] == "RUNNING" and body["ticker"] == "AAPL"
+    assert body["accession"] == "0000320193-24-000123" and body["effort"] == "medium"
+    assert body["execution_name"].startswith("api-AAPL-20261231T120000Z-")
+    assert len(body["execution_name"]) <= 80
+    assert "arn" not in json.dumps(body).lower() and "123456789012" not in json.dumps(body)
+    started = fake.calls[0]
+    assert started["stateMachineArn"] == STATE_MACHINE_ARN
+    assert started["name"] == body["execution_name"]
+    assert json.loads(started["input"]) == {
+        "ticker": "AAPL",
+        "force": True,
+        "source": "api",
+        "accession": "0000320193-24-000123",
+        "effort": "medium",
+    }
+
+
+def test_analyze_defaults_and_empty_body(api):
+    seed_company(api, AAPL, "AAPL", "Apple Inc.", "Information Technology")
+    fake = FakeSfn()
+    code, body = call(with_sfn(api, fake), "POST", "/companies/AAPL/analyze")
+    assert code == 202 and body["accession"] is None and body["effort"] is None
+    assert json.loads(fake.calls[0]["input"]) == {"ticker": "AAPL", "force": False, "source": "api"}
+
+
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        ({"accession": "bad"}, "accession"),
+        ({"force": "yes"}, "force"),
+        ({"effort": "max"}, "effort"),
+        (["x"], "JSON object"),
+    ],
+)
+def test_analyze_validation(api, body, message):
+    seed_company(api, AAPL, "AAPL", "Apple Inc.", "Information Technology")
+    fake = FakeSfn()
+    code, resp = call(with_sfn(api, fake), "POST", "/companies/AAPL/analyze", body=body)
+    assert code == 400 and message in resp["error"] and fake.calls == []
+
+
+def test_analyze_unknown_company_not_configured_and_sfn_errors(api, caplog):
+    seed_company(api, AAPL, "AAPL", "Apple Inc.", "Information Technology")
+    assert call(with_sfn(api, FakeSfn()), "POST", "/companies/MSFT/analyze")[0] == 404
+    api.sfn, api.analyst_state_machine_arn = None, ""
+    assert call(api, "POST", "/companies/AAPL/analyze") == (
+        503,
+        {"error": "the AI analyst is not configured"},
+    )
+    failing = FakeSfn(fail=RuntimeError("AccessDenied on " + STATE_MACHINE_ARN))
+    code, body = call(with_sfn(api, failing), "POST", "/companies/AAPL/analyze")
+    assert code == 502 and "arn" not in body["error"]
+    assert "123456789012" not in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("method", "path"), [("GET", "/companies/AAPL/analyze"), ("DELETE", "/agent/runs")]
+)
+def test_analyst_routes_reject_other_methods(method, path):
+    with pytest.raises(service.ApiError) as exc:
+        api_handler._route(method, path)
+    assert exc.value.status == 405
+
+
+def test_agent_deployments_are_listed(api):
+    assert "agent" in service.DEPLOYMENT_GROUPS
+
+
+def test_build_api_deps_wires_step_functions(monkeypatch):
+    monkeypatch.setenv("DATA_TABLE_NAME", "t")
+    monkeypatch.setenv("ANALYST_STATE_MACHINE_ARN", STATE_MACHINE_ARN)
+    api_handler.build_api_deps.cache_clear()
+    try:
+        deps = api_handler.build_api_deps()
+        assert deps.sfn is not None and deps.analyst_state_machine_arn == STATE_MACHINE_ARN
+        assert STATE_MACHINE_ARN not in repr(deps)
+    finally:
+        api_handler.build_api_deps.cache_clear()

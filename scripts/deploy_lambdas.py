@@ -4,7 +4,7 @@ Run by the CD workflow right after ``terraform apply`` (which publishes a new
 version whenever code or configuration changes, but never moves the aliases:
 they carry ``ignore_changes = [function_version, routing_config]``).
 
-For each of api / ingest / scheduler:
+For each of api / ingest / scheduler / agent (container image, pinned by digest):
 
 1. Compare the latest published version with the version of the ``live`` alias.
 2. If they differ, create a CodeDeploy deployment (deployment group = service)
@@ -52,7 +52,7 @@ PROJECT = "financial-analyst-agent"
 REGION = "us-east-1"
 PROFILE = "dev"
 ALIAS = "live"
-SERVICES = ("api", "ingest", "scheduler")
+SERVICES = ("api", "ingest", "scheduler", "agent")
 ACCOUNT_ID_ENV = "EXPECTED_AWS_ACCOUNT_ID"
 TFVARS_PATH = Path(__file__).resolve().parents[1] / "infra" / "envs" / "dev" / "terraform.tfvars"
 

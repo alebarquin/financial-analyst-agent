@@ -14,7 +14,7 @@ variable "permissions_boundary_arn" {
 }
 
 variable "functions" {
-  description = "Deployment groups: service key (api / ingest / scheduler) => Lambda function, its live alias and the alias-scoped alarms that roll a deployment back."
+  description = "Deployment groups: service key (api / ingest / scheduler / agent) => Lambda function, its live alias and the alias-scoped alarms that roll a deployment back."
   type = map(object({
     function_name = string
     function_arn  = string
@@ -23,8 +23,8 @@ variable "functions" {
   }))
 
   validation {
-    condition     = alltrue([for k, f in var.functions : contains(["api", "ingest", "scheduler"], k) && length(f.alarm_names) > 0])
-    error_message = "functions keys must be api, ingest or scheduler, each with at least one rollback alarm."
+    condition     = alltrue([for k, f in var.functions : contains(["api", "ingest", "scheduler", "agent"], k) && length(f.alarm_names) > 0])
+    error_message = "functions keys must be api, ingest, scheduler or agent, each with at least one rollback alarm."
   }
 }
 
@@ -38,6 +38,9 @@ variable "functions" {
 #   once keeps deploys fast and leaves no mixed-version window.
 # * scheduler: all at once. It runs once a day, so a canary would observe no
 #   traffic at all; the hook's healthcheck invocation is the real test.
+# * agent: all at once. A few Step Functions runs a month: a canary would see
+#   no traffic; the hook's healthcheck (imports, graph, configuration) gates it
+#   and the alias-scoped error alarm rolls it back.
 variable "deployment_config_names" {
   description = "CodeDeploy deployment configuration per service."
   type        = map(string)
@@ -45,6 +48,7 @@ variable "deployment_config_names" {
     api       = "CodeDeployDefault.LambdaCanary10Percent5Minutes"
     ingest    = "CodeDeployDefault.LambdaAllAtOnce"
     scheduler = "CodeDeployDefault.LambdaAllAtOnce"
+    agent     = "CodeDeployDefault.LambdaAllAtOnce"
   }
 }
 
@@ -65,7 +69,7 @@ variable "runtime" {
 }
 
 variable "hook_timeout" {
-  description = "Pre-traffic hook Lambda timeout (seconds). It invokes the API twice (29 s timeout each, plus cold starts)."
+  description = "Pre-traffic hook Lambda timeout (seconds). It invokes the API twice (29 s timeout each, plus cold starts) or the agent container once (image cold start)."
   type        = number
   default     = 120
 }

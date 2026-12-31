@@ -175,3 +175,24 @@ variable "sec_total_rps_budget" {
   type        = number
   default     = 5
 }
+
+###############################################################################
+# Phase 4: FilingIngested events (EventBridge -> AI analyst)
+###############################################################################
+variable "event_bus_name" {
+  description = "Custom EventBridge bus for FilingIngested events (EVENT_BUS_NAME). Empty disables the events."
+  type        = string
+  default     = ""
+}
+
+variable "event_bus_arn" {
+  description = "ARN of event_bus_name (events:PutEvents is granted on it only)."
+  type        = string
+  default     = ""
+}
+
+variable "event_max_filing_age_days" {
+  description = "Only filings filed within this many days emit FilingIngested (backfills never trigger analyses). 0 = no limit."
+  type        = number
+  default     = 30
+}

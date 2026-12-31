@@ -234,3 +234,101 @@ def test_lambda_entry_point(deps, aws, fake_sec, monkeypatch):
     fake_sec.facts_by_cik[CIK] = _facts()
     monkeypatch.setattr(worker, "build_deps", lambda: deps)
     assert worker.handler({"Records": [_record("m1", _body())]}, Ctx()) == {"batchItemFailures": []}
+
+
+# ---------------------------------------------------------------------------
+# Phase 4: FilingIngested events (EventBridge -> AI analyst state machine)
+# ---------------------------------------------------------------------------
+class FakeEvents:
+    def __init__(self, fail: Exception | None = None, failed_entries: int = 0) -> None:
+        self.fail = fail
+        self.failed_entries = failed_entries
+        self.entries: list[dict] = []
+
+    def put_events(self, Entries):
+        if self.fail:
+            raise self.fail
+        self.entries.extend(Entries)
+        if self.failed_entries:
+            return {"FailedEntryCount": 1, "Entries": [{"ErrorCode": "InternalFailure"}]}
+        return {"FailedEntryCount": 0, "Entries": [{"EventId": "e-1"}]}
+
+
+def _with_events(deps, events, bus="financial-analyst-agent-events", max_age=30):
+    from dataclasses import replace
+
+    deps.settings = replace(deps.settings, event_bus_name=bus, event_max_filing_age_days=max_age)
+    deps.events = events
+    return deps
+
+
+@pytest.fixture
+def recent(monkeypatch):
+    monkeypatch.setattr(worker, "_today", lambda: worker.date(2024, 11, 15))
+
+
+def test_new_filing_emits_one_filing_ingested_event(deps, fake_sec, recent):
+    fake_sec.facts_by_cik[CIK] = _facts()
+    events = FakeEvents()
+    _with_events(deps, events)
+    result = worker.handle_batch({"Records": [_record("m1", _body())]}, Ctx(), deps)
+    assert result == {"batchItemFailures": []}
+    assert len(events.entries) == 1
+    entry = events.entries[0]
+    assert entry["Source"] == "financial-analyst-agent.ingest"
+    assert entry["DetailType"] == "FilingIngested"
+    assert entry["EventBusName"] == "financial-analyst-agent-events"
+    detail = json.loads(entry["Detail"])
+    assert detail["ticker"] == "AAPL" and detail["accession"] == GOOD and detail["form"] == "10-K"
+
+    # Redelivery / re-ingest of an already INGESTED filing: no second event.
+    worker.handle_batch({"Records": [_record("m2", _body())]}, Ctx(), deps)
+    assert len(events.entries) == 1
+
+
+def test_amendments_old_filings_and_missing_bus_emit_nothing(deps, fake_sec, recent):
+    fake_sec.facts_by_cik[CIK] = _facts()
+    events = FakeEvents()
+    _with_events(deps, events)
+    worker.handle_batch(
+        {"Records": [_record("a", _body(accession=MISSING, form="10-K/A"))]}, Ctx(), deps
+    )
+    assert events.entries == []  # amendment
+    _with_events(deps, events, max_age=7)
+    worker.handle_batch({"Records": [_record("old", _body())]}, Ctx(), deps)
+    assert events.entries == []  # filed 14 days ago, limit 7 (backfill)
+    settings = worker.should_emit
+    assert not settings(deps.settings, "10-Q", "not-a-date")
+    _with_events(deps, events, bus="")
+    assert not worker.should_emit(deps.settings, "10-K", "2024-11-14")
+
+
+def test_no_age_limit_when_zero(deps, recent):
+    _with_events(deps, FakeEvents(), max_age=0)
+    assert worker.should_emit(deps.settings, "10-q", "2001-01-01")
+
+
+@pytest.mark.parametrize(
+    "events",
+    [FakeEvents(fail=RuntimeError("AccessDenied arn:aws:events:us-east-1:123456789012:x")),
+     FakeEvents(failed_entries=1), None],
+)  # fmt: skip
+def test_event_errors_never_fail_ingestion(deps, fake_sec, recent, events, caplog):
+    fake_sec.facts_by_cik[CIK] = _facts()
+    _with_events(deps, events)
+    result = worker.handle_batch({"Records": [_record("m1", _body())]}, Ctx(), deps)
+    assert result == {"batchItemFailures": []}
+    item = deps.store.list_filings(CIK)[0]
+    assert item["status"] == "INGESTED"
+    assert "123456789012" not in caplog.text
+
+
+def test_event_bus_settings_from_env():
+    from financial_analyst.ingest.runtime import Settings
+
+    settings = Settings.from_env(
+        {"EVENT_BUS_NAME": " financial-analyst-agent-events ", "EVENT_MAX_FILING_AGE_DAYS": "10"}
+    )
+    assert settings.event_bus_name == "financial-analyst-agent-events"
+    assert settings.event_max_filing_age_days == 10
+    assert Settings.from_env({}).event_bus_name == ""

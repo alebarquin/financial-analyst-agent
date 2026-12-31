@@ -32,7 +32,15 @@ module "codedeploy" {
       alias_name    = module.ingestion.scheduler_alias_name
       alarm_names   = module.ingestion.scheduler_rollback_alarm_names
     }
+    # Container image (pinned by digest); all at once + healthcheck hook.
+    agent = {
+      function_name = module.agent.function_name
+      function_arn  = module.agent.function_arn
+      alias_name    = module.agent.alias_name
+      alarm_names   = module.agent.rollback_alarm_names # financial-analyst-agent-agent-errors
+    }
   }
+
 
   # Same source-only zip as every other Lambda.
   package_path = data.archive_file.lambda.output_path
