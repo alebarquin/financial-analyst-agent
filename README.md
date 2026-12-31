@@ -935,9 +935,9 @@ project bus only).
 
 `report_email` (sensitive; defaults to the first `alert_emails` address, and CD sets
 `TF_VAR_report_email` from the `ALERT_EMAIL` secret) creates an `aws_sesv2_email_identity`,
-which sends a **verification e-mail**. Click the link, then set `enable_email_reports =
-true` (`ENABLE_EMAIL_REPORTS`). The address is sender and recipient, so it works in the SES
-sandbox. Until then `SendReport` is a no-op; if sending fails the run still succeeds
+which sends a **verification e-mail**. Click the link; dev already defaults to
+`enable_email_reports = true` (`ENABLE_EMAIL_REPORTS`). The address is sender and recipient,
+so it works in the SES sandbox. When disabled `SendReport` is a no-op; if sending fails the run still succeeds
 (`CompletedWithEmailWarning`). Addresses are never logged or returned.
 
 ### Trying it

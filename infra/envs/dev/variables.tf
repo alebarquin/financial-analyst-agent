@@ -232,7 +232,7 @@ variable "report_email" {
 variable "enable_email_reports" {
   description = "Send an e-mail per analysis (ENABLE_EMAIL_REPORTS). Enable after clicking the SES verification e-mail."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "event_max_filing_age_days" {
