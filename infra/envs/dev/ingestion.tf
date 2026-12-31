@@ -17,7 +17,12 @@ data "archive_file" "lambda" {
   output_file_mode = "0644"
 
   dynamic "source" {
-    for_each = sort(fileset(local.src_dir, "financial_analyst/**/*.py"))
+    # The agent package ships as a container image (Dockerfile.agent): it needs
+    # third-party libraries and must not change the zip of the other Lambdas.
+    for_each = sort([
+      for f in fileset(local.src_dir, "financial_analyst/**/*.py") : f
+      if !startswith(f, "financial_analyst/agent/")
+    ])
 
     content {
       filename = source.value

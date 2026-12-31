@@ -9,8 +9,9 @@ description = "Serverless financial analyst agent over SEC EDGAR filings (AWS La
 readme = "README.md"
 requires-python = ">=3.12"
 authors = [{ name = "Alejandro Barquin" }]
-# The ingest Lambdas use only the standard library + boto3 from the Lambda runtime,
-# so nothing is packaged. Agent dependencies (langgraph, ...) arrive in phase 3.
+# The zip Lambdas use only the standard library + boto3 from the Lambda runtime,
+# so nothing is packaged. The agent (container image) pins its libraries in
+# requirements-agent.txt.
 dependencies = []
 
 [project.urls]

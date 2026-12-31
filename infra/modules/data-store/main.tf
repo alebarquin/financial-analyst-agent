@@ -164,6 +164,13 @@ resource "aws_dynamodb_table" "data" {
     type = "S"
   }
 
+  # Short-lived items (agent guardrail counters, agent run log) carry an epoch
+  # `expires_at`; DynamoDB deletes them for free. Items without it never expire.
+  ttl {
+    attribute_name = "expires_at"
+    enabled        = true
+  }
+
   # Default encryption uses an AWS owned key (free); no customer-managed KMS key.
   point_in_time_recovery {
     enabled = var.point_in_time_recovery
