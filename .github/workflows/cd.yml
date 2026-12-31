@@ -1,10 +1,11 @@
 name: cd
 
 # Automatic continuous delivery to the dev account:
-#   checks -> terraform apply (publishes new Lambda versions)
+#   checks -> terraform apply (publishes new Lambda versions, creates ECR repos)
 #          -> scripts/deploy_lambdas.py (CodeDeploy blue/green: pre-traffic hook,
 #             canary for the API, alarm-driven automatic rollback)
-#          -> live smoke test of the public API.
+#          -> live smoke test of the public API
+#          -> agent container image build (linux/arm64) + push to ECR.
 # Runs on pushes to main that touch infrastructure or Lambda code, or manually.
 on:
   push:
@@ -12,6 +13,9 @@ on:
     paths:
       - "infra/**"
       - "src/**"
+      - "Dockerfile.agent"
+      - "requirements-agent.txt"
+      - ".dockerignore"
       - ".github/workflows/cd.yml"
   workflow_dispatch:
 
@@ -92,7 +96,9 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: requirements-dev.txt
+          cache-dependency-path: |
+            requirements-dev.txt
+            requirements-agent.txt
 
       - name: Install dev dependencies
         run: python -m pip install -r requirements-dev.txt -e .
@@ -123,7 +129,8 @@ jobs:
     name: deploy (terraform apply + CodeDeploy + smoke test)
     needs: checks
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # CodeDeploy (<= 12 min) + agent image build under QEMU (cached: ~2-5 min).
+    timeout-minutes: 30
     # GitHub Environment "dev": its OIDC subject (…:environment:dev) is what the
     # deploy role trusts. Restrict its deployment branches to main and, if
     # wanted, add required reviewers (see README).
@@ -269,3 +276,80 @@ jobs:
           fi
           echo "GET /companies: 200, $(jq '.companies | length' "${body}") companies"
           echo "Live smoke test passed." >> "$GITHUB_STEP_SUMMARY"
+
+      # ----------------------------------------------------------------------
+      # Agent container image (Phase 4). PR 1 seeds the repository after the
+      # apply that creates it; once the agent Lambda exists (PR 2), the build
+      # moves before `terraform apply`, which pins the pushed digest.
+      # The registry host contains the account id: masked before any use, and
+      # only the (non-sensitive) tag and short digest are ever printed.
+      # ----------------------------------------------------------------------
+      - name: Agent image - resolve ECR repository
+        id: agent_ecr
+        working-directory: infra/envs/dev
+        run: |
+          set -euo pipefail
+          url="$(terraform output -raw agent_ecr_repository_url 2>/dev/null || true)"
+          if [ -z "${url}" ] || [[ "${url}" != *.dkr.ecr.*.amazonaws.com/* ]]; then
+            echo "::notice::No agent ECR repository output; skipping the agent image."
+            echo "available=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          registry="${url%%/*}"
+          echo "::add-mask::${url}"
+          echo "::add-mask::${registry}"
+          {
+            echo "AGENT_ECR_URL=${url}"
+            echo "AGENT_ECR_REGISTRY=${registry}"
+            echo "AGENT_IMAGE_TAG=${GITHUB_SHA::12}"
+          } >> "$GITHUB_ENV"
+          echo "available=true" >> "$GITHUB_OUTPUT"
+
+      # The token goes through stdin only (never an argument or a log line).
+      - name: Agent image - log in to ECR
+        if: steps.agent_ecr.outputs.available == 'true'
+        run: |
+          set -euo pipefail
+          aws ecr get-login-password --region "${AWS_REGION}" \
+            | docker login --username AWS --password-stdin "${AGENT_ECR_REGISTRY}" > /dev/null
+          echo "Logged in to the agent ECR registry."
+
+      - uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        if: steps.agent_ecr.outputs.available == 'true'
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        if: steps.agent_ecr.outputs.available == 'true'
+
+      # provenance/sbom off: Lambda only accepts a plain image manifest.
+      - name: Agent image - build and push (linux/arm64)
+        id: agent_push
+        if: steps.agent_ecr.outputs.available == 'true'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: Dockerfile.agent
+          platforms: linux/arm64
+          push: true
+          provenance: false
+          sbom: false
+          tags: |
+            ${{ env.AGENT_ECR_URL }}:${{ env.AGENT_IMAGE_TAG }}
+            ${{ env.AGENT_ECR_URL }}:latest
+          cache-from: type=gha,scope=agent-image
+          cache-to: type=gha,mode=max,scope=agent-image
+
+      - name: Agent image - record digest
+        if: steps.agent_ecr.outputs.available == 'true'
+        env:
+          DIGEST: ${{ steps.agent_push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if ! [[ "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::The agent image push returned no valid digest."
+            exit 1
+          fi
+          echo "::add-mask::${AGENT_ECR_URL}@${DIGEST}"
+          echo "Pushed agent image: tag ${AGENT_IMAGE_TAG}, digest ${DIGEST:0:19}..."
+          echo "Agent image pushed (linux/arm64): tag \`${AGENT_IMAGE_TAG}\`, digest \`${DIGEST:0:19}...\`" >> "$GITHUB_STEP_SUMMARY"

@@ -1,6 +1,8 @@
-"""Analyst agent (planned, Phase 3).
+"""AI analyst agent (Phase 4): LangGraph + Amazon Bedrock over the ingested SEC data.
 
-LangGraph + Amazon Bedrock agent, orchestrated by Step Functions, that computes
-ratios, compares periods, flags red flags, reads MD&A / risk factors and sends
-the report via SES.
+Deterministic metrics (``metrics.py``) and filing text (``filing_text.py``) feed
+a bounded LangGraph tool loop (``graph.py``); red flags are grounded against the
+computed numbers (``red_flags.py``) and runs are rate-limited and de-duplicated
+(``guardrails.py``). Ships as a container image (``Dockerfile.agent``) because it
+needs third-party libraries; the zip-packaged Lambdas never import it.
 """

@@ -1,4 +1,10 @@
-"""Guards for the Lambda package (source only, stdlib + boto3 from the runtime)."""
+"""Guards for the Lambda packages.
+
+* Zip Lambdas (everything but ``agent/``): source only, stdlib + boto3 from the
+  runtime. Terraform excludes ``financial_analyst/agent/`` from that zip.
+* Agent (container image): may also use the libraries of requirements-agent.txt,
+  and nothing outside ``agent/`` may import it.
+"""
 
 import ast
 import sys
@@ -10,8 +16,19 @@ import pytest
 from financial_analyst.ingest.runtime import Settings
 from financial_analyst.ingest.store import latest_by_period
 
-PACKAGE = Path(__file__).resolve().parents[1] / "src" / "financial_analyst"
+ROOT = Path(__file__).resolve().parents[1]
+PACKAGE = ROOT / "src" / "financial_analyst"
+AGENT = PACKAGE / "agent"
 ALLOWED_THIRD_PARTY = {"boto3", "botocore", "financial_analyst"}
+AGENT_THIRD_PARTY = ALLOWED_THIRD_PARTY | {
+    "langchain_aws",
+    "langchain_core",
+    "langgraph",
+    "pydantic",
+    "bs4",
+}
+ZIP_MODULES = sorted(p for p in PACKAGE.rglob("*.py") if AGENT not in p.parents)
+AGENT_MODULES = sorted(AGENT.rglob("*.py"))
 
 
 def _imports(path: Path) -> set[str]:
@@ -24,7 +41,17 @@ def _imports(path: Path) -> set[str]:
     return names
 
 
-@pytest.mark.parametrize("path", sorted(PACKAGE.rglob("*.py")), ids=lambda p: p.name)
+def _full_imports(path: Path) -> set[str]:
+    names = set()
+    for node in ast.walk(ast.parse(path.read_text())):
+        if isinstance(node, ast.Import):
+            names.update(a.name for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names.add(node.module)
+    return names
+
+
+@pytest.mark.parametrize("path", ZIP_MODULES, ids=lambda p: p.name)
 def test_lambda_code_uses_only_stdlib_and_boto3(path):
     unexpected = {
         n
@@ -32,6 +59,54 @@ def test_lambda_code_uses_only_stdlib_and_boto3(path):
         if n not in sys.stdlib_module_names and n not in ALLOWED_THIRD_PARTY
     }
     assert not unexpected, f"{path.name} imports {unexpected}"
+    agent_imports = {n for n in _full_imports(path) if n.startswith("financial_analyst.agent")}
+    assert not agent_imports, f"{path.name} must not import the agent package"
+
+
+@pytest.mark.parametrize("path", AGENT_MODULES, ids=lambda p: p.name)
+def test_agent_code_uses_only_declared_dependencies(path):
+    unexpected = {
+        n for n in _imports(path) if n not in sys.stdlib_module_names and n not in AGENT_THIRD_PARTY
+    }
+    assert not unexpected, f"{path.name} imports {unexpected} (add it to requirements-agent.txt)"
+
+
+def test_agent_requirements_are_pinned():
+    lines = [
+        line.strip()
+        for line in (ROOT / "requirements-agent.txt").read_text().splitlines()
+        if line.strip() and not line.startswith("#")
+    ]
+    names = {line.split("==")[0].lower() for line in lines}
+    assert {
+        "langgraph",
+        "langchain-core",
+        "langchain-aws",
+        "pydantic",
+        "beautifulsoup4",
+        "lxml",
+    } <= names
+    assert all("==" in line for line in lines), "pin every agent dependency exactly"
+
+
+def test_dockerfile_agent_matches_handler():
+    dockerfile = (ROOT / "Dockerfile.agent").read_text()
+    assert "FROM public.ecr.aws/lambda/python:3.13" in dockerfile
+    assert 'CMD ["financial_analyst.agent.handler.handler"]' in dockerfile
+    assert "--no-cache-dir" in dockerfile
+    from financial_analyst.agent import handler
+
+    assert callable(handler.handler)
+
+
+def test_dockerignore_excludes_sensitive_and_unused_paths():
+    entries = set((ROOT / ".dockerignore").read_text().split())
+    assert {".git", ".venv", "web/", "infra/", "tests/", "*.tfvars", "*.hcl"} <= entries
+
+
+def test_terraform_zip_excludes_agent_package():
+    ingestion = (ROOT / "infra" / "envs" / "dev" / "ingestion.tf").read_text()
+    assert '!startswith(f, "financial_analyst/agent/")' in ingestion
 
 
 def test_settings_from_env():

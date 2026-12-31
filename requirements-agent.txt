@@ -1,0 +1,12 @@
+# Runtime dependencies of the agent Lambda (container image, Dockerfile.agent).
+# Also installed for tests via requirements-dev.txt. Keep these pins in sync
+# with the versions verified locally (`pip check` must pass).
+langgraph==1.3.6
+langchain-core==1.9.8
+langchain-aws==1.10.6
+pydantic==2.14.4
+beautifulsoup4==4.15.0
+lxml==6.2.1
+# The Lambda base image ships its own boto3; pinning installs a known version
+# into the task root (it shadows the runtime copy) that langchain-aws supports.
+boto3==1.45.11

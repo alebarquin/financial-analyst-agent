@@ -1,5 +1,7 @@
 # Development / CI tooling. Install into the project-local virtualenv:
 #   python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt -e .
+# Agent runtime libraries (LangGraph, LangChain, ...) so pytest covers the agent.
+-r requirements-agent.txt
 pytest==9.2.0
 ruff==0.17.8
 # boto3 is provided by the Lambda runtime (never packaged); needed locally for tests/scripts.

@@ -46,6 +46,8 @@ locals {
       "arn:aws:scheduler:${local.r}:${local.a}:schedule-group/${local.p}-*",
     ]
     sqs = ["arn:aws:sqs:${local.r}:${local.a}:${local.p}-*"]
+    # Container images of the agent Lambda (push by CD, pull by Lambda).
+    ecr = ["arn:aws:ecr:${local.r}:${local.a}:repository/${local.p}-*"]
     sns = ["arn:aws:sns:${local.r}:${local.a}:${local.p}-*"]
     ses = [
       # SES identities are e-mail addresses/domains and cannot be name-prefixed.

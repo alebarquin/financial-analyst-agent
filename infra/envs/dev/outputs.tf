@@ -102,3 +102,17 @@ output "lambda_alias_name" {
   description = "Alias that receives all traffic and that CodeDeploy shifts."
   value       = module.api.alias_name
 }
+
+# Sensitive: an ECR repository URL is <account-id>.dkr.ecr.<region>.amazonaws.com/<name>.
+# CD reads it with `terraform output -raw` and masks it before use.
+output "agent_ecr_repository_url" {
+  description = "ECR repository of the agent container image (contains the account id)."
+  value       = module.agent_ecr.repository_url
+  sensitive   = true
+}
+
+output "agent_ecr_repository_name" {
+  description = "ECR repository name of the agent container image."
+  value       = module.agent_ecr.repository_name
+  sensitive   = true
+}

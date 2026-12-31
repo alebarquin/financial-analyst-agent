@@ -1,0 +1,27 @@
+# Build context of Dockerfile.agent: only requirements-agent.txt and
+# src/financial_analyst are needed. Never send state, secrets or the web app.
+.git
+.github
+.venv
+venv
+web/
+infra/
+tests/
+scripts/
+**/__pycache__
+**/*.py[cod]
+.pytest_cache
+.ruff_cache
+*.egg-info
+*.tfvars
+*.tfvars.json
+*.tfstate
+*.tfstate.*
+*.hcl
+.env
+.env.*
+*.pem
+*.key
+.aws/
+*.zip
+**/.build/

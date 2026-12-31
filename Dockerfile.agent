@@ -1,0 +1,41 @@
+# AI analyst agent Lambda (container image, linux/arm64 = Graviton).
+#   docker buildx build --platform linux/arm64 -f Dockerfile.agent -t financial-analyst-agent-agent:dev .
+# CI scans the image with Trivy (no fixable HIGH/CRITICAL allowed); CD pushes it
+# to ECR, and Lambda is always pinned to the immutable image digest.
+FROM public.ecr.aws/lambda/python:3.13
+
+# OS security fixes released after the base image was built (AL2023: dnf or
+# microdnf depending on the image flavor). Keeps Trivy at 0 fixable HIGH/CRITICAL.
+RUN set -eux; \
+    if command -v dnf >/dev/null 2>&1; then \
+        dnf -y upgrade --refresh && dnf clean all; \
+    else \
+        microdnf -y upgrade && microdnf clean all; \
+    fi; \
+    rm -rf /var/cache/dnf /var/cache/yum
+
+# Wheels only (no compilers in the image); no pip cache in the layer. The
+# image's own pip/setuptools are upgraded so their CVEs do not ship either.
+COPY requirements-agent.txt /tmp/requirements-agent.txt
+RUN set -eux; \
+    python -m pip install --no-cache-dir --upgrade pip; \
+    if python -m pip show setuptools >/dev/null 2>&1; then \
+        python -m pip install --no-cache-dir --upgrade setuptools; \
+    fi; \
+    python -m pip install --no-cache-dir --only-binary=:all: \
+        --target "${LAMBDA_TASK_ROOT}" -r /tmp/requirements-agent.txt; \
+    rm -f /tmp/requirements-agent.txt
+
+COPY src/financial_analyst ${LAMBDA_TASK_ROOT}/financial_analyst
+
+# Byte-compile at build time: the Lambda filesystem is read-only, so imports
+# would otherwise recompile on every cold start.
+RUN python -m compileall -q "${LAMBDA_TASK_ROOT}"
+
+# No tracing/telemetry egress from LangChain; nothing account-specific here
+# (table, bucket and model come from the Lambda environment).
+ENV LANGSMITH_TRACING=false \
+    LANGCHAIN_TRACING_V2=false \
+    PYTHONUNBUFFERED=1
+
+CMD ["financial_analyst.agent.handler.handler"]

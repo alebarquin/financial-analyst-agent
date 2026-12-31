@@ -146,6 +146,19 @@ data "aws_iam_policy_document" "ci_read" {
     )
   }
 
+  # terraform plan refreshes aws_ecr_repository / aws_ecr_lifecycle_policy.
+  # All three actions support repository-level resources: project repos only.
+  statement {
+    sid    = "EcrProjectRead"
+    effect = "Allow"
+    actions = [
+      "ecr:DescribeRepositories",
+      "ecr:GetLifecyclePolicy",
+      "ecr:ListTagsForResource",
+    ]
+    resources = local.project_arns.ecr
+  }
+
   # Bucket configuration reads only. Explicit bucket-level actions (not s3:Get*)
   # because "arn:aws:s3:::prefix-*" also matches object keys.
   statement {
@@ -281,6 +294,17 @@ data "aws_iam_policy_document" "ci_deploy_services" {
     sid       = "CodeDeployStopDeployment"
     effect    = "Allow"
     actions   = ["codedeploy:StopDeployment"]
+    resources = ["*"]
+  }
+
+  # CD: `docker login` to ECR. GetAuthorizationToken supports no resource-level
+  # permissions (Service Authorization Reference: no resource types), so it can
+  # only be "*". The token alone grants nothing: pushes are still authorized
+  # per repository (ecr:* on project repositories in project_resources).
+  statement {
+    sid       = "EcrAuthorizationToken"
+    effect    = "Allow"
+    actions   = ["ecr:GetAuthorizationToken"]
     resources = ["*"]
   }
 
