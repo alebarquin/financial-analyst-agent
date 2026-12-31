@@ -18,12 +18,15 @@ RUN set -eux; \
 
 # Wheels only (no compilers in the image); no pip cache in the layer. The
 # image's own pip/setuptools are upgraded (setuptools>=78.1.1 for
-# CVE-2025-47273) and any stale bundled setuptools 70.3.0 wheel/dist-info is
-# removed so Trivy does not flag it.
+# CVE-2025-47273). Any stale setuptools 70.3.0 wheel/egg-info/dist-info left
+# anywhere under /var, /usr, /opt or /lib* (e.g. /var/runtime, /var/rapid,
+# ensurepip bundles) is printed and removed so Trivy does not flag it.
+# Symlinked roots (/lib -> /usr/lib) are de-duplicated; symlinks are not
+# followed; parents sort before children so nested hits are skipped.
 COPY requirements-agent.txt /tmp/requirements-agent.txt
 RUN set -eux; \
     python -m pip install --no-cache-dir --upgrade pip 'setuptools>=78.1.1'; \
-    python -c 'import pathlib, shutil; [shutil.rmtree(p) if p.is_dir() and not p.is_symlink() else p.unlink() for root in ("/var/lang", "/usr") for p in sorted(pathlib.Path(root).rglob("setuptools-70.3.0*")) if p.exists() or p.is_symlink()]'; \
+    python -c 'import glob, os, shutil; roots = sorted({os.path.realpath(r) for r in ["/var", "/usr", "/opt", *glob.glob("/lib*")] if os.path.isdir(r)}); roots = [r for r in roots if not any(r.startswith(o + "/") for o in roots)]; hits = sorted({os.path.join(d, n) for r in roots for d, ds, fs in os.walk(r) for n in ds + fs if "setuptools-70.3.0" in n or "setuptools_70.3.0" in n}); [(print("removing stale setuptools:", p, flush=True), shutil.rmtree(p) if os.path.isdir(p) and not os.path.islink(p) else os.remove(p)) for p in hits if os.path.lexists(p)]; print("stale setuptools 70.3.0 paths found:", len(hits))'; \
     python -m pip install --no-cache-dir --only-binary=:all: \
         --target "${LAMBDA_TASK_ROOT}" -r /tmp/requirements-agent.txt; \
     rm -f /tmp/requirements-agent.txt
