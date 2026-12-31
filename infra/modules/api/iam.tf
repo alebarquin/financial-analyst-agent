@@ -5,6 +5,8 @@
 #   WATCHLIST     -> add / re-enable / remove companies
 #   COMPANY#<cik> -> scheduler state + filing claims (POST /companies backfill)
 #   SYSTEM        -> month-to-date cost cache
+#   CONFIG#AI / AUDIT#AI_CONFIG / DRY_RUN -> admin panel (runtime AI config
+#                    versions + audit log, dry-run status items)
 ###############################################################################
 data "aws_caller_identity" "current" {}
 
@@ -14,6 +16,28 @@ locals {
   # BatchGetDeployments / ListDeployments only support deploymentgroup resources
   # (Service Authorization Reference), so the scope is this application's groups.
   codedeploy_groups_arn = "arn:aws:codedeploy:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:deploymentgroup:${var.codedeploy_app_name}/*"
+
+  # POST /admin/ai/test-model: exactly the allowlist of
+  # src/financial_analyst/agent/catalog.py (same list as modules/agent;
+  # tests/test_admin_infra.py keeps all three in sync). Each "us." inference
+  # profile routes to its foundation model in several US regions, so both are
+  # allowed (6 + 6 ARNs, no model or profile wildcards).
+  bedrock_allowed_models = [
+    "us.amazon.nova-micro-v1:0",
+    "us.amazon.nova-lite-v1:0",
+    "us.amazon.nova-pro-v1:0",
+    "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+    "us.anthropic.claude-haiku-5-5",
+    "us.anthropic.claude-sonnet-5-5",
+  ]
+  bedrock_profile_arns = [
+    for m in local.bedrock_allowed_models :
+    "arn:aws:bedrock:*:${data.aws_caller_identity.current.account_id}:inference-profile/${m}"
+  ]
+  bedrock_model_arns = [
+    for m in local.bedrock_allowed_models :
+    "arn:aws:bedrock:*::foundation-model/${trimprefix(m, "us.")}"
+  ]
 }
 
 data "aws_iam_policy_document" "lambda_trust" {
@@ -89,6 +113,29 @@ data "aws_iam_policy_document" "api" {
     }
   }
 
+  # Admin panel: config versions + CURRENT + audit entry (one
+  # TransactWriteItems, authorized per Put) and the dry-run status items.
+  statement {
+    sid       = "AdminConfigWrites"
+    effect    = "Allow"
+    actions   = ["dynamodb:PutItem"]
+    resources = [var.table_arn]
+
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["CONFIG#AI", "AUDIT#AI_CONFIG", "DRY_RUN"]
+    }
+  }
+
+  # POST /admin/ai/test-model: a 16-token Converse call (authorized as InvokeModel).
+  statement {
+    sid       = "BedrockTestAllowlistedModels"
+    effect    = "Allow"
+    actions   = ["bedrock:InvokeModel"]
+    resources = concat(local.bedrock_profile_arns, local.bedrock_model_arns)
+  }
+
   statement {
     sid       = "EnqueueFilings"
     effect    = "Allow"
@@ -150,6 +197,18 @@ data "aws_iam_policy_document" "api" {
       effect    = "Allow"
       actions   = ["states:StartExecution"]
       resources = [var.analyst_state_machine_arn]
+    }
+  }
+
+  # POST /admin/ai/dry-run: asynchronous invoke of the agent's live alias only.
+  dynamic "statement" {
+    for_each = var.enable_admin_dry_runs ? [1] : []
+
+    content {
+      sid       = "InvokeAgentForDryRuns"
+      effect    = "Allow"
+      actions   = ["lambda:InvokeFunction"]
+      resources = [var.agent_alias_arn]
     }
   }
 }

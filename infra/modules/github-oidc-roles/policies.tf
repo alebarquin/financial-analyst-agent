@@ -88,6 +88,7 @@ data "aws_iam_policy_document" "ci_read" {
       "codedeploy:List*",
       "cognito-idp:DescribeUserPool",
       "cognito-idp:DescribeUserPoolClient",
+      "cognito-idp:GetGroup",
       "cognito-idp:GetUserPoolMfaConfig",
       "cognito-idp:ListTagsForResource",
       "cognito-idp:ListUserPoolClients",
@@ -254,15 +255,6 @@ data "aws_iam_policy_document" "ci_deploy_services" {
     resources = ["${local.state_bucket_arn}/${var.state_key_prefix}*"]
   }
 
-  # CreateUserPool has no resource-level permissions (the id does not exist yet).
-  # Every later call on the pool is covered by CognitoUserPools above.
-  statement {
-    sid       = "CognitoCreateUserPool"
-    effect    = "Allow"
-    actions   = ["cognito-idp:CreateUserPool"]
-    resources = ["*"]
-  }
-
   # CD: scripts/deploy_lambdas.py creates and monitors CodeDeploy deployments.
   # Project application / deployment group ARNs are already covered by
   # codedeploy:* in project_resources; listed explicitly for reviewability.
@@ -287,36 +279,24 @@ data "aws_iam_policy_document" "ci_deploy_services" {
     resources = ["arn:aws:codedeploy:${local.r}:${local.a}:deploymentconfig:CodeDeployDefault.*"]
   }
 
-  # StopDeployment supports no resource-level permissions (Service Authorization
-  # Reference: no resource types) and is part of the CreateDeployment
-  # authorization, so it needs "*". Account-wide; documented in the README.
+  # Actions without resource-level permissions (Service Authorization Reference),
+  # so they can only be "*". ONE statement on purpose: this policy is close to
+  # the 6,144-character managed-policy limit. Per action:
+  # * cognito-idp:CreateUserPool: the pool id does not exist yet; every later
+  #   call on the pool is covered by CognitoUserPools in project_resources.
+  # * codedeploy:StopDeployment: part of the CreateDeployment authorization.
+  # * ecr:GetAuthorizationToken: `docker login` in CD. The token alone grants
+  #   nothing: pushes are still authorized per project repository.
+  # * logs:*LogDelivery / PutResourcePolicy: Phase 4 vended log delivery of the
+  #   state machine (the log group stays project-scoped; logs:Describe* is in ci-read).
+  # Account-wide; documented in the README.
   statement {
-    sid       = "CodeDeployStopDeployment"
-    effect    = "Allow"
-    actions   = ["codedeploy:StopDeployment"]
-    resources = ["*"]
-  }
-
-  # CD: `docker login` to ECR. GetAuthorizationToken supports no resource-level
-  # permissions (Service Authorization Reference: no resource types), so it can
-  # only be "*". The token alone grants nothing: pushes are still authorized
-  # per repository (ecr:* on project repositories in project_resources).
-  statement {
-    sid       = "EcrAuthorizationToken"
-    effect    = "Allow"
-    actions   = ["ecr:GetAuthorizationToken"]
-    resources = ["*"]
-  }
-
-  # Phase 4: creating / updating a state machine with CloudWatch Logs logging
-  # sets up a vended log delivery. These actions support no resource-level
-  # permissions (Service Authorization Reference), so they can only be "*";
-  # the log group itself stays project-scoped. logs:Describe* comes from ci-read.
-  # (This policy is close to the 6,144-character managed-policy limit.)
-  statement {
-    sid    = "SfnLogDelivery"
+    sid    = "NoResourceLevel"
     effect = "Allow"
     actions = [
+      "cognito-idp:CreateUserPool",
+      "codedeploy:StopDeployment",
+      "ecr:GetAuthorizationToken",
       "logs:CreateLogDelivery",
       "logs:DeleteLogDelivery",
       "logs:GetLogDelivery",
@@ -325,6 +305,15 @@ data "aws_iam_policy_document" "ci_deploy_services" {
       "logs:UpdateLogDelivery",
     ]
     resources = ["*"]
+  }
+
+  # The AWS provider validates the definition (ValidateStateMachineDefinition)
+  # whenever it creates or updates an aws_sfn_state_machine.
+  statement {
+    sid       = "SfnValidate"
+    effect    = "Allow"
+    actions   = ["states:ValidateStateMachineDefinition"]
+    resources = ["arn:aws:states:${local.r}:${local.a}:stateMachine:*"]
   }
 
   statement {

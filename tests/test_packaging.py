@@ -1,12 +1,16 @@
 """Guards for the Lambda packages.
 
 * Zip Lambdas (everything but ``agent/``): source only, stdlib + boto3 from the
-  runtime. Terraform excludes ``financial_analyst/agent/`` from that zip.
+  runtime. Terraform excludes ``financial_analyst/agent/`` from that zip except
+  the shared standard-library modules (allowlist, graph spec, runtime config).
 * Agent (container image): may also use the libraries of requirements-agent.txt,
-  and nothing outside ``agent/`` may import it.
+  and nothing outside ``agent/`` may import it except those shared modules.
 """
 
 import ast
+import os
+import re
+import subprocess
 import sys
 from decimal import Decimal
 from pathlib import Path
@@ -27,7 +31,13 @@ AGENT_THIRD_PARTY = ALLOWED_THIRD_PARTY | {
     "pydantic",
     "bs4",
 }
-ZIP_MODULES = sorted(p for p in PACKAGE.rglob("*.py") if AGENT not in p.parents)
+# Shipped in BOTH packages (keep in sync with shared_agent_modules in ingestion.tf).
+SHARED_AGENT_MODULES = ("__init__", "catalog", "graph_spec", "runtime_config")
+SHARED_IMPORTS = {f"financial_analyst.agent.{m}" for m in SHARED_AGENT_MODULES[1:]} | {
+    "financial_analyst.agent"
+}
+SHARED_PATHS = [AGENT / f"{m}.py" for m in SHARED_AGENT_MODULES]
+ZIP_MODULES = sorted([p for p in PACKAGE.rglob("*.py") if AGENT not in p.parents] + SHARED_PATHS)
 AGENT_MODULES = sorted(AGENT.rglob("*.py"))
 
 
@@ -60,7 +70,11 @@ def test_lambda_code_uses_only_stdlib_and_boto3(path):
     }
     assert not unexpected, f"{path.name} imports {unexpected}"
     agent_imports = {n for n in _full_imports(path) if n.startswith("financial_analyst.agent")}
-    assert not agent_imports, f"{path.name} must not import the agent package"
+    assert agent_imports <= SHARED_IMPORTS, f"{path.name} imports agent-only modules"
+    if path in SHARED_PATHS:
+        # Shared modules may only use relative-free imports of each other.
+        modules = {n for n in _full_imports(path) if n.startswith("financial_analyst.")}
+        assert modules <= SHARED_IMPORTS | {"financial_analyst.agent"}, path.name
 
 
 @pytest.mark.parametrize("path", AGENT_MODULES, ids=lambda p: p.name)
@@ -104,9 +118,36 @@ def test_dockerignore_excludes_sensitive_and_unused_paths():
     assert {".git", ".venv", "web/", "infra/", "tests/", "*.tfvars", "*.hcl"} <= entries
 
 
-def test_terraform_zip_excludes_agent_package():
+def test_terraform_zip_excludes_agent_package_except_shared_modules():
     ingestion = (ROOT / "infra" / "envs" / "dev" / "ingestion.tf").read_text()
     assert '!startswith(f, "financial_analyst/agent/")' in ingestion
+    listed = set(re.findall(r'"(financial_analyst/agent/[a-z_]+\.py)"', ingestion))
+    assert listed == {f"financial_analyst/agent/{m}.py" for m in SHARED_AGENT_MODULES}
+
+
+def test_shared_modules_import_without_third_party_libraries():
+    """Run in a clean interpreter with langgraph / pydantic imports blocked."""
+    code = (
+        "import sys\n"
+        "class Block:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name.split('.')[0] in {'langgraph', 'langchain_core', 'langchain_aws',"
+        " 'pydantic', 'bs4', 'lxml'}:\n"
+        "            raise ImportError(name)\n"
+        "sys.meta_path.insert(0, Block())\n"
+        "import financial_analyst.api.handler\n"
+        "from financial_analyst.agent import catalog, graph_spec, runtime_config\n"
+        "assert graph_spec.graph_structure()['nodes']\n"
+    )
+    result = subprocess.run(  # noqa: S603 - fixed interpreter and code
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 def test_settings_from_env():

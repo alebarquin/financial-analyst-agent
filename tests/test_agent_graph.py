@@ -9,7 +9,7 @@ import pytest
 from botocore.exceptions import ClientError
 from langchain_core.messages import ToolMessage
 
-from financial_analyst.agent import email_report, graph, handler
+from financial_analyst.agent import catalog, email_report, graph, handler
 from financial_analyst.agent.graph import AgentDeps, RunTracker, parse_analysis_json
 from financial_analyst.agent.guardrails import Limits
 from financial_analyst.agent.repository import AGENT_RUNS_PK, AgentRepository, analysis_sk
@@ -70,10 +70,18 @@ def _seed(aws) -> Store:
     return store
 
 
+HAIKU_5_5 = "us.anthropic.claude-haiku-5-5"
+NOVA_MICRO = "us.amazon.nova-micro-v1:0"
+REVIEW_KEEP = '{"decisions": [{"title": "Net income declined", "keep": true, "reason": "ok"}]}'
+
+
 def _settings(**overrides) -> AgentSettings:
+    # Claude Haiku 5.5 here exercises adaptive thinking + effort; the Nova Micro
+    # default is covered by the tests below and in test_admin_runtime.py.
     base = {
         "table_name": TABLE,
         "bucket_name": BUCKET,
+        "model_id": HAIKU_5_5,
         "limits": Limits(per_day=20, per_company_per_day=3),
     }
     return AgentSettings(**{**base, **overrides})
@@ -109,6 +117,8 @@ def _happy_script() -> list:
             input_tokens=6_000,
             output_tokens=400,
         ),
+        # red_flag_check: LLM skeptic review of the verified model flag.
+        ai(REVIEW_KEEP, input_tokens=500, output_tokens=30),
     ]
 
 
@@ -166,9 +176,9 @@ def test_full_run_tools_structured_output_and_persistence(store, aws, capsys):
     assert "Draft: revenue grew" in model.structured_calls[0][1].content
 
     # Tokens and cost come from every response's usage_metadata.
-    assert tracker.llm_calls == 4
-    assert tracker.input_tokens == 1_200 + 3_000 + 6_000 + 3_000
-    assert tracker.output_tokens == 40 + 60 + 400 + 600
+    assert tracker.llm_calls == 5
+    assert tracker.input_tokens == 1_200 + 3_000 + 6_000 + 3_000 + 500
+    assert tracker.output_tokens == 40 + 60 + 400 + 600 + 30
     assert [c.name for c in tracker.tool_calls] == [
         "get_metrics",
         "get_filing_section",
@@ -176,8 +186,8 @@ def test_full_run_tools_structured_output_and_persistence(store, aws, capsys):
     ]
 
     record = final["record"]
-    expected_cost = estimate_cost_usd("us.anthropic.claude-haiku-5-5", 13_200, 1_100)
-    assert expected_cost == pytest.approx((13_200 * 0.11 + 1_100 * 0.55) / 1_000_000)
+    expected_cost = estimate_cost_usd(HAIKU_5_5, 13_700, 1_130)
+    assert expected_cost == pytest.approx((13_700 * 0.11 + 1_130 * 0.55) / 1_000_000, abs=1e-6)
     assert record["estimated_cost_usd"] == expected_cost
     assert record["model_id"] == "us.anthropic.claude-haiku-5-5" and record["effort"] == "low"
     assert record["filing_url"] == FILING_URL
@@ -201,7 +211,7 @@ def test_full_run_tools_structured_output_and_persistence(store, aws, capsys):
         Key={"PK": company_pk(AAPL_CIK), "SK": analysis_sk("2024-11-01", AAPL_ACCESSION)}
     )["Item"]
     assert item["status"] == "SUCCEEDED" and item["s3_key"] == key
-    assert item["red_flag_count"] == 1 and item["input_tokens"] == 13_200
+    assert item["red_flag_count"] == 1 and item["input_tokens"] == 13_700
     assert item["effort"] == "low" and item["model_id"] == "us.anthropic.claude-haiku-5-5"
     assert AgentRepository(store).latest_analysis(AAPL_CIK)["accession"] == AAPL_ACCESSION
 
@@ -212,11 +222,28 @@ def test_full_run_tools_structured_output_and_persistence(store, aws, capsys):
     assert run["status"] == "SUCCEEDED" and int(run["expires_at"]) > int(NOW.timestamp())
     assert run["effort"] == "low" and run["form"] == "10-K"
 
+    # Per-node trace (record, S3 and run log).
+    trace = {t["node"]: t for t in record["trace"]}
+    assert list(trace) == list(graph.NODES)
+    assert all(t["status"] == "ok" for t in trace.values())
+    assert trace["llm_analysis"]["tool_calls"] == [
+        "get_metrics",
+        "get_filing_section",
+        "get_period_comparison",
+    ]
+    assert trace["llm_analysis"]["input_tokens"] == 10_200
+    assert trace["llm_analysis"]["model_id"] == HAIKU_5_5
+    assert trace["llm_analysis"]["effort"] == "low"
+    assert trace["red_flag_check"]["input_tokens"] == 500
+    assert trace["compute_metrics"]["model_id"] is None
+    assert sum(t["estimated_cost_usd"] for t in trace.values()) == pytest.approx(expected_cost)
+    assert stored["trace"] == record["trace"]
+    assert [t["node"] for t in run["trace"]] == list(graph.NODES)
     # CloudWatch EMF metrics.
     emf = _emf_lines(capsys.readouterr().out)
     assert len(emf) == 1
     assert emf[0]["_aws"]["CloudWatchMetrics"][0]["Namespace"] == "FinancialAnalystAgent/AI"
-    assert emf[0]["InputTokens"] == 13_200 and emf[0]["AnalysisSuccess"] == 1
+    assert emf[0]["InputTokens"] == 13_700 and emf[0]["AnalysisSuccess"] == 1
 
 
 def test_tool_iterations_are_capped(store):
@@ -253,15 +280,18 @@ def test_model_that_ignores_the_stop_still_terminates(store):
 
 def test_total_token_budget_stops_the_run(store):
     model = FakeChatModel(
-        [ai(tool_calls=[call("get_metrics", "t1")], input_tokens=5_000, output_tokens=200)]
+        [ai(tool_calls=[call("get_metrics", "t1")], input_tokens=8_000, output_tokens=200)]
     )
-    deps = _deps(store, model, max_total_tokens=5_000, structured_output_reserve_tokens=1_000)
+    deps = _deps(store, model, max_total_tokens=8_000, structured_output_reserve_tokens=1_000)
     tracker = RunTracker(model_id=deps.settings.model_id)
     with pytest.raises(graph.TokenBudgetExceededError):
         graph.run_analysis(
             deps, tracker, ticker="AAPL", accession=None, force=False, run_id="r", started_at="x"
         )
-    assert tracker.budget_exceeded and tracker.input_tokens == 5_000
+    assert tracker.budget_exceeded and tracker.input_tokens == 8_000
+    statuses = {t["node"]: t["status"] for t in tracker.trace_view()}
+    assert statuses["compute_metrics"] == "ok" and statuses["llm_analysis"] == "error"
+    assert "structured_output" not in statuses
 
 
 def test_structured_output_fallback_parses_fenced_json(store):
@@ -365,7 +395,7 @@ def test_check_guardrails_then_run_analysis(runtime, aws):
     result = handler.handler({"action": "run_analysis", **check, "guardrails_reserved": True})
     assert result["status"] == "SUCCEEDED" and result["run_id"] == "sfn-1"
     assert result["s3_key"].startswith(f"analyses/cik={AAPL_CIK}/")
-    assert result["red_flag_count"] == 1 and result["input_tokens"] == 13_200
+    assert result["red_flag_count"] == 1 and result["input_tokens"] == 13_700
 
     again = handler.handler({"action": "check_guardrails", "ticker": "AAPL", "run_id": "sfn-2"})
     assert not again["proceed"] and again["reason"] == "already_analyzed"
@@ -518,14 +548,23 @@ def test_email_html_escapes_model_text():
     assert "1 high-severity" in email_report.subject(record)
 
 
-def test_default_model_is_claude_haiku_5_5_with_adaptive_thinking():
+def test_default_model_is_amazon_nova_micro_without_thinking():
     settings = AgentSettings.from_env({"TABLE_NAME": "t", "BUCKET_NAME": "b"})
-    assert settings.model_id == "us.anthropic.claude-haiku-5-5"
+    assert settings.model_id == NOVA_MICRO
+    assert not settings.adaptive_thinking and settings.problems() == []
+    assert settings.max_output_tokens == 2048 and settings.max_total_tokens == 40_000
+    assert settings.max_tool_iterations == 4
+    assert graph.llm_kwargs(settings) == {"max_tokens": 2048, "temperature": 0.1}
+
+
+def test_claude_haiku_5_5_runs_with_adaptive_thinking():
+    settings = AgentSettings.from_env(
+        {"TABLE_NAME": "t", "BUCKET_NAME": "b", "BEDROCK_MODEL_ID": HAIKU_5_5}
+    )
     assert settings.effort == "low" and settings.adaptive_thinking
-    assert settings.max_output_tokens == 4096
     kwargs = graph.llm_kwargs(settings)
     assert kwargs == {
-        "max_tokens": 4096,
+        "max_tokens": 2048,
         "additional_model_request_fields": {
             "thinking": {"type": "adaptive"},
             "output_config": {"effort": "low"},
@@ -537,7 +576,12 @@ def test_default_model_is_claude_haiku_5_5_with_adaptive_thinking():
 @pytest.mark.parametrize("effort", ["low", "medium", "high"])
 def test_effort_env_is_passed_to_the_model(effort):
     settings = AgentSettings.from_env(
-        {"TABLE_NAME": "t", "BUCKET_NAME": "b", "ANALYST_EFFORT": effort.upper()}
+        {
+            "TABLE_NAME": "t",
+            "BUCKET_NAME": "b",
+            "BEDROCK_MODEL_ID": HAIKU_5_5,
+            "ANALYST_EFFORT": effort.upper(),
+        }
     )
     assert settings.problems() == []
     fields = graph.llm_kwargs(settings)["additional_model_request_fields"]
@@ -552,9 +596,10 @@ def test_invalid_effort_env_is_a_healthcheck_problem():
 
 
 def test_non_claude_5_models_keep_temperature_and_no_thinking():
-    settings = AgentSettings(model_id="amazon.nova-lite-v1:0")
-    assert not settings.adaptive_thinking
-    assert graph.llm_kwargs(settings) == {"max_tokens": 4096, "temperature": 0.1}
+    for model_id in ("us.amazon.nova-lite-v1:0", "us.anthropic.claude-haiku-4-5-20251001-v1:0"):
+        settings = AgentSettings(model_id=model_id)
+        assert not settings.adaptive_thinking
+        assert graph.llm_kwargs(settings) == {"max_tokens": 2048, "temperature": 0.1}
 
 
 @pytest.mark.parametrize(
@@ -581,33 +626,37 @@ def test_build_llm_passes_thinking_fields_without_temperature(monkeypatch):
             captured.update(kwargs)
 
     monkeypatch.setattr(langchain_aws, "ChatBedrockConverse", FakeConverse)
-    graph.build_llm(AgentSettings(effort="medium"))
-    assert captured["model_id"] == "us.anthropic.claude-haiku-5-5"
+    graph.build_llm(AgentSettings(model_id=HAIKU_5_5, effort="medium"))
+    assert captured["model_id"] == HAIKU_5_5
     assert captured["additional_model_request_fields"]["output_config"] == {"effort": "medium"}
-    assert "temperature" not in captured and captured["max_tokens"] == 4096
+    assert "temperature" not in captured and captured["max_tokens"] == 2048
 
 
 def test_per_run_overrides_are_validated():
-    settings = AgentSettings(
-        allowed_model_ids=("us.anthropic.claude-haiku-5-5", "amazon.nova-lite-v1:0")
-    )
+    settings = AgentSettings(allowed_model_ids=(HAIKU_5_5, "us.amazon.nova-lite-v1:0"))
     assert settings.for_run() is settings
     assert settings.for_run(effort="HIGH").effort == "high"
-    assert settings.for_run(model_id="amazon.nova-lite-v1:0").model_id == "amazon.nova-lite-v1:0"
+    nova = settings.for_run(model_id="us.amazon.nova-lite-v1:0")
+    assert nova.model_id == "us.amazon.nova-lite-v1:0"
     with pytest.raises(ValueError, match="effort"):
         settings.for_run(effort="extreme")
-    with pytest.raises(ValueError, match="allowed"):
-        settings.for_run(model_id="us.amazon.nova-2-lite-v1:0")
+    for rejected in ("us.amazon.nova-2-lite-v1:0", "us.anthropic.claude-sonnet-5-5"):
+        with pytest.raises(ValueError, match="allowed"):  # not allowlisted / narrowed out
+            settings.for_run(model_id=rejected)
+    # Defaults to the full allowlist (catalog.py).
+    assert AgentSettings().for_run(model_id="us.anthropic.claude-sonnet-5-5").adaptive_thinking
 
 
 def test_allowed_model_ids_from_env():
     settings = AgentSettings.from_env(
         {
-            "BEDROCK_MODEL_ID": "us.anthropic.claude-haiku-5-5",
-            "ALLOWED_MODEL_IDS": " amazon.nova-lite-v1:0, ,",
+            "BEDROCK_MODEL_ID": HAIKU_5_5,
+            "ALLOWED_MODEL_IDS": " us.amazon.nova-lite-v1:0, ,not.allowlisted-v1:0",
         }
     )
-    assert settings.allowed_model_ids == ("us.anthropic.claude-haiku-5-5", "amazon.nova-lite-v1:0")
+    # ALLOWED_MODEL_IDS can only narrow the allowlist, never extend it.
+    assert settings.allowed_model_ids == ("us.amazon.nova-lite-v1:0",)
+    assert AgentSettings.from_env({}).allowed_model_ids == catalog.MODEL_IDS
 
 
 def test_run_analysis_effort_override_is_recorded(runtime, aws):
@@ -616,7 +665,7 @@ def test_run_analysis_effort_override_is_recorded(runtime, aws):
     )
     assert check["proceed"] and check["effort"] == "medium" and check["skip"] is False
     result = handler.handler({"action": "run_analysis", **check, "guardrails_reserved": True})
-    assert result["effort"] == "medium" and result["model_id"] == "us.anthropic.claude-haiku-5-5"
+    assert result["effort"] == "medium" and result["model_id"] == HAIKU_5_5
     item = aws["table"].get_item(
         Key={"PK": company_pk(AAPL_CIK), "SK": analysis_sk("2024-11-01", AAPL_ACCESSION)}
     )["Item"]
@@ -704,13 +753,13 @@ def test_settings_from_env():
         {
             "TABLE_NAME": "t",
             "BUCKET_NAME": "b",
-            "BEDROCK_MODEL_ID": "us.amazon.nova-2-lite-v1:0",
+            "BEDROCK_MODEL_ID": "us.amazon.nova-pro-v1:0",
             "MAX_TOOL_ITERATIONS": "99",
             "ENABLE_EMAIL_REPORTS": "true",
             "REPORT_EMAIL": EMAIL,
         }
     )
-    assert settings.model_id == "us.amazon.nova-2-lite-v1:0"
+    assert settings.model_id == "us.amazon.nova-pro-v1:0"
     assert settings.max_tool_iterations == 4  # out of range -> default
     assert settings.enable_email_reports and settings.problems() == []
     assert EMAIL not in repr(settings)

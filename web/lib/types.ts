@@ -235,7 +235,22 @@ export interface TriggerAnalysisResponse {
   force: boolean;
 }
 
-export type AgentRunStatus = "SUCCEEDED" | "FAILED" | "SKIPPED";
+export type AgentRunStatus = "SUCCEEDED" | "FAILED" | "SKIPPED" | "DRY_RUN" | "DRY_RUN_FAILED";
+
+/** service.trace_view: one LangGraph node execution ("ok" | "skipped" | "error"). */
+export interface TraceEntry {
+  node: string;
+  status: "ok" | "skipped" | "error" | "running" | string;
+  duration_ms: number | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  estimated_cost_usd: number | null;
+  model_id: string | null;
+  effort: AnalystEffort | null;
+  tool_calls: string[];
+  /** Redacted human-readable detail (e.g. why the node was skipped). */
+  detail: string | null;
+}
 
 /** service.run_view: one AI agent run (90-day history). */
 export interface AgentRun {
@@ -255,6 +270,11 @@ export interface AgentRun {
   error: string | null;
   /** Guardrail reason of SKIPPED runs, e.g. "already_analyzed". */
   reason: string | null;
+  llm_calls?: number | null;
+  /** Runtime AI config version the run used (0 = built-in default). */
+  config_version?: number | null;
+  /** Per-node LangGraph execution trace. */
+  trace?: TraceEntry[];
 }
 
 /** GET /agent/runs: up to 20, newest first. */
@@ -387,4 +407,265 @@ export interface DeploymentsResponse {
 /** Error body for every non-2xx response. */
 export interface ApiErrorBody {
   error: string;
+  /** Field-level validation messages (PUT /admin/ai/config). */
+  details?: string[];
+}
+
+/* ------------------------------------------------------------------------ */
+/* Admin panel (/admin/ai/*, Cognito "admin" group): api/admin.py            */
+/* ------------------------------------------------------------------------ */
+
+/** catalog.ModelInfo.as_dict: one of the six allowlisted Bedrock models. */
+export interface CatalogModel {
+  model_id: string;
+  name: string;
+  provider: "amazon" | "anthropic";
+  input_per_million_usd: number;
+  output_per_million_usd: number;
+  /** Claude 5.x: adaptive thinking with low / medium / high effort. */
+  supports_effort: boolean;
+  /** Anthropic models need the one-time Bedrock use-case form per account. */
+  requires_use_case_form: boolean;
+  /** Noticeably pricier than the default: the UI shows a budget warning. */
+  budget_warning: boolean;
+  foundation_model_id: string;
+  /** Cost of a typical analysis (catalog.TYPICAL_RUN_*_TOKENS). */
+  typical_run_cost_usd: number;
+}
+
+/** catalog.catalog_view */
+export interface ModelCatalog {
+  default_model_id: string;
+  efforts: AnalystEffort[];
+  typical_run_tokens: { input: number; output: number };
+  models: CatalogModel[];
+}
+
+/** runtime_config.NodeConfigOverride (null = inherit the default). */
+export interface NodeOverride {
+  model_id: string | null;
+  effort: AnalystEffort | null;
+  system_prompt: string | null;
+}
+
+/** The editable part of the runtime config (runtime_config.editable_dict). */
+export interface EditableAIConfig {
+  default_model_id: string;
+  default_effort: AnalystEffort;
+  max_output_tokens: number;
+  max_total_tokens: number;
+  max_tool_iterations: number;
+  /** Optional nodes only (read_filing_text, red_flag_check). */
+  enabled_nodes: Record<string, boolean>;
+  /** LLM nodes only; empty overrides are omitted. */
+  node_overrides: Record<string, NodeOverride>;
+}
+
+/** runtime_config.RuntimeAIConfig.as_dict (version 0 = built-in default). */
+export interface RuntimeAIConfig extends EditableAIConfig {
+  version: number;
+  updated_at: string | null;
+  updated_by: string | null;
+  note: string | null;
+}
+
+export type CapName = "max_output_tokens" | "max_total_tokens" | "max_tool_iterations";
+
+export type ConfigBounds = Record<CapName, { min: number; max: number }>;
+
+export interface AdminLimits {
+  prompt_max_chars: number;
+  note_max_chars: number;
+  max_analyses_per_day: number;
+  max_analyses_per_company_per_day: number;
+}
+
+/** RuntimeConfigStore.list_versions: newest first (up to 15). */
+export interface ConfigVersion {
+  version: number;
+  updated_at: string | null;
+  updated_by: string | null;
+  note: string | null;
+  action: "save" | "rollback" | string;
+  config: RuntimeAIConfig;
+}
+
+export interface ConfigChange {
+  /** Flattened field, e.g. "node_overrides.llm_analysis.system_prompt". */
+  field: string;
+  old: string | number | boolean | null;
+  new: string | number | boolean | null;
+}
+
+/** runtime_config.audit_view: newest first (up to 15). Long prompts are previews. */
+export interface AuditEntry {
+  version: number | null;
+  actor: string | null;
+  changed_at: string | null;
+  action: "save" | "rollback" | string | null;
+  summary: string | null;
+  note: string | null;
+  rollback_of: number | null;
+  changes: ConfigChange[];
+}
+
+/** admin.ai_spend: measured from the stored token counts of every billable run. */
+export interface AiSpend {
+  month: string;
+  month_to_date_usd: number;
+  budget_limit_usd: number;
+  recent_runs_cost_usd: number;
+  recent_run_count: number;
+  run_count_mtd: number;
+  truncated: boolean;
+  source: "agent_runs";
+}
+
+/** admin.admin_run_view */
+export interface AdminRun extends AgentRun {
+  dry_run: boolean;
+  dry_run_id: string | null;
+  trace: TraceEntry[];
+}
+
+export type GraphNodeKind = "data" | "deterministic" | "llm" | "persistence";
+
+/** graph_spec.node_view */
+export interface GraphNode {
+  id: string;
+  label: string;
+  kind: GraphNodeKind | string;
+  optional: boolean;
+  editable_prompt: boolean;
+  default_prompt: string;
+  description: string;
+}
+
+export interface GraphEdge {
+  source: string;
+  target: string;
+  conditional: boolean;
+  /** Route key of a conditional edge (e.g. "skip_text", "dry_run"). */
+  label: string | null;
+}
+
+/** graph_spec.graph_structure */
+export interface GraphStructure {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  start: string;
+  end: string;
+  tool_loop: { node: string; tools: string[]; label: string };
+  core_nodes: string[];
+  optional_nodes: string[];
+  llm_nodes: string[];
+  mermaid: string;
+}
+
+/** GET /admin/ai/config */
+export interface AdminConfigResponse {
+  config: RuntimeAIConfig;
+  /** "dynamodb" (saved), "builtin" (never saved) or "fallback" (stored item invalid). */
+  source: "dynamodb" | "builtin" | "fallback";
+  builtin_default: RuntimeAIConfig;
+  catalog: ModelCatalog;
+  bounds: ConfigBounds;
+  limits: AdminLimits;
+  versions: ConfigVersion[];
+  audit: AuditEntry[];
+  spend: AiSpend;
+  recent_runs: AdminRun[];
+  graph: GraphStructure;
+  dry_run_available: boolean;
+}
+
+/** PUT /admin/ai/config */
+export interface SaveConfigRequest {
+  config: EditableAIConfig;
+  /** The version the draft was based on (409 if it changed meanwhile). */
+  expected_version?: number;
+  note?: string | null;
+}
+
+/** PUT /admin/ai/config and POST /admin/ai/config/rollback */
+export interface SaveConfigResponse {
+  config: RuntimeAIConfig;
+  version: number;
+  audit: AuditEntry;
+}
+
+export interface RollbackRequest {
+  version: number;
+}
+
+/** POST /admin/ai/test-model */
+export interface TestModelRequest {
+  model_id: string;
+  effort?: AnalystEffort | null;
+}
+
+export type ModelAccessStatus = "accessible" | "access_not_enabled" | "not_available_for_account" | "error";
+
+export interface TestModelResponse {
+  model_id: string;
+  effort: AnalystEffort | null;
+  requires_use_case_form: boolean;
+  ok: boolean;
+  status: ModelAccessStatus;
+  message?: string;
+  latency_ms?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  estimated_cost_usd?: number;
+  reply?: string;
+}
+
+/** POST /admin/ai/dry-run (202) */
+export interface DryRunRequest {
+  ticker: string;
+  /** The draft to try; omitted = the active config. */
+  config?: EditableAIConfig;
+}
+
+export interface DryRunStartResponse {
+  dry_run_id: string;
+  status: "RUNNING";
+  ticker: string;
+}
+
+/** handler._dry_run_result */
+export interface DryRunResult {
+  ticker: string | null;
+  company_name: string | null;
+  accession: string | null;
+  form: string | null;
+  filing_date: string | null;
+  filing_url: string | null;
+  analysis: AnalystMemo | null;
+  evidence_checks: unknown[];
+  unverified_numbers: unknown[];
+}
+
+/** GET /admin/ai/dry-run/{dry_run_id} */
+export interface DryRunView {
+  dry_run_id: string;
+  status: "RUNNING" | "COMPLETED" | "FAILED" | string;
+  ticker: string | null;
+  actor: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  result: DryRunResult | null;
+  trace: TraceEntry[];
+  tokens: { input: number; output: number; total: number };
+  estimated_cost_usd: number | null;
+  model_id: string | null;
+  effort: AnalystEffort | null;
+  llm_calls: number | null;
+  reason: string | null;
+  error: string | null;
+}
+
+/** GET /admin/ai/runs/{run_id} */
+export interface AdminRunResponse {
+  run: AdminRun;
 }

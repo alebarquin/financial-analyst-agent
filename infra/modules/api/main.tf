@@ -3,7 +3,9 @@
 #
 # Reads are public (the data is public SEC filings); watchlist changes
 # (POST /companies, DELETE /companies/{ticker}) and on-demand analyses
-# (POST /companies/{ticker}/analyze) require a Cognito JWT.
+# (POST /companies/{ticker}/analyze) require a Cognito JWT. The admin panel
+# routes (/admin/ai/*) require the JWT AND membership of the Cognito "admin"
+# group (checked by the Lambda: 403 otherwise, see api/admin.py).
 ###############################################################################
 locals {
   function_name = "${var.project_name}-api"
@@ -22,6 +24,15 @@ locals {
     "GET /companies/{ticker}/analyses" = false
     "GET /agent/runs"                  = false
     "POST /companies/{ticker}/analyze" = true
+    # Admin panel: runtime AI config, model tests, dry runs, run traces
+    # (verbatim the /admin/ai/* routes of src/financial_analyst/api/handler.py).
+    "GET /admin/ai/config"               = true
+    "PUT /admin/ai/config"               = true
+    "POST /admin/ai/config/rollback"     = true
+    "POST /admin/ai/test-model"          = true
+    "POST /admin/ai/dry-run"             = true
+    "GET /admin/ai/dry-run/{dry_run_id}" = true
+    "GET /admin/ai/runs/{run_id}"        = true
   }
 }
 
@@ -79,6 +90,14 @@ resource "aws_cognito_user_pool_client" "web" {
   enable_token_revocation       = true
 }
 
+# Members get the "admin" entry in the ID token's cognito:groups claim, which
+# every /admin/ai/* route requires (add users with admin-add-user-to-group).
+resource "aws_cognito_user_group" "admin" {
+  name         = "admin"
+  user_pool_id = aws_cognito_user_pool.this.id
+  description  = "Admin panel (/admin): runtime AI config, model tests and dry runs."
+}
+
 ###############################################################################
 # HTTP API
 ###############################################################################
@@ -90,7 +109,7 @@ resource "aws_apigatewayv2_api" "this" {
   # Tokens travel in the Authorization header (no cookies): no credentials mode.
   cors_configuration {
     allow_origins = var.cors_allowed_origins
-    allow_methods = ["GET", "POST", "DELETE", "OPTIONS"]
+    allow_methods = ["GET", "POST", "PUT", "DELETE", "OPTIONS"]
     allow_headers = ["authorization", "content-type"]
     max_age       = 3600
   }
@@ -192,6 +211,17 @@ resource "aws_lambda_function" "api" {
       CODEDEPLOY_APP_NAME = var.codedeploy_app_name
       # Phase 4: POST /companies/{ticker}/analyze starts this state machine.
       ANALYST_STATE_MACHINE_ARN = var.analyst_state_machine_arn
+      # Admin panel (/admin/ai/*): dry runs invoke the agent's live alias
+      # asynchronously; the rest is the agent's version-0 config and the caps
+      # shown next to the model picker. Never returned to clients.
+      AGENT_FUNCTION_ARN               = var.enable_admin_dry_runs ? var.agent_alias_arn : ""
+      AGENT_DEFAULT_MODEL_ID           = var.agent_default_model_id
+      AGENT_DEFAULT_EFFORT             = var.agent_default_effort
+      AGENT_TIMEOUT_SECONDS            = tostring(var.agent_timeout_seconds)
+      BEDROCK_REGION                   = data.aws_region.current.region
+      BUDGET_LIMIT_USD                 = tostring(var.budget_limit_usd)
+      MAX_ANALYSES_PER_DAY             = tostring(var.max_analyses_per_day)
+      MAX_ANALYSES_PER_COMPANY_PER_DAY = tostring(var.max_analyses_per_company_per_day)
     }
   }
 

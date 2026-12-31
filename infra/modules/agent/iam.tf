@@ -2,21 +2,18 @@
 # Least-privilege roles (every one capped by the workload permissions boundary).
 ###############################################################################
 locals {
-  # Bedrock: a cross-region inference profile ("us.", "global.", ...) routes to
-  # the underlying foundation model in several regions, so both the profile and
-  # the foundation model (any region; "*" also matches the empty region of
-  # global profiles) must be allowed. A bare model id needs only the latter.
-  profile_prefix_re = "^(us|us-gov|eu|apac|jp|au|ca|global)\\."
-
+  # Bedrock: every allowlisted id is a regional "us." cross-region inference
+  # profile, which routes to the underlying foundation model in several US
+  # regions, so both the profile and the foundation model (any region) must be
+  # allowed. Exactly 6 + 6 ARNs: no model or profile wildcards.
   bedrock_profile_arns = [
-    for m in local.allowed_models :
+    for m in local.bedrock_allowed_models :
     "arn:aws:bedrock:*:${var.account_id}:inference-profile/${m}"
-    if can(regex(local.profile_prefix_re, m))
   ]
-  bedrock_model_arns = distinct([
-    for m in local.allowed_models :
-    "arn:aws:bedrock:*::foundation-model/${replace(m, "/${local.profile_prefix_re}/", "")}"
-  ])
+  bedrock_model_arns = [
+    for m in local.bedrock_allowed_models :
+    "arn:aws:bedrock:*::foundation-model/${trimprefix(m, "us.")}"
+  ]
 
   alias_arn = aws_lambda_alias.live.arn
 }
@@ -58,8 +55,10 @@ data "aws_iam_policy_document" "agent" {
   }
 
   # Writes only to the partitions the agent owns: analysis items (COMPANY#),
-  # the run log (AGENT_RUNS) and the guardrail counters (GUARDRAIL#DAILY#...,
-  # updated in one TransactWriteItems, which is authorized per item).
+  # the run log (AGENT_RUNS), the guardrail counters (GUARDRAIL#DAILY#...,
+  # updated in one TransactWriteItems, which is authorized per item) and the
+  # admin-panel dry-run results (DRY_RUN). The runtime config (CONFIG#AI) is
+  # read-only here: only the API Lambda writes it.
   statement {
     sid       = "WriteAgentItems"
     effect    = "Allow"
@@ -69,7 +68,7 @@ data "aws_iam_policy_document" "agent" {
     condition {
       test     = "ForAllValues:StringLike"
       variable = "dynamodb:LeadingKeys"
-      values   = ["COMPANY#*", "AGENT_RUNS", "GUARDRAIL#*"]
+      values   = ["COMPANY#*", "AGENT_RUNS", "GUARDRAIL#*", "DRY_RUN"]
     }
   }
 
@@ -101,9 +100,9 @@ data "aws_iam_policy_document" "agent" {
     }
   }
 
-  # Only the configured model / inference profile (plus the explicit extras).
+  # Only the six allowlisted inference profiles and their foundation models.
   statement {
-    sid       = "BedrockInvokeConfiguredModels"
+    sid       = "BedrockInvokeAllowlistedModels"
     effect    = "Allow"
     actions   = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
     resources = concat(local.bedrock_profile_arns, local.bedrock_model_arns)

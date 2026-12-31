@@ -4,7 +4,8 @@
 #   EventBridge (FilingIngested on a custom bus) ─┐
 #   POST /companies/{ticker}/analyze (admin JWT) ─┴─> Step Functions (Standard)
 #        -> agent Lambda (container image, arm64, "live" alias)
-#        -> Bedrock (Claude Haiku 5.5 inference profile) + DynamoDB + S3 (+ SES)
+#        -> Bedrock (allowlisted inference profile, default Amazon Nova Micro)
+#           + DynamoDB + S3 (+ SES)
 #
 # Cost: Step Functions Standard includes 4,000 state transitions per month
 # forever (one run is ~5 transitions); EventBridge custom events cost $1 per
@@ -23,7 +24,18 @@ locals {
   # not sensitive (the address itself stays sensitive everywhere).
   email_enabled = nonsensitive(var.report_email != "")
 
-  allowed_models = distinct(concat([var.bedrock_model_id], var.extra_allowed_bedrock_models))
+  # The ONLY models the agent may ever invoke: exactly the allowlist of
+  # src/financial_analyst/agent/catalog.py (tests/test_admin_infra.py keeps the
+  # two in sync). The runtime config (admin panel) and per-run overrides can
+  # pick any of these; IAM refuses everything else.
+  bedrock_allowed_models = [
+    "us.amazon.nova-micro-v1:0",
+    "us.amazon.nova-lite-v1:0",
+    "us.amazon.nova-pro-v1:0",
+    "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+    "us.anthropic.claude-haiku-5-5",
+    "us.anthropic.claude-sonnet-5-5",
+  ]
 }
 
 ###############################################################################
@@ -54,7 +66,7 @@ resource "aws_lambda_function" "agent" {
       BUCKET_NAME                      = var.bucket_name
       BEDROCK_MODEL_ID                 = var.bedrock_model_id
       BEDROCK_REGION                   = var.region
-      ALLOWED_MODEL_IDS                = join(",", local.allowed_models)
+      ALLOWED_MODEL_IDS                = join(",", local.bedrock_allowed_models)
       ANALYST_EFFORT                   = var.analyst_effort
       MAX_ANALYSES_PER_DAY             = tostring(var.max_analyses_per_day)
       MAX_ANALYSES_PER_COMPANY_PER_DAY = tostring(var.max_analyses_per_company_per_day)

@@ -278,13 +278,14 @@ def test_normalize_section():
     [
         ("amazon.nova-lite-v1:0", 0.06 * 10 + 0.24 * 2),
         ("us.amazon.nova-lite-v1:0", 0.06 * 10 + 0.24 * 2),  # cross-region profile
-        ("us.amazon.nova-2-lite-v1:0", 0.30 * 10 + 2.50 * 2),
+        ("us.amazon.nova-micro-v1:0", 0.035 * 10 + 0.14 * 2),
         ("amazon.nova-micro-v1:0", 0.035 * 10 + 0.14 * 2),
+        ("us.amazon.nova-pro-v1:0", 0.80 * 10 + 3.20 * 2),
         ("us.anthropic.claude-haiku-4-5-20251001-v1:0", 1.00 * 10 + 5.00 * 2),
         ("us.anthropic.claude-haiku-5-5", 0.11 * 10 + 0.55 * 2),
         ("anthropic.claude-haiku-5-5", 0.11 * 10 + 0.55 * 2),
         ("eu.anthropic.claude-haiku-5-5", 0.11 * 10 + 0.55 * 2),  # regional profile
-        ("global.anthropic.claude-haiku-5-5", 0.10 * 10 + 0.50 * 2),
+        ("us.anthropic.claude-sonnet-5-5", 3.30 * 10 + 16.50 * 2),
     ],
 )
 def test_estimate_cost_usd(model_id, expected):
@@ -295,5 +296,7 @@ def test_estimate_cost_small_run_and_unknown_model():
     assert estimate_cost_usd("amazon.nova-lite-v1:0", 25_000, 3_000) == pytest.approx(0.00222)
     with pytest.raises(UnknownModelPricingError):
         estimate_cost_usd("unknown.model-v1:0", 1, 1)
+    with pytest.raises(UnknownModelPricingError):  # not allowlisted: no price, no selection
+        estimate_cost_usd("us.amazon.nova-2-lite-v1:0", 1, 1)
     with pytest.raises(ValueError, match="non-negative"):
         estimate_cost_usd("amazon.nova-lite-v1:0", -1, 0)

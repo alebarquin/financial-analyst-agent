@@ -2,8 +2,9 @@
 
 ``AnalysisOutput`` is what the LLM must produce (validated with
 ``with_structured_output``); ``AnalysisRecord`` is the full document written to
-S3 (and summarized in DynamoDB). Bedrock on-demand prices live here too so the
-cost of every run is computed from the exact token counts Bedrock returns.
+S3 (and summarized in DynamoDB), including the per-node ``trace``. Prices come
+from the model allowlist (``catalog.py``) so the cost of every run is computed
+from the exact token counts Bedrock returns.
 """
 
 from __future__ import annotations
@@ -12,6 +13,8 @@ from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+from financial_analyst.agent import catalog
 
 SCHEMA_VERSION = 1
 
@@ -70,6 +73,21 @@ class EvidenceCheck(BaseModel):
     reason: str
 
 
+class NodeTrace(BaseModel):
+    """Execution trace of one graph node in one run (persisted with the run)."""
+
+    node: str
+    status: Literal["ok", "skipped", "error"]
+    duration_ms: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+    model_id: str | None = None
+    effort: str | None = None
+    tool_calls: list[str] = Field(default_factory=list)
+    detail: str | None = None
+
+
 class AnalysisRecord(BaseModel):
     """Full analysis document persisted to S3 (``analyses/cik=.../accession=.../<ts>.json``)."""
 
@@ -93,6 +111,8 @@ class AnalysisRecord(BaseModel):
     estimated_cost_usd: float = 0.0
     token_budget_exceeded: bool = False
     tool_calls: list[ToolCall] = Field(default_factory=list)
+    trace: list[NodeTrace] = Field(default_factory=list)
+    config_version: int = 0
     generated_at: str
     metrics: dict[str, Any] = Field(default_factory=dict)
     sections: dict[str, Any] = Field(default_factory=dict)
@@ -103,18 +123,14 @@ class AnalysisRecord(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# Bedrock on-demand pricing (USD per 1M tokens, us-east-1; thinking bills as output)
+# Bedrock on-demand pricing: derived from the allowlist (catalog.py), so a model
+# without a price can never be selected. Cross-region profiles ("us.", "eu.",
+# ...) and bare foundation model ids map to the same price.
 # ---------------------------------------------------------------------------
-# Claude Haiku 5.5: in-region ("us." profile / base id) vs global profile,
-# standard context (every call here stays far below the 200K long-context tier).
 MODEL_PRICING_PER_MILLION: dict[str, tuple[Decimal, Decimal]] = {
-    "us.anthropic.claude-haiku-5-5": (Decimal("0.11"), Decimal("0.55")),
-    "anthropic.claude-haiku-5-5": (Decimal("0.11"), Decimal("0.55")),
-    "global.anthropic.claude-haiku-5-5": (Decimal("0.10"), Decimal("0.50")),
-    "amazon.nova-lite-v1:0": (Decimal("0.06"), Decimal("0.24")),
-    "us.amazon.nova-2-lite-v1:0": (Decimal("0.30"), Decimal("2.50")),
-    "amazon.nova-micro-v1:0": (Decimal("0.035"), Decimal("0.14")),
-    "us.anthropic.claude-haiku-4-5-20251001-v1:0": (Decimal("1.00"), Decimal("5.00")),
+    key: (m.input_per_million_usd, m.output_per_million_usd)
+    for m in catalog.MODELS
+    for key in (m.model_id, m.foundation_model_id)
 }
 
 _MILLION = Decimal(1_000_000)
@@ -126,21 +142,27 @@ class UnknownModelPricingError(KeyError):
 
 
 def model_pricing(model_id: str) -> tuple[Decimal, Decimal]:
-    """(input, output) USD per 1M tokens. Cross-region ``us.`` profiles match base ids."""
+    """(input, output) USD per 1M tokens. Cross-region profiles match base ids."""
     if model_id in MODEL_PRICING_PER_MILLION:
         return MODEL_PRICING_PER_MILLION[model_id]
-    for prefix in ("us.", "eu.", "apac.", "global."):
+    for prefix in catalog.PROFILE_PREFIXES:
         if model_id.startswith(prefix) and model_id[len(prefix) :] in MODEL_PRICING_PER_MILLION:
             return MODEL_PRICING_PER_MILLION[model_id[len(prefix) :]]
-        if f"{prefix}{model_id}" in MODEL_PRICING_PER_MILLION:
-            return MODEL_PRICING_PER_MILLION[f"{prefix}{model_id}"]
     raise UnknownModelPricingError(model_id)
+
+
+def cost_decimal(model_id: str, input_tokens: int, output_tokens: int) -> Decimal:
+    """Unrounded on-demand cost (sum per call, round once)."""
+    if input_tokens < 0 or output_tokens < 0:
+        raise ValueError("token counts must be non-negative")
+    price_in, price_out = model_pricing(model_id)
+    return (Decimal(input_tokens) * price_in + Decimal(output_tokens) * price_out) / _MILLION
+
+
+def round_cost(value: Decimal) -> float:
+    return float(value.quantize(_COST_QUANTUM, rounding=ROUND_HALF_UP))
 
 
 def estimate_cost_usd(model_id: str, input_tokens: int, output_tokens: int) -> float:
     """Exact on-demand cost of the given token counts, rounded to 1e-6 USD."""
-    if input_tokens < 0 or output_tokens < 0:
-        raise ValueError("token counts must be non-negative")
-    price_in, price_out = model_pricing(model_id)
-    cost = (Decimal(input_tokens) * price_in + Decimal(output_tokens) * price_out) / _MILLION
-    return float(cost.quantize(_COST_QUANTUM, rounding=ROUND_HALF_UP))
+    return round_cost(cost_decimal(model_id, input_tokens, output_tokens))

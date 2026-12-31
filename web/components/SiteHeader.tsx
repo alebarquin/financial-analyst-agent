@@ -1,6 +1,6 @@
 "use client";
 
-import { Activity, LayoutGrid, Lock, LogOut, Network, Plus, ShieldCheck } from "lucide-react";
+import { Activity, LayoutGrid, Lock, LogOut, Network, Plus, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { REPO_URL } from "@/lib/config";
@@ -14,9 +14,14 @@ const NAV = [
   { href: "/about", label: "Architecture", icon: Network },
 ];
 
+/** Only shown to members of the Cognito "admin" group. */
+const ADMIN_NAV = { href: "/admin", label: "Admin", icon: SlidersHorizontal };
+
 export function SiteHeader() {
   const pathname = usePathname();
   const { openAddCompany } = useUi();
+  const { isAdmin } = useAuth();
+  const nav = isAdmin ? [...NAV, ADMIN_NAV] : NAV;
 
   return (
     <header className="site-header">
@@ -30,7 +35,7 @@ export function SiteHeader() {
         </Link>
 
         <nav className="nav" aria-label="Main">
-          {NAV.map(({ href, label, icon: Icon }) => {
+          {nav.map(({ href, label, icon: Icon }) => {
             const active = href === "/" ? pathname === "/" || pathname.startsWith("/company") : pathname.startsWith(href);
             return (
               <Link key={href} href={href} className="nav-link" aria-current={active ? "page" : undefined} title={label}>

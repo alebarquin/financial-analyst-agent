@@ -185,5 +185,6 @@ export function friendlyModelName(modelId: string | null | undefined): string {
   if (modelId.includes("nova-2-lite")) return "Amazon Nova 2 Lite";
   if (modelId.includes("nova-lite")) return "Amazon Nova Lite";
   if (modelId.includes("nova-micro")) return "Amazon Nova Micro";
+  if (modelId.includes("nova-pro")) return "Amazon Nova Pro";
   return modelId;
 }

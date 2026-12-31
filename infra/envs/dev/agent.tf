@@ -27,9 +27,10 @@ module "agent" {
   bucket_arn       = module.data_store.bucket_arn
   alerts_topic_arn = module.alerts.topic_arn
 
-  bedrock_model_id             = var.agent_bedrock_model_id
-  extra_allowed_bedrock_models = var.agent_extra_allowed_bedrock_models
-  analyst_effort               = var.analyst_effort
+  # Default model (config version 0). IAM always allows exactly the six
+  # allowlisted models; the admin panel switches between them at runtime.
+  bedrock_model_id = var.agent_bedrock_model_id
+  analyst_effort   = var.analyst_effort
 
   max_analyses_per_day             = var.agent_max_analyses_per_day
   max_analyses_per_company_per_day = var.agent_max_analyses_per_company_per_day

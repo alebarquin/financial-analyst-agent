@@ -1,5 +1,6 @@
 ###############################################################################
-# Dashboard v1: HTTP API + Cognito (public reads, JWT-protected watchlist edits)
+# Dashboard v1: HTTP API + Cognito (public reads, JWT-protected watchlist edits,
+# admin-group-only /admin/ai/* admin panel)
 ###############################################################################
 module "api" {
   source = "../../modules/api"
@@ -33,4 +34,15 @@ module "api" {
   # Phase 4: POST /companies/{ticker}/analyze starts the analyst workflow.
   enable_analyst            = true
   analyst_state_machine_arn = module.agent.state_machine_arn
+
+  # Admin panel (/admin/ai/*, Cognito "admin" group): dry runs invoke the
+  # agent's live alias; the agent defaults are runtime config version 0.
+  enable_admin_dry_runs            = true
+  agent_alias_arn                  = module.agent.alias_arn
+  agent_default_model_id           = module.agent.bedrock_model_id
+  agent_default_effort             = module.agent.analyst_effort
+  agent_timeout_seconds            = module.agent.timeout_seconds
+  budget_limit_usd                 = var.budget_limit_usd
+  max_analyses_per_day             = var.agent_max_analyses_per_day
+  max_analyses_per_company_per_day = var.agent_max_analyses_per_company_per_day
 }

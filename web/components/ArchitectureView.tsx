@@ -174,9 +174,9 @@ const NODES: ArchNode[] = [
     badge: "Phase 4 · Live",
     service: "Step Functions (Standard) + Lambda container (ECR) + Amazon Bedrock",
     config:
-      "Claude Haiku 5.5 (us. inference profile) · adaptive thinking, effort low/medium/high · LangGraph · arm64 · 1024 MB · 300 s · X-Ray",
-    cost: "Cents per month: ~$0.003-0.01 per memo, 4,000 free Step Functions transitions",
-    role: "New 10-K / 10-Q filings (EventBridge) or an admin's Analyze now start a guarded workflow: deterministic metrics, filing text, a bounded Claude tool loop and an evidence check produce a cited memo.",
+      "Amazon Nova Micro by default (us. inference profile) · 6 allowlisted models switchable in /admin · LangGraph · arm64 · 1024 MB · 300 s · X-Ray",
+    cost: "Cents per month: ~$0.0005-0.001 per memo on Nova Micro, 4,000 free Step Functions transitions",
+    role: "New 10-K / 10-Q filings (EventBridge) or an admin's Analyze now start a guarded workflow: deterministic metrics, filing text, a bounded Bedrock tool loop and an evidence check produce a cited memo.",
   },
 ];
 
@@ -246,7 +246,7 @@ const STACK = [
     title: "AI analyst",
     items: [
       "Step Functions Standard: retries, catch paths, free tier",
-      "LangGraph + Claude Haiku 5.5, adaptive thinking",
+      "LangGraph + Amazon Nova Micro; runtime config in /admin",
       "Deterministic metrics; evidence-checked red flags",
     ],
   },

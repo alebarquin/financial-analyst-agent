@@ -194,15 +194,9 @@ variable "agent_image_uri" {
 }
 
 variable "agent_bedrock_model_id" {
-  description = "Bedrock model / inference profile of the agent. Claude Haiku 5.5 only supports INFERENCE_PROFILE throughput: keep the regional profile us.anthropic.claude-haiku-5-5."
+  description = "Default Bedrock inference profile of the agent (runtime config version 0, until the first save in the admin panel). One of the six allowlisted models in src/financial_analyst/agent/catalog.py; default Amazon Nova Micro (cost-first, no Bedrock use-case form)."
   type        = string
-  default     = "us.anthropic.claude-haiku-5-5"
-}
-
-variable "agent_extra_allowed_bedrock_models" {
-  description = "Extra model ids a run may select with a per-run model_id override (IAM allows exactly these plus agent_bedrock_model_id)."
-  type        = list(string)
-  default     = []
+  default     = "us.amazon.nova-micro-v1:0"
 }
 
 variable "analyst_effort" {

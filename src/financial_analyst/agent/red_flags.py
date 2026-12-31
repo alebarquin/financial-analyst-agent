@@ -199,6 +199,9 @@ def _norm_title(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", title.lower()).strip()
 
 
+normalize_title = _norm_title
+
+
 def _quote_in_text(evidence: str, texts: Iterable[str]) -> bool:
     """A verbatim (whitespace/quote-normalized) quote of >= 30 characters."""
     needle = re.sub(r"\s+", " ", evidence.strip().strip("\"'")).lower()

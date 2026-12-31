@@ -5,6 +5,14 @@ locals {
   src_dir      = "${path.root}/../../../src"
   package_path = "${path.root}/.build/lambda-ingest.zip"
   data_name    = "${var.project}-data"
+
+  # Standard library + boto3 only (tests/test_packaging.py enforces it).
+  shared_agent_modules = [
+    "financial_analyst/agent/__init__.py",
+    "financial_analyst/agent/catalog.py",
+    "financial_analyst/agent/graph_spec.py",
+    "financial_analyst/agent/runtime_config.py",
+  ]
 }
 
 # Built at plan time from the checked-out source, so a clean checkout (and CI)
@@ -19,9 +27,11 @@ data "archive_file" "lambda" {
   dynamic "source" {
     # The agent package ships as a container image (Dockerfile.agent): it needs
     # third-party libraries and must not change the zip of the other Lambdas.
+    # Exception: the standard-library modules shared with the API (model
+    # allowlist, graph spec, runtime config), so both read one source of truth.
     for_each = sort([
       for f in fileset(local.src_dir, "financial_analyst/**/*.py") : f
-      if !startswith(f, "financial_analyst/agent/")
+      if !startswith(f, "financial_analyst/agent/") || contains(local.shared_agent_modules, f)
     ])
 
     content {
