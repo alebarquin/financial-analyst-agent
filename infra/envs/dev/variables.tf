@@ -174,7 +174,7 @@ variable "cors_allowed_origins" {
 variable "app_release" {
   description = "Release label returned by GET /health. Bump it for a harmless change that publishes a new API version (canary demo)."
   type        = string
-  default     = "1"
+  default     = "2"
 }
 
 variable "api_force_health_fail" {
