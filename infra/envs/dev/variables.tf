@@ -180,5 +180,5 @@ variable "app_release" {
 variable "api_force_health_fail" {
   description = "Forced-rollback demo: GET /health returns 500, the pre-traffic hook fails and CodeDeploy keeps the current version. Keep false."
   type        = bool
-  default     = true
+  default     = false
 }
