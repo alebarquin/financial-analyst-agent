@@ -38,6 +38,16 @@ locals {
     "GET /admin/ai/dry-run/{dry_run_id}" = true
     "GET /admin/ai/runs/{run_id}"        = true
     "POST /admin/ai/transcripts/analyze" = true
+    # Incident triage: sanitized public summaries; admin details, manual
+    # triage and the time-boxed fault-injection switch (JWT + admin group).
+    "GET /incidents"                     = false
+    "GET /admin/incidents"               = true
+    "GET /admin/incidents/{incident_id}" = true
+    "POST /admin/incidents/triage"       = true
+    "GET /admin/faults"                  = true
+    "PUT /admin/faults"                  = true
+    "POST /admin/faults/dlq-poison"      = true
+    "POST /admin/faults/dlq-clear"       = true
   }
 }
 

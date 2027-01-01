@@ -128,3 +128,36 @@ variable "analyzable_forms" {
   type        = list(string)
   default     = ["10-K", "10-Q"]
 }
+
+###############################################################################
+# Incident triage (read-only diagnostic tools)
+###############################################################################
+variable "codedeploy_app_name" {
+  description = "CodeDeploy application of the project's Lambdas (recent-deploy correlation)."
+  type        = string
+  default     = ""
+}
+
+variable "filings_queue_url" {
+  description = "Filings queue URL (queue depth for triage)."
+  type        = string
+  default     = ""
+}
+
+variable "filings_dlq_url" {
+  description = "Filings dead-letter queue URL (non-destructive triage peek)."
+  type        = string
+  default     = ""
+}
+
+variable "transcripts_queue_url" {
+  description = "Transcripts queue URL (queue depth for triage)."
+  type        = string
+  default     = ""
+}
+
+variable "transcripts_dlq_url" {
+  description = "Transcripts dead-letter queue URL (non-destructive triage peek)."
+  type        = string
+  default     = ""
+}

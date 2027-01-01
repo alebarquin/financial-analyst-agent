@@ -19,7 +19,8 @@ ids must be allowlisted (``catalog.py``) and core nodes cannot be disabled.
 Cost controls (``ai_spend.py``, ``guardrails.py``) live here too:
 ``monthly_ai_warning_usd`` (soft warning + one SNS alert per month),
 ``monthly_ai_hard_stop_usd`` (automatic analyses are skipped above it) and
-``daily_analysis_safety_limit`` (anti-runaway cap on analyses per UTC day).
+``daily_analysis_safety_limit`` (anti-runaway cap on analyses per UTC day) and
+``max_triage_runs_per_day`` (incident triage runs per UTC day, default 10).
 The retired daily caps ``max_analyses_per_day`` / ``max_analyses_per_company_per_day``
 (``LEGACY_FIELDS``) are accepted and ignored, so versions saved with them still
 load and roll back, and their old values (20 / 3) never limit analyses again.
@@ -60,12 +61,15 @@ BOUNDS: dict[str, tuple[int, int]] = {
     "max_tool_iterations": (1, 6),
     # Anti-runaway only (loops, replays): the monthly $ hard stop is the real limit.
     "daily_analysis_safety_limit": (1, 1_000),
+    # Incident triage runs (kind triage) per UTC day: a separate, small counter.
+    "max_triage_runs_per_day": (1, 100),
 }
 DEFAULT_CAPS: dict[str, int] = {
     "max_output_tokens": 2_048,
     "max_total_tokens": 40_000,
     "max_tool_iterations": 4,
     "daily_analysis_safety_limit": 200,
+    "max_triage_runs_per_day": 10,
 }
 # Monthly AI spend thresholds in USD (UTC calendar month), cents precision.
 USD_BOUNDS: dict[str, tuple[float, float]] = {
@@ -76,7 +80,12 @@ DEFAULT_USD: dict[str, float] = {
     "monthly_ai_warning_usd": 3.0,
     "monthly_ai_hard_stop_usd": 5.0,
 }
-COST_FIELDS = ("monthly_ai_warning_usd", "monthly_ai_hard_stop_usd", "daily_analysis_safety_limit")
+COST_FIELDS = (
+    "monthly_ai_warning_usd",
+    "monthly_ai_hard_stop_usd",
+    "daily_analysis_safety_limit",
+    "max_triage_runs_per_day",
+)
 # Retired daily caps (20 / day, 3 / company / day): ignored wherever they appear.
 LEGACY_FIELDS = ("max_analyses_per_day", "max_analyses_per_company_per_day")
 
@@ -89,6 +98,7 @@ EDITABLE_FIELDS = (
     "monthly_ai_warning_usd",
     "monthly_ai_hard_stop_usd",
     "daily_analysis_safety_limit",
+    "max_triage_runs_per_day",
     "enabled_nodes",
     "node_overrides",
     "note",
@@ -160,6 +170,7 @@ class RuntimeAIConfig:
     monthly_ai_warning_usd: float = DEFAULT_USD["monthly_ai_warning_usd"]
     monthly_ai_hard_stop_usd: float = DEFAULT_USD["monthly_ai_hard_stop_usd"]
     daily_analysis_safety_limit: int = DEFAULT_CAPS["daily_analysis_safety_limit"]
+    max_triage_runs_per_day: int = DEFAULT_CAPS["max_triage_runs_per_day"]
     enabled_nodes: dict[str, bool] = field(default_factory=default_enabled_nodes)
     node_overrides: dict[str, NodeConfigOverride] = field(default_factory=dict)
     updated_at: str | None = None
@@ -209,6 +220,7 @@ class RuntimeAIConfig:
             "monthly_ai_warning_usd": self.monthly_ai_warning_usd,
             "monthly_ai_hard_stop_usd": self.monthly_ai_hard_stop_usd,
             "daily_analysis_safety_limit": self.daily_analysis_safety_limit,
+            "max_triage_runs_per_day": self.max_triage_runs_per_day,
             "enabled_nodes": {n: self.node_enabled(n) for n in graph_spec.OPTIONAL_NODES},
             "node_overrides": {
                 n: o.as_dict() for n, o in sorted(self.node_overrides.items()) if not o.is_empty()

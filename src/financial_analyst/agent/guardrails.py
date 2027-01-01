@@ -16,6 +16,19 @@
 
 The retired caps (20 analyses per day, 3 per company per day) are gone; old
 ``COMPANY#<ticker>`` counter items simply expire.
+
+Incident triage (``kind = triage``, ``admit_triage``) has its own gate:
+
+* Dedupe: an ``ALARM`` event for an alarm with an OPEN incident
+  (``INCIDENT_OPEN#<alarm>`` / ``CURRENT``) is skipped (``incident_already_open``)
+  unless ``force`` (admin "Triage now"). A lock older than ``STALE_LOCK_HOURS``
+  (e.g. a lost ``OK`` event) no longer blocks.
+* The same monthly AI spend hard stop (``override_budget`` from admins only).
+* A separate daily cap: ``GUARDRAIL#TRIAGE#<YYYY-MM-DD>`` / ``GLOBAL``,
+  ``max_triage_runs_per_day`` (runtime config, default 10), taken last so a
+  skipped run consumes nothing.
+* ``OK`` events (resolve flow) need an open incident (else ``no_open_incident``)
+  and never call Bedrock, charge spend or take a cap slot.
 """
 
 from __future__ import annotations
@@ -43,6 +56,11 @@ PROCEED = "ok"
 ALREADY_ANALYZED = "already_analyzed"
 BUDGET_REACHED = "monthly_ai_budget_reached"
 SAFETY_LIMIT = "daily_safety_limit"
+INCIDENT_ALREADY_OPEN = "incident_already_open"
+NO_OPEN_INCIDENT = "no_open_incident"
+TRIAGE_CAP = "daily_triage_cap"
+TRIAGE_PREFIX = "GUARDRAIL#TRIAGE#"
+STALE_LOCK_HOURS = 24
 # Never automatic: these sources come from EventBridge rules (fixed templates).
 AUTOMATIC_SOURCES = frozenset({"eventbridge"})
 WARNING_STATES = frozenset({WARNING, HARD_STOP})
@@ -152,6 +170,108 @@ def admit_run(
     if not budget.proceed:
         return budget
     slot = reserve_daily_slot(table, now, policy.daily_safety_limit)
+    if not slot.proceed:
+        return Decision(
+            False,
+            slot.reason,
+            slot.day,
+            slot.detail,
+            budget.budget_state,
+            budget.month_to_date_usd,
+            budget.budget_override,
+        )
+    return budget
+
+
+# ---------------------------------------------------------------------------
+# Incident triage
+# ---------------------------------------------------------------------------
+def triage_pk(day: str) -> str:
+    return f"{TRIAGE_PREFIX}{day}"
+
+
+def triage_daily_count(table: Any, now: datetime) -> int:
+    """Triage runs admitted so far on ``now``'s UTC day (never raises)."""
+    try:
+        item = table.get_item(Key={"PK": triage_pk(utc_day(now)), "SK": GLOBAL_SK}).get("Item")
+    except (ClientError, AttributeError):
+        return 0
+    return int((item or {}).get("count", 0)) if isinstance(item, dict) else 0
+
+
+def reserve_triage_slot(table: Any, now: datetime, limit: int) -> Decision:
+    """Atomically take one slot of the daily triage cap (conditional ``UpdateItem``)."""
+    day = utc_day(now)
+    if limit <= 0:
+        return Decision(False, TRIAGE_CAP, day, "incident triage is disabled (cap 0)")
+    try:
+        table.update_item(
+            Key={"PK": triage_pk(day), "SK": GLOBAL_SK},
+            UpdateExpression="SET #c = if_not_exists(#c, :zero) + :one, #e = :exp, #t = :type",
+            ConditionExpression="attribute_not_exists(#c) OR #c < :max",
+            ExpressionAttributeNames={"#c": "count", "#e": "expires_at", "#t": "type"},
+            ExpressionAttributeValues={
+                ":zero": 0,
+                ":one": 1,
+                ":max": limit,
+                ":exp": int(now.timestamp()) + COUNTER_TTL_DAYS * 86_400,
+                ":type": "GUARDRAIL",
+            },
+        )
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") != "ConditionalCheckFailedException":
+            raise
+        return Decision(
+            False,
+            TRIAGE_CAP,
+            day,
+            f"daily incident triage cap of {limit} runs reached (resets at 00:00 UTC)",
+        )
+    return Decision(True, PROCEED, day)
+
+
+def lock_is_open(lock: dict[str, Any] | None, now: datetime) -> bool:
+    """An OPEN dedupe lock that is not stale."""
+    if not lock or lock.get("status") != "OPEN":
+        return False
+    started = str(lock.get("started_at") or "")
+    try:
+        opened = datetime.fromisoformat(started.replace("Z", "+00:00"))
+    except ValueError:
+        return True  # unknown age: keep deduping (a real OK event releases it)
+    if opened.tzinfo is None:
+        return True
+    return (now - opened).total_seconds() < STALE_LOCK_HOURS * 3_600
+
+
+def admit_triage(
+    table: Any,
+    policy: BudgetPolicy,
+    *,
+    now: datetime,
+    state_value: str,
+    open_lock: dict[str, Any] | None,
+    force: bool,
+    override_budget: bool,
+    daily_cap: int,
+) -> Decision:
+    """The gate of one triage event (ALARM: dedupe, budget, cap; OK: needs an incident)."""
+    day = utc_day(now)
+    if state_value == "OK":
+        if not open_lock or open_lock.get("status") != "OPEN":
+            return Decision(False, NO_OPEN_INCIDENT, day, "no open incident for this alarm")
+        return Decision(True, PROCEED, day, "resolve the open incident (no model call)")
+    if not force and lock_is_open(open_lock, now):
+        return Decision(
+            False,
+            INCIDENT_ALREADY_OPEN,
+            day,
+            f"incident {open_lock.get('incident_id')} is already open for this alarm",  # type: ignore[union-attr]
+        )
+    budget = check_budget(SpendLedger(table), policy, now=now, override_budget=override_budget)
+    if not budget.proceed:
+        return budget
+    slot = reserve_triage_slot(table, now, daily_cap)
     if not slot.proceed:
         return Decision(
             False,

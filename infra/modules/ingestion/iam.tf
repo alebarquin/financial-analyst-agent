@@ -164,6 +164,21 @@ data "aws_iam_policy_document" "ingest" {
     }
   }
 
+  # Admin fault-injection switch (read-only; only the API Lambda writes it):
+  # ingest_error fails ingest batches on purpose for incident triage demos.
+  statement {
+    sid       = "ReadFaultSwitch"
+    effect    = "Allow"
+    actions   = ["dynamodb:GetItem"]
+    resources = [var.table_arn]
+
+    condition {
+      test     = "ForAllValues:StringEquals"
+      variable = "dynamodb:LeadingKeys"
+      values   = ["CONFIG#FAULT"]
+    }
+  }
+
   # The only role that can read the Alpha Vantage key, and only that secret.
   statement {
     sid       = "ReadAlphaVantageKey"

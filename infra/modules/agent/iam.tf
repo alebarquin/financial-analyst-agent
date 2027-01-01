@@ -16,6 +16,18 @@ locals {
   ]
 
   alias_arn = aws_lambda_alias.live.arn
+
+  # Incident triage (read-only diagnostics), all scoped to project names.
+  triage_log_groups = flatten([
+    for group in [
+      "/aws/lambda/${var.project}-*",
+      "/aws/vendedlogs/states/${var.project}-*",
+      "/aws/apigateway/${var.project}-*",
+      ] : [
+      "arn:aws:logs:${var.region}:${var.account_id}:log-group:${group}",
+      "arn:aws:logs:${var.region}:${var.account_id}:log-group:${group}:*",
+    ]
+  ])
 }
 
 data "aws_iam_policy_document" "lambda_trust" {
@@ -58,10 +70,13 @@ data "aws_iam_policy_document" "agent" {
   # Writes only to the partitions the agent owns: analysis items (COMPANY#),
   # the run log (AGENT_RUNS), the daily safety-limit counter (GUARDRAIL#DAILY#...),
   # the month-to-date AI spend ledger (SPEND#AI#<YYYY-MM>: charge marker + total
-  # in one TransactWriteItems, which is authorized per item) and the
-  # admin-panel dry-run results (DRY_RUN). The runtime config (CONFIG#AI) is
-  # read-only here: only the API Lambda writes it. DeleteItem removes stale
-  # GUIDANCE#<quarter>#<nn> items when a re-analysis yields fewer guidance items.
+  # in one TransactWriteItems, which is authorized per item), the
+  # admin-panel dry-run results (DRY_RUN) and the incident triage items
+  # (INCIDENTS + the INCIDENT_OPEN#<alarm> dedupe lock; the daily triage
+  # counter is GUARDRAIL#TRIAGE#<day>). The runtime config (CONFIG#AI) and the
+  # fault switch (CONFIG#FAULT) are read-only here: only the API Lambda writes
+  # them. DeleteItem removes stale GUIDANCE#<quarter>#<nn> items when a
+  # re-analysis yields fewer guidance items, and the lock on resolve.
   statement {
     sid       = "WriteAgentItems"
     effect    = "Allow"
@@ -71,7 +86,7 @@ data "aws_iam_policy_document" "agent" {
     condition {
       test     = "ForAllValues:StringLike"
       variable = "dynamodb:LeadingKeys"
-      values   = ["COMPANY#*", "AGENT_RUNS", "GUARDRAIL#*", "SPEND#AI#*", "DRY_RUN"]
+      values   = ["COMPANY#*", "AGENT_RUNS", "GUARDRAIL#*", "SPEND#AI#*", "DRY_RUN", "INCIDENTS", "INCIDENT_OPEN#*"]
     }
   }
 
@@ -147,6 +162,71 @@ data "aws_iam_policy_document" "agent" {
       "xray:GetSamplingStatisticSummaries",
     ]
     resources = ["*"]
+  }
+
+  # --- incident triage: read-only diagnostics ---------------------------------
+  statement {
+    sid       = "TriageLogsInsightsStart"
+    effect    = "Allow"
+    actions   = ["logs:StartQuery"]
+    resources = local.triage_log_groups
+  }
+
+  # Query results / stop and metric reads support no resource-level scoping.
+  statement {
+    sid       = "TriageLogsInsightsResults"
+    effect    = "Allow"
+    actions   = ["logs:GetQueryResults", "logs:StopQuery"]
+    resources = ["*"]
+  }
+
+  statement {
+    sid       = "TriageMetricsAndAlarms"
+    effect    = "Allow"
+    actions   = ["cloudwatch:DescribeAlarms", "cloudwatch:GetMetricData"]
+    resources = ["*"]
+  }
+
+  statement {
+    sid       = "TriageTraces"
+    effect    = "Allow"
+    actions   = ["xray:GetTraceSummaries", "xray:BatchGetTraces"]
+    resources = ["*"]
+  }
+
+  # Non-destructive DLQ peek (ReceiveMessage with VisibilityTimeout 0; no DeleteMessage).
+  statement {
+    sid       = "TriageQueues"
+    effect    = "Allow"
+    actions   = ["sqs:GetQueueAttributes", "sqs:ReceiveMessage"]
+    resources = ["arn:aws:sqs:${var.region}:${var.account_id}:${var.project}-*"]
+  }
+
+  statement {
+    sid     = "TriageExecutions"
+    effect  = "Allow"
+    actions = ["states:ListExecutions", "states:DescribeExecution", "states:GetExecutionHistory"]
+    resources = [
+      "arn:aws:states:${var.region}:${var.account_id}:stateMachine:${var.project}-*",
+      "arn:aws:states:${var.region}:${var.account_id}:execution:${var.project}-*:*",
+    ]
+  }
+
+  statement {
+    sid     = "TriageDeployments"
+    effect  = "Allow"
+    actions = ["codedeploy:ListDeployments", "codedeploy:GetDeployment"]
+    resources = [
+      "arn:aws:codedeploy:${var.region}:${var.account_id}:application:${var.project}-*",
+      "arn:aws:codedeploy:${var.region}:${var.account_id}:deploymentgroup:${var.project}-*/*",
+    ]
+  }
+
+  statement {
+    sid       = "TriageLambdaVersions"
+    effect    = "Allow"
+    actions   = ["lambda:ListVersionsByFunction", "lambda:GetAlias", "lambda:GetFunctionConfiguration"]
+    resources = ["arn:aws:lambda:${var.region}:${var.account_id}:function:${var.project}-*"]
   }
 
   dynamic "statement" {

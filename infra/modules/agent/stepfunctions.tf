@@ -11,7 +11,7 @@
 #                          |
 #                     RunAnalysis --error--> RecordFailure -> AnalysisFailed
 #                          |
-#                     NeedsReport? --kind transcript--> Completed
+#                     NeedsReport? --kind transcript / triage without e-mail--> Completed
 #                          |
 #                     SendReport --error--> CompletedWithEmailWarning
 #                          |
@@ -22,6 +22,13 @@
 # spend hard stop, the daily anti-runaway safety limit) and the failure
 # recording are identical. E-mail reports cover filing memos only; the input
 # flag "skip_email_report": true skips the e-mail of one filing run.
+#
+# kind = "triage" (project CloudWatch alarm state changes on the default bus,
+# admin "Triage now"): ALARM runs the read-only incident triage graph behind
+# its own guardrails (open-incident dedupe, monthly AI hard stop, daily triage
+# cap); OK resolves the open incident (no model call). SendReport e-mails the
+# new incident or its resolution unless skip_email_report is true or the run
+# had nothing to notify ($.analysis.skip_email).
 #
 # Every task invokes the agent's live alias (the version CodeDeploy approved).
 # The agent receives the whole state as "request" (see
@@ -98,14 +105,35 @@ locals {
 
       NeedsReport = {
         Type    = "Choice"
-        Comment = "Earnings call reviews (kind transcript) have no e-mail report."
-        Choices = [{
-          And = [
-            { Variable = "$.kind", IsPresent = true },
-            { Variable = "$.kind", StringEquals = "transcript" },
-          ]
-          Next = "Completed"
-        }]
+        Comment = "Earnings call reviews (kind transcript) have no e-mail report; triage e-mails unless skip_email_report or nothing to notify."
+        Choices = [
+          {
+            And = [
+              { Variable = "$.kind", IsPresent = true },
+              { Variable = "$.kind", StringEquals = "transcript" },
+            ]
+            Next = "Completed"
+          },
+          {
+            And = [
+              { Variable = "$.kind", IsPresent = true },
+              { Variable = "$.kind", StringEquals = "triage" },
+              { Variable = "$.skip_email_report", IsPresent = true },
+              { Variable = "$.skip_email_report", BooleanEquals = true },
+            ]
+            Next = "Completed"
+          },
+          {
+            And = [
+              { Variable = "$.kind", IsPresent = true },
+              { Variable = "$.kind", StringEquals = "triage" },
+              { Variable = "$.analysis.skip_email", IsPresent = true },
+              { Variable = "$.analysis.skip_email", BooleanEquals = true },
+            ]
+            Next = "Completed"
+          },
+        ]
+        # kind filing (or absent) and triage: SendReport.
         Default = "SendReport"
       }
 
