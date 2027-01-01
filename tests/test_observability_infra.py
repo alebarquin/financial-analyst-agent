@@ -195,7 +195,7 @@ def test_dashboard_module_never_uses_recursive_flatten():
 _DASHBOARD_VARS = {
     "dashboard_name": "p-observability",
     "region": "us-east-1",
-    "account_id": "000000000000",
+    "account_id": "123456789012",
     "api_function_name": "p-api",
     "api_alias_name": "live",
     "api_id": "abc123",
@@ -211,7 +211,7 @@ _DASHBOARD_VARS = {
         "transcripts-dlq": "https://sqs.us-east-1.amazonaws.com/0/p-transcripts-dlq",
     },
     "dlq_labels": ["filings-dlq", "transcripts-dlq"],
-    "state_machine_arn": "arn:aws:states:us-east-1:000000000000:stateMachine:p",
+    "state_machine_arn": "arn:aws:states:us-east-1:123456789012:stateMachine:p",
     "alarm_names": ["p-api-errors", "p-filings-dlq-not-empty"],
     "slo_alarm_names": ["p-slo-api-availability-fast-burn", "p-slo-ingestion-freshness"],
 }
