@@ -9,11 +9,13 @@ import {
   LoaderCircle,
   Play,
   Power,
+  Radar,
   RefreshCw,
   Siren,
   Timer,
   TriangleAlert,
   Workflow,
+  Wrench,
 } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -22,15 +24,22 @@ import { formatDateTime, formatRelative, friendlyAlarmName } from "@/lib/format"
 import { useAsync, useNow, type AsyncState } from "@/lib/hooks";
 import {
   alarmFullName,
+  CODE_BUG_DEMO,
+  CODE_BUG_DEMO_DURATIONS,
+  CODE_BUG_DEMO_PROBE_HITS,
+  DEFAULT_CODE_BUG_DEMO_MINUTES,
   DEFAULT_FAULT_MINUTES,
   FAULT_DURATIONS,
   FAULT_MODES,
   faultModeLabel,
   formatCountdown,
+  hitDemoProbe,
   incidentHref,
   MANUAL_HEALTH_CHECK,
+  probeTallyMessage,
   PROJECT_ALARMS,
   remainingSeconds,
+  remediationTone,
   severityTone,
   statusTone,
 } from "@/lib/incidents";
@@ -359,6 +368,11 @@ function RecentIncidents({ state }: { state: AsyncState<AdminIncidentsResponse> 
                     <Bug size={11} /> Code bug
                   </span>
                 )}
+                {i.remediation && (
+                  <span className={`pill ${remediationTone(i.remediation.status)}`} title="Remediation status">
+                    <Wrench size={11} /> {i.remediation.status}
+                  </span>
+                )}
               </span>
               <span className="muted" style={{ fontSize: "0.74rem" }}>
                 {formatRelative(i.opened_at ?? i.started_at, now)}
@@ -368,6 +382,115 @@ function RecentIncidents({ state }: { state: AsyncState<AdminIncidentsResponse> 
             </li>
           ))}
         </ul>
+      )}
+    </div>
+  );
+}
+
+/* ------------------------------------------------------ code bug demo -- */
+/**
+ * The safe "inject code bug" demo: code_bug_demo only affects GET /demo/probe
+ * (a genuine ZeroDivisionError in demo_probe.py), so the api-errors alarm
+ * fires, triage flags looks_like_code_bug and a remediation is queued, while
+ * every real route stays healthy. Time-boxed (5..15 min) and auto-expiring.
+ */
+function CodeBugDemo({
+  token,
+  fault,
+  active,
+  busy,
+  onChanged,
+  onError,
+}: {
+  token: () => Promise<string>;
+  fault: FaultStateResponse | null;
+  active: boolean;
+  busy: boolean;
+  onChanged: () => void;
+  onError: (message: string | null) => void;
+}) {
+  const [minutes, setMinutes] = useState<number>(DEFAULT_CODE_BUG_DEMO_MINUTES);
+  const [step, setStep] = useState<"activating" | "probing" | null>(null);
+  const [note, setNote] = useState<string | null>(null);
+  const bounds = fault?.duration_bounds;
+  const durations = CODE_BUG_DEMO_DURATIONS.filter((d) => !bounds || (d >= bounds.min && d <= bounds.max));
+  const supported = !fault || fault.modes.includes(CODE_BUG_DEMO.mode);
+  const demoActive = active && fault?.mode === CODE_BUG_DEMO.mode;
+
+  const probe = async () => {
+    setStep("probing");
+    const tally = await hitDemoProbe(() => api.demoProbe());
+    setNote(probeTallyMessage(tally));
+    setStep(null);
+  };
+
+  const activate = async () => {
+    setStep("activating");
+    onError(null);
+    setNote(null);
+    try {
+      await adminApi.setFault(
+        { mode: CODE_BUG_DEMO.mode, duration_minutes: minutes, note: "Admin panel code bug demo" },
+        await token(),
+      );
+      onChanged();
+    } catch (err) {
+      onError(message(err));
+      setStep(null);
+      return;
+    }
+    await probe();
+  };
+
+  const working = step !== null;
+  return (
+    <div className="fault-option" style={{ marginTop: "0.9rem", borderColor: "rgba(111, 53, 255, 0.35)" }}>
+      <span className="row wrap" style={{ gap: "0.35rem" }}>
+        <Bug size={15} color="var(--warn)" />
+        <strong style={{ fontSize: "0.9rem" }}>{CODE_BUG_DEMO.label}</strong>
+        <span className="pill pill-mono">{CODE_BUG_DEMO.alarm}</span>
+        <span className="pill pill-violet">
+          <Wrench size={11} /> triage → remediation PR
+        </span>
+        {demoActive && <span className="pill pill-danger">active</span>}
+      </span>
+      <span className="muted" style={{ fontSize: "0.76rem" }}>
+        {CODE_BUG_DEMO.effect} Activation calls <code className="mono">GET /demo/probe</code> {CODE_BUG_DEMO_PROBE_HITS}{" "}
+        times, so the alarm fires, the triage agent finds the traceback and flags <code className="mono">looks_like_code_bug</code>,
+        and a remediation is queued automatically (see <a href="#remediation" className="link">Remediation agent runs</a>).
+      </span>
+      <div className="row wrap" style={{ gap: "0.5rem" }}>
+        <span className="segmented" role="group" aria-label="Code bug demo duration">
+          {durations.map((d) => (
+            <button key={d} type="button" aria-pressed={minutes === d} onClick={() => setMinutes(d)} disabled={working}>
+              {d} min
+            </button>
+          ))}
+        </span>
+        <button
+          type="button"
+          className={`btn btn-sm${demoActive ? " btn-danger" : " btn-primary"}`}
+          onClick={() => void activate()}
+          disabled={busy || working || !fault || !supported}
+          title={!supported ? "This API does not support code_bug_demo yet" : undefined}
+        >
+          {step === "activating" ? <LoaderCircle size={13} className="spin" /> : <Bug size={13} />}
+          {demoActive ? `Restart (${minutes} min)` : `Activate ${minutes} min + hit probe`}
+        </button>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => void probe()}
+          disabled={working || !demoActive}
+          title={!demoActive ? "Activate the code bug demo first (the probe is idle otherwise)" : undefined}
+        >
+          {step === "probing" ? <LoaderCircle size={13} className="spin" /> : <Radar size={13} />} Hit /demo/probe
+        </button>
+      </div>
+      {note && (
+        <p className="muted" style={{ fontSize: "0.76rem", margin: 0 }} role="status">
+          {note}
+        </p>
       )}
     </div>
   );
@@ -513,6 +636,15 @@ function FaultSwitch({
           </div>
         ))}
       </div>
+
+      <CodeBugDemo
+        token={token}
+        fault={fault ?? null}
+        active={Boolean(active)}
+        busy={busy !== null}
+        onChanged={onChanged}
+        onError={setError}
+      />
 
       <div className="row wrap" style={{ gap: "0.5rem", marginTop: "0.9rem", paddingTop: "0.8rem", borderTop: "1px solid var(--border)" }}>
         <span className="row" style={{ gap: "0.35rem", flex: 1, minWidth: 240 }}>

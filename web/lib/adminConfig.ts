@@ -16,7 +16,11 @@ import type {
   GraphStructure,
   ModelCatalog,
   NodeOverride,
+  RemediationCapName,
+  RemediationEffort,
+  RemediationModel,
   RuntimeAIConfig,
+  SaveConfigRequest,
   TraceEntry,
 } from "./types";
 
@@ -74,12 +78,146 @@ export function costErrors(config: EditableAIConfig, bounds: ConfigBounds): stri
   return errors;
 }
 
+/* ------------------------------------------------------------------------ */
+/* Remediation agent settings (runtime_config.py + catalog.py REMEDIATION_*)  */
+/* ------------------------------------------------------------------------ */
+
+/** catalog.DEFAULT_REMEDIATION_MODEL_ID */
+export const DEFAULT_REMEDIATION_MODEL_ID = "us.anthropic.claude-haiku-4-5-20251001-v1:0";
+
+export const REMEDIATION_EFFORTS: RemediationEffort[] = ["low", "medium", "high"];
+
+/** runtime_config.DEFAULT_CAPS + catalog defaults: what the server assumes when a field is missing. */
+export const REMEDIATION_DEFAULTS: {
+  remediation_model_id: string;
+  remediation_effort: RemediationEffort;
+  max_remediations_per_month: number;
+  remediation_max_turns: number;
+  remediation_max_tokens: number;
+} = {
+  remediation_model_id: DEFAULT_REMEDIATION_MODEL_ID,
+  remediation_effort: "low",
+  max_remediations_per_month: 5,
+  remediation_max_turns: 15,
+  remediation_max_tokens: 120_000,
+};
+
+/** catalog.REMEDIATION_THINKING_BUDGETS (effort -> MAX_THINKING_TOKENS). */
+export const REMEDIATION_THINKING_BUDGETS: Record<RemediationEffort, number> = { low: 0, medium: 4_000, high: 10_000 };
+
+/** runtime_config.BOUNDS (fallback when an older API omits them from `bounds`). */
+export const REMEDIATION_BOUNDS: Record<RemediationCapName, { min: number; max: number }> = {
+  max_remediations_per_month: { min: 1, max: 50 },
+  remediation_max_turns: { min: 5, max: 40 },
+  remediation_max_tokens: { min: 20_000, max: 400_000 },
+};
+
+export const REMEDIATION_CAP_FIELDS: { name: RemediationCapName; label: string; hint: string; step: number }[] = [
+  {
+    name: "max_remediations_per_month",
+    label: "Max remediations per month",
+    hint: "Fix attempts per UTC month (one slot per run); nothing overrides it",
+    step: 1,
+  },
+  {
+    name: "remediation_max_turns",
+    label: "Max agent turns",
+    hint: "Claude Agent SDK max_turns per run",
+    step: 1,
+  },
+  {
+    name: "remediation_max_tokens",
+    label: "Max tokens per run",
+    hint: "Input + output; the runner stops the agent above it (no PR)",
+    step: 1_000,
+  },
+];
+
+export function remediationBounds(bounds: ConfigBounds, name: RemediationCapName): { min: number; max: number } {
+  return bounds[name] ?? REMEDIATION_BOUNDS[name];
+}
+
+export function isRemediationEffort(value: unknown): value is RemediationEffort {
+  return typeof value === "string" && (REMEDIATION_EFFORTS as string[]).includes(value);
+}
+
+export function remediationModelOf(models: RemediationModel[] | undefined, modelId: string): RemediationModel | undefined {
+  return (models ?? []).find((m) => m.model_id === modelId);
+}
+
+/** Client-side mirror of the server validation of the remediation fields (the server re-validates). */
+export function remediationErrors(
+  config: EditableAIConfig,
+  bounds: ConfigBounds,
+  models?: RemediationModel[],
+): string[] {
+  const errors: string[] = [];
+  if (models && models.length > 0) {
+    const model = remediationModelOf(models, config.remediation_model_id);
+    if (!model) errors.push("Remediation model must be one of the remediation models");
+    else if (!model.enabled) errors.push(`${model.name} is ${model.disabled_reason ?? "disabled"}`);
+  }
+  if (!isRemediationEffort(config.remediation_effort)) {
+    errors.push(`Remediation effort must be one of ${REMEDIATION_EFFORTS.join(", ")}`);
+  }
+  for (const { name, label } of REMEDIATION_CAP_FIELDS) {
+    const value = config[name];
+    const { min, max } = remediationBounds(bounds, name);
+    if (!Number.isFinite(value) || value < min || value > max) {
+      errors.push(`${label} must be between ${min.toLocaleString("en-US")} and ${max.toLocaleString("en-US")}`);
+    } else if (!Number.isInteger(value)) {
+      errors.push(`${label} must be a whole number`);
+    }
+  }
+  return errors;
+}
+
+/** estimated_run_cost_usd_by_effort[effort] of a remediation model (null when unknown). */
+export function estimatedRunCost(
+  models: RemediationModel[] | undefined,
+  modelId: string,
+  effort: RemediationEffort | string,
+): number | null {
+  const model = remediationModelOf(models, modelId);
+  if (!model || !isRemediationEffort(effort)) return null;
+  const value = model.estimated_run_cost_usd_by_effort[effort];
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/** 0.05775 -> "~$0.058" (3 decimals below $1, 2 above; tiny amounts never read as $0). */
+export function formatRunEstimate(value: number | null | undefined): string {
+  if (value === null || value === undefined || !Number.isFinite(value)) return "—";
+  if (value > 0 && value < 0.001) return "<$0.001";
+  const digits = value >= 1 ? 2 : 3;
+  // Half-up on the decimal value (toFixed alone turns 0.2475 into "0.247").
+  const rounded = Math.round(Number(`${value}e${digits}`)) / 10 ** digits;
+  return `~$${rounded.toFixed(digits)}`;
+}
+
+/** "thinking off (0)" | "4,000 tokens" | "10,000 tokens" */
+export function thinkingLabel(
+  effort: RemediationEffort | string,
+  budgets: Partial<Record<RemediationEffort, number>> = REMEDIATION_THINKING_BUDGETS,
+): string {
+  if (!isRemediationEffort(effort)) return "—";
+  const tokens = budgets[effort] ?? REMEDIATION_THINKING_BUDGETS[effort];
+  return tokens === 0 ? "thinking off (0)" : `${tokens.toLocaleString("en-US")} tokens`;
+}
+
 const OVERRIDE_FIELDS: (keyof NodeOverride)[] = ["model_id", "effort", "system_prompt"];
 
 const EMPTY_OVERRIDE: NodeOverride = { model_id: null, effort: null, system_prompt: null };
 
+type RemediationField = keyof typeof REMEDIATION_DEFAULTS;
+
+/** A stored config: versions saved before the remediation agent lack its fields. */
+export type StoredAIConfig =
+  | RuntimeAIConfig
+  | EditableAIConfig
+  | (Omit<EditableAIConfig, RemediationField> & Partial<Pick<EditableAIConfig, RemediationField>>);
+
 /** The editable fields of a stored config (what PUT /admin/ai/config accepts). */
-export function editableOf(config: RuntimeAIConfig | EditableAIConfig): EditableAIConfig {
+export function editableOf(config: StoredAIConfig): EditableAIConfig {
   return {
     default_model_id: config.default_model_id,
     default_effort: config.default_effort,
@@ -90,11 +228,27 @@ export function editableOf(config: RuntimeAIConfig | EditableAIConfig): Editable
     monthly_ai_hard_stop_usd: config.monthly_ai_hard_stop_usd,
     daily_analysis_safety_limit: config.daily_analysis_safety_limit,
     max_triage_runs_per_day: config.max_triage_runs_per_day,
+    // Versions saved before the remediation agent lack these: fall back to the
+    // same defaults the server assumes, so a save never drops or resets them.
+    remediation_model_id: config.remediation_model_id ?? REMEDIATION_DEFAULTS.remediation_model_id,
+    max_remediations_per_month: config.max_remediations_per_month ?? REMEDIATION_DEFAULTS.max_remediations_per_month,
+    remediation_effort: config.remediation_effort ?? REMEDIATION_DEFAULTS.remediation_effort,
+    remediation_max_turns: config.remediation_max_turns ?? REMEDIATION_DEFAULTS.remediation_max_turns,
+    remediation_max_tokens: config.remediation_max_tokens ?? REMEDIATION_DEFAULTS.remediation_max_tokens,
     enabled_nodes: { ...config.enabled_nodes },
     node_overrides: Object.fromEntries(
       Object.entries(config.node_overrides).map(([node, o]) => [node, { ...EMPTY_OVERRIDE, ...o }]),
     ),
   };
+}
+
+/**
+ * Body of PUT /admin/ai/config: every editable field, the five remediation
+ * agent settings included (the server resets a missing field to its default).
+ */
+export function toSaveRequest(draft: EditableAIConfig, expectedVersion: number, note?: string | null): SaveConfigRequest {
+  const trimmed = note?.trim();
+  return { config: editableOf(draft), expected_version: expectedVersion, note: trimmed ? trimmed : null };
 }
 
 export function overrideOf(config: EditableAIConfig, node: string): NodeOverride {
@@ -154,6 +308,11 @@ export function flatten(config: EditableAIConfig, graph: GraphStructure): Flat {
     monthly_ai_hard_stop_usd: config.monthly_ai_hard_stop_usd,
     daily_analysis_safety_limit: config.daily_analysis_safety_limit,
     max_triage_runs_per_day: config.max_triage_runs_per_day,
+    remediation_model_id: config.remediation_model_id,
+    max_remediations_per_month: config.max_remediations_per_month,
+    remediation_effort: config.remediation_effort,
+    remediation_max_turns: config.remediation_max_turns,
+    remediation_max_tokens: config.remediation_max_tokens,
   };
   for (const node of graph.optional_nodes) flat[`enabled_nodes.${node}`] = nodeEnabled(config, graph, node);
   for (const node of graph.llm_nodes) {
@@ -198,7 +357,7 @@ export function fieldLabel(field: string, graph: GraphStructure): string {
   if (parts[0] === "node_overrides" && parts[1] && parts[2]) {
     return `${label(parts[1])} · ${parts[2].replace(/_/g, " ").replace("model id", "model")}`;
   }
-  return field.replace(/_/g, " ").replace("default model id", "default model");
+  return field.replace(/_/g, " ").replace(/ model id$/, " model");
 }
 
 export type NodeRunState = "executed" | "skipped" | "error" | "not_reached";

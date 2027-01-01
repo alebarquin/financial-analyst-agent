@@ -2219,6 +2219,19 @@ h3 {
   background: linear-gradient(140deg, rgba(111, 53, 255, 0.14), rgba(46, 194, 245, 0.06));
 }
 
+.model-card.disabled {
+  opacity: 0.55;
+  border-style: dashed;
+}
+
+.model-card.disabled:hover {
+  border-color: var(--border);
+}
+
+.model-card.disabled .model-pick {
+  cursor: not-allowed;
+}
+
 .model-pick {
   display: flex;
   flex-direction: column;
@@ -2744,6 +2757,16 @@ h3 {
 .incident-times svg {
   vertical-align: -2px;
   margin-right: 0.2rem;
+}
+
+.remediation-bar {
+  padding-left: 1.5rem;
+}
+
+@media (max-width: 560px) {
+  .remediation-bar {
+    padding-left: 0;
+  }
 }
 
 .incident-detail {

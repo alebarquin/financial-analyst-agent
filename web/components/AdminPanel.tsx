@@ -35,6 +35,8 @@ import {
   editableOf,
   fieldLabel,
   modelsUsed,
+  remediationErrors,
+  toSaveRequest,
 } from "@/lib/adminConfig";
 import { formatCostUsd, formatCount, formatDateTime, formatRelative, friendlyModelName } from "@/lib/format";
 import { budgetFillClass } from "@/lib/budget";
@@ -53,6 +55,7 @@ import type {
   TestModelResponse,
 } from "@/lib/types";
 import { useAuth } from "./AuthProvider";
+import { RemediationAdminSection, RemediationConfigCard } from "./RemediationAdminSection";
 import { TriageAdminSection } from "./TriageAdminSection";
 import { LangGraphViewer, type TraceSelection, type TraceSource } from "./LangGraphViewer";
 import { ErrorState, Skeleton } from "./ui";
@@ -421,7 +424,9 @@ function AdminWorkspace({ data: raw, tests, runTest, token, reload }: WorkspaceP
       const v = draft[name];
       const { min, max } = data.bounds[name];
       return !Number.isInteger(v) || v < min || v > max;
-    }) || costErrors(draft, data.bounds).length > 0;
+    }) ||
+    costErrors(draft, data.bounds).length > 0 ||
+    remediationErrors(draft, data.bounds, data.remediation_models).length > 0;
   const used = modelsUsed(draft, data.graph);
   const blocked = used.filter((m) => {
     const t = tests[m];
@@ -545,6 +550,8 @@ function AdminWorkspace({ data: raw, tests, runTest, token, reload }: WorkspaceP
       </section>
 
       <TriageAdminSection token={token} spendState={data.spend.state} onRunFinished={onTriageRunFinished} />
+
+      <RemediationAdminSection token={token} />
 
       <VersionsSection data={data} active={active} token={token} reload={reload} />
     </>
@@ -798,6 +805,7 @@ function ModelBudgetSection({
         <RecentRunsTable runs={data.recent_runs} now={now} onPick={onPickRun} />
       </div>
       <CostControls data={data} draft={draft} setDraft={setDraft} />
+      <RemediationConfigCard data={data} draft={draft} setDraft={setDraft} />
     </section>
   );
 }
@@ -1037,10 +1045,8 @@ function DraftPanel({
     setBusy(true);
     setError(null);
     try {
-      await adminApi.saveConfig(
-        { config: draft, expected_version: data.config.version, note: note.trim() || null },
-        await token(),
-      );
+      // toSaveRequest serializes EVERY editable field (remediation settings included).
+      await adminApi.saveConfig(toSaveRequest(draft, data.config.version, note), await token());
       reload();
     } catch (err) {
       const e = err instanceof ApiRequestError ? err : null;
