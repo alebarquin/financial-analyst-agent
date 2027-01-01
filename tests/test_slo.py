@@ -153,11 +153,17 @@ def test_latency_slo_uses_the_percentile_rank_of_the_threshold():
     assert view["target_pct"] == 95.0
     assert view["burn_rates"]["1h"] == pytest.approx(0.6 / 0.05)
     assert view["burn_rates"]["5m"] == pytest.approx(12.0)
-    assert view["state"] == "ok"  # 12x is below the 14.4x fast threshold
-    for ago in range(300, 3601, 300):
-        series["lat_fast_pct"][END_EPOCH - ago] = 0.0
-    assert slo.compute(series, SETTINGS, END)[1]["state"] == "burning"
+    # 12x is below the 14.4x availability-style fast threshold, but above the
+    # latency burn alarm (6x in the last 5 minutes): burning.
+    assert view["state"] == "burning"
     assert "3,000 ms" in view["objective"]
+    # The last 5 minutes recovered: 1h burn 11x (< 14.4x), 5m burn 0x: ok.
+    series["lat_fast_pct"][END_EPOCH - 300] = 100.0
+    recovered = slo.compute(series, SETTINGS, END)[1]
+    assert recovered["burn_rates"]["1h"] == pytest.approx(11.0)
+    assert recovered["state"] == "ok"
+    # Availability ignores the latency-only condition.
+    assert slo.compute(series, SETTINGS, END)[0]["state"] == "ok"
 
 
 def test_freshness_tolerates_one_missed_run_but_not_two():
@@ -328,38 +334,52 @@ def test_triage_maps_the_slo_alarms():
     p = config.PROJECT
     assert tg.component_for_alarm(f"{p}-slo-api-availability-fast-burn", p) == "api"
     assert tg.component_for_alarm(f"{p}-slo-api-availability-slow-burn", p) == "api"
-    assert tg.component_for_alarm(f"{p}-slo-ingestion-freshness", p) == "scheduler"
-    for label in ("slo-api-availability-fast-burn", "slo-ingestion-freshness"):
+    assert tg.component_for_alarm(f"{p}-slo-api-latency-burn", p) == "api"
+    assert tg.component_for_alarm(f"{p}-slo-ingestion-freshness", p) != "scheduler"
+    for label in (
+        "slo-api-availability-fast-burn",
+        "slo-api-availability-slow-burn",
+        "slo-api-latency-burn",
+    ):
         assert label in incidents.ALARM_TITLES
+    assert "slo-ingestion-freshness" not in incidents.ALARM_TITLES
     summary = tg.metric_math_summary(
         [
             {
-                "Id": "ratio_long",
+                "Id": "fast",
                 "MetricStat": {
-                    "Metric": {"Namespace": "AWS/ApiGateway", "MetricName": "5xx"},
-                    "Stat": "Average",
-                    "Period": 3600,
+                    "Metric": {"Namespace": "AWS/Lambda", "MetricName": "Duration"},
+                    "Stat": "PR(:3000)",
+                    "Period": 60,
                 },
             },
-            {"Id": "burning", "Expression": "IF(a > 14.4 AND b > 14.4, 1, 0)"},
+            {"Id": "burn", "Expression": "(100 - fast) / 5.0"},
         ]
     )
     assert summary == [
-        "ratio_long = AWS/ApiGateway/5xx Average over 3600s",
-        "burning = IF(a > 14.4 AND b > 14.4, 1, 0)",
+        "fast = AWS/Lambda/Duration PR(:3000) over 60s",
+        "burn = (100 - fast) / 5.0",
     ]
 
 
 def test_every_slo_alarm_name_is_mapped():
-    tf_names = {"slo-api-availability-fast-burn", "slo-api-availability-slow-burn"}
-    tf_names.add("slo-ingestion-freshness")
+    tf_names = {
+        "slo-api-availability-fast-burn",
+        "slo-api-availability-slow-burn",
+        "slo-api-latency-burn",
+    }
     prefix = f"{config.PROJECT}-"
     code_names = {n.removeprefix(prefix) for names in slo.ALARMS.values() for n in names}
     assert tf_names <= code_names
     assert tf_names <= set(tg.ALARM_COMPONENTS)
+    assert f"{config.PROJECT}-slo-api-latency-burn" in slo.ALARMS["api-latency"]
+    # Freshness is an SLO without an alarm of its own.
+    assert slo.ALARMS["ingestion-freshness"] == []
+    assert not any("freshness" in name for name in tg.ALARM_COMPONENTS)
     text = _read(SLO_TF)
     assert 'alarm_name        = "${var.project}-slo-api-availability-${each.key}-burn"' in text
-    assert 'alarm_name        = "${var.project}-slo-ingestion-freshness"' in text
+    assert 'alarm_name        = "${var.project}-slo-api-latency-burn"' in text
+    assert "slo-ingestion-freshness" not in text
     assert re.search(r"fast = \{", text) and re.search(r"slow = \{", text)
 
 
@@ -372,16 +392,25 @@ def test_targets_match_the_terraform_defaults():
     )
     assert float(_default(MODULES / "slo" / "variables.tf", "fast_burn_rate")) == slo.FAST_BURN_RATE
     assert float(_default(MODULES / "slo" / "variables.tf", "slow_burn_rate")) == slo.SLOW_BURN_RATE
-    assert (
-        int(_default(MODULES / "slo" / "variables.tf", "freshness_max_age_hours"))
-        == slo.FRESHNESS_MAX_AGE_HOURS
-    )
+    slo_vars = MODULES / "slo" / "variables.tf"
+    assert float(_default(slo_vars, "latency_target")) == slo.LATENCY_TARGET
+    assert int(_default(slo_vars, "latency_threshold_ms")) == slo.LATENCY_THRESHOLD_MS
+    assert float(_default(slo_vars, "latency_burn_rate")) == slo.LATENCY_BURN_RATE
+    assert int(_default(slo_vars, "latency_period_seconds")) == slo.LATENCY_ALARM_PERIOD
+    assert int(_default(slo_vars, "latency_windows")) == slo.LATENCY_ALARM_WINDOWS
+    assert 'variable "freshness_max_age_hours"' not in _read(slo_vars)
     obs = MODULES / "observability" / "variables.tf"
     assert float(_default(obs, "slo_availability_target")) == slo.AVAILABILITY_TARGET
     assert float(_default(obs, "slo_latency_target")) == slo.LATENCY_TARGET
     assert int(_default(obs, "slo_latency_threshold_ms")) == slo.LATENCY_THRESHOLD_MS
     assert float(_default(obs, "slo_fast_burn_rate")) == slo.FAST_BURN_RATE
     assert float(_default(obs, "slo_slow_burn_rate")) == slo.SLOW_BURN_RATE
+    assert float(_default(obs, "slo_latency_burn_rate")) == slo.LATENCY_BURN_RATE
+    assert int(_default(obs, "slo_latency_period_seconds")) == slo.LATENCY_ALARM_PERIOD
+    assert int(_default(obs, "slo_latency_windows")) == slo.LATENCY_ALARM_WINDOWS
+    # The API's 5-minute view of the 5 x 1 min latency alarm.
+    alarm_seconds = slo.LATENCY_ALARM_PERIOD * slo.LATENCY_ALARM_WINDOWS
+    assert slo.BURN_WINDOWS[slo.LATENCY_WINDOW] == alarm_seconds
     # Same threshold as the api-latency-p95 alarm, and the latency demo exceeds it.
     api_vars = MODULES / "api" / "variables.tf"
     assert int(_default(api_vars, "latency_p95_threshold_ms")) == slo.LATENCY_THRESHOLD_MS
@@ -391,12 +420,55 @@ def test_targets_match_the_terraform_defaults():
 def test_burn_windows_match_the_alarms():
     text = _read(SLO_TF)
     fast = text[text.index("fast = {") : text.index("slow = {")]
-    slow = text[text.index("slow = {") : text.index("scheduler_dimensions")]
-    assert "long_seconds  = 3600" in fast and "short_seconds = 300" in fast
-    assert "long_seconds  = 21600" in slow and "short_seconds = 1800" in slow
+    slow = text[text.index("slow = {") : text.index("api_alias_dimensions")]
+
+    def num(block: str, key: str) -> int:
+        return int(re.search(rf"{key}\s+=\s+(\d+)", block).group(1))
+
     assert slo.BURN_WINDOWS == {"5m": 300, "30m": 1800, "1h": 3600, "6h": 21600}
-    # Multi-window AND inside one alarm, via metric math IF().
-    assert "IF(burn_long > ${each.value.burn_rate} AND burn_short > ${each.value.burn_rate}" in text
+    # One period per alarm: period = short window, long window = period x windows.
+    assert num(fast, "period_seconds") == slo.BURN_WINDOWS["5m"]
+    assert num(fast, "period_seconds") * num(fast, "windows") == slo.BURN_WINDOWS["1h"]
+    assert num(slow, "period_seconds") == slo.BURN_WINDOWS["30m"]
+    assert num(slow, "period_seconds") * num(slow, "windows") == slo.BURN_WINDOWS["6h"]
+    # Every window must burn (M of M): the single-period form of the long-and-short AND.
+    burn = _alarm_blocks()["slo.availability_burn"]
+    assert "evaluation_periods  = each.value.windows" in burn
+    assert "datapoints_to_alarm = each.value.windows" in burn
+    assert "threshold           = each.value.burn_rate" in burn
+    assert 'treat_missing_data = "notBreaching"' in burn
+    latency = _alarm_blocks()["slo.latency_burn"]
+    assert "evaluation_periods  = var.latency_windows" in latency
+    assert "datapoints_to_alarm = var.latency_windows" in latency
+    assert 'stat        = "PR(:${var.latency_threshold_ms})"' in latency
+    assert 'expression  = "(100 - fast) / ${local.latency_budget_pct}"' in latency
+    assert 'treat_missing_data = "notBreaching"' in latency
+    # CloudWatch limit: evaluation range <= 1 day for periods under 1 hour.
+    for block in (fast, slow):
+        assert num(block, "period_seconds") * num(block, "windows") <= 86400
+    # No long-window query, no cross-window metric math left.
+    code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+    assert "IF(" not in code and "FILL(" not in code and "long_seconds" not in code
+
+
+_PERIOD = re.compile(r"(?m)^\s*period\s+=\s+(.+?)\s*$")
+
+
+def test_every_metric_alarm_uses_a_single_period():
+    """PutMetricAlarm: "All metrics in the alarm should have the same period" (CD of PR #24)."""
+    blocks = _alarm_blocks()
+    assert len(blocks) == 8  # 6 service alarm resources + 2 SLO alarm resources
+    for name, block in blocks.items():
+        periods = set(_PERIOD.findall(block))
+        assert len(periods) == 1, (name, periods)
+        if "metric_query {" in block:
+            # Exactly one metric query returns data; every metric {} has a period.
+            assert block.count("return_data = true") == 1, name
+            assert block.count("metric {") == len(_PERIOD.findall(block)), name
+    # for_each alarms: one period per instance.
+    text = _read(SLO_TF)
+    burn_alarms = text[text.index("burn_alarms = {") : text.index("api_alias_dimensions")]
+    assert burn_alarms.count("period_seconds") == 2 and burn_alarms.count("windows        =") == 2
 
 
 def _alarm_blocks() -> dict[str, str]:
@@ -414,14 +486,22 @@ def test_alarm_budget_three_new_alarms_no_composites_no_custom_metrics():
     blocks = _alarm_blocks()
     # 7 service alarms (api 2, ingestion 2 + 2 via for_each, agent 1) + 3 SLO alarms.
     slo_blocks = {k: v for k, v in blocks.items() if k.startswith("slo.")}
-    assert set(slo_blocks) == {"slo.availability_burn", "slo.ingestion_freshness"}
+    assert set(slo_blocks) == {"slo.availability_burn", "slo.latency_burn"}
     fast_slow = slo_blocks["slo.availability_burn"]
     assert "for_each = local.burn_alarms" in fast_slow
     text = "".join(_read(p) for p in (MODULES / "slo").glob("*.tf"))
     assert text.count("fast = {") == 1 and text.count("slow = {") == 1
-    # Billed alarm metrics: 2 per burn alarm, 2 for freshness.
-    assert fast_slow.count("metric {") == 2
-    assert slo_blocks["slo.ingestion_freshness"].count("metric {") == 2
+    # Billed alarm metrics: 1 per SLO alarm (fast, slow, latency) + 1 per service
+    # alarm (7) = 10, all inside the 10 free alarm metrics.
+    assert fast_slow.count("metric {") == 1
+    assert slo_blocks["slo.latency_burn"].count("metric {") == 1
+    service = {k: v for k, v in blocks.items() if not k.startswith("slo.")}
+    instances = sum(2 if "for_each" in v else 1 for v in service.values())
+    billed = sum(
+        max(1, v.count("metric {")) * (2 if "for_each" in v else 1) for v in service.values()
+    )
+    assert instances == 7 and billed == 7
+    assert billed + 2 + 1 == 10
     all_tf = "".join(_read(p) for p in (ROOT / "infra").rglob("*.tf"))
     assert "aws_cloudwatch_composite_alarm" not in all_tf
     assert "PutMetricData" not in text and "aws_cloudwatch_log_metric_filter" not in all_tf
@@ -442,7 +522,7 @@ def test_slo_alarms_route_to_triage_and_are_not_rollback_alarms():
     codedeploy = _read(DEV / "codedeploy.tf")
     assert "module.slo" not in codedeploy
     wiring = _read(DEV / "observability.tf")
-    assert "alerts_topic_arn        = module.alerts.topic_arn" in wiring
+    assert re.search(r"alerts_topic_arn\s+= module\.alerts\.topic_arn", wiring)
     assert "slo_alarm_names = module.slo.alarm_names" in wiring
 
 

@@ -71,7 +71,7 @@ ALARM_TITLES = {
     "transcripts-dlq-not-empty": "Failed transcript ingestions",
     "slo-api-availability-fast-burn": "API availability SLO: fast error-budget burn",
     "slo-api-availability-slow-burn": "API availability SLO: slow error-budget burn",
-    "slo-ingestion-freshness": "Ingestion freshness SLO: no successful run in 26 h",
+    "slo-api-latency-burn": "API latency SLO: error-budget burn",
     MANUAL_ALARM: "Manual health check",
 }
 COMPONENT_TITLES = {

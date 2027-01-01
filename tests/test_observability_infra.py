@@ -148,8 +148,13 @@ def test_dashboard_covers_the_required_areas():
         # SLO section: SLIs, error budget remaining, burn rates, SLO alarm states.
         'view                 = "singleValue"',
         "Error budget remaining (%)",
-        "ratio1h / ${local.availability_budget}",
+        # Burn rates on the alarms' own periods (5 min / 30 min availability,
+        # latency alarm window) plus the 1 h latency trend.
+        "ratio5m / ${local.availability_budget}",
+        "ratio30m / ${local.availability_budget}",
+        "(100 - fastalarm) / ${local.latency_budget_pct}",
         "(100 - fast1h) / ${local.latency_budget_pct}",
+        "var.slo_latency_burn_rate",
         "var.slo_alarm_names",
     ):
         assert metric in body, metric
@@ -213,7 +218,11 @@ _DASHBOARD_VARS = {
     "dlq_labels": ["filings-dlq", "transcripts-dlq"],
     "state_machine_arn": "arn:aws:states:us-east-1:123456789012:stateMachine:p",
     "alarm_names": ["p-api-errors", "p-filings-dlq-not-empty"],
-    "slo_alarm_names": ["p-slo-api-availability-fast-burn", "p-slo-ingestion-freshness"],
+    "slo_alarm_names": [
+        "p-slo-api-availability-fast-burn",
+        "p-slo-api-availability-slow-burn",
+        "p-slo-api-latency-burn",
+    ],
 }
 
 

@@ -1,6 +1,6 @@
 ###############################################################################
-# Service level objectives: three burn / freshness alarms, no composite alarm,
-# no custom metric.
+# Service level objectives: three burn-rate alarms, no composite alarm, no
+# custom metric.
 #
 # SLOs (30-day rolling window; the same numbers live in
 # src/financial_analyst/api/slo.py and tests/test_slo.py keeps them in sync):
@@ -10,57 +10,77 @@
 #                         (request-based form of "p95 < 3,000 ms"; same
 #                         threshold as the api-latency-p95 alarm)
 #   3. Ingestion freshness >= 95 % of the time the scheduled ingestion ran
-#                         successfully within the last 26 hours
+#                         successfully within the last 26 hours. Computed by
+#                         the API (GET /status/slo) and charted on the
+#                         dashboard; it has NO alarm of its own (see README).
 #
 # Alarms (names start with "<project>-slo-", so the existing EventBridge rule
 # "<project>-alarm-state-change" routes ALARM and OK to incident triage, and
 # the SNS topic policy lets them publish):
 #
-#   <project>-slo-api-availability-fast-burn   1h AND 5m windows, burn rate 14.4
-#   <project>-slo-api-availability-slow-burn   6h AND 30m windows, burn rate 6
-#   <project>-slo-ingestion-freshness          no successful run for 26 hours
+#   <project>-slo-api-availability-fast-burn  12 x 5 min  > 14.4x (1 h sustained)
+#   <project>-slo-api-availability-slow-burn  12 x 30 min > 6x    (6 h sustained)
+#   <project>-slo-api-latency-burn             5 x 1 min  > 6x    (5 min sustained)
 #
 # None of them is a CodeDeploy rollback alarm (modules/codedeploy only gets
-# the alias-scoped alarms of each service): a burn alarm measures a 1h-6h
+# the alias-scoped alarms of each service): a burn alarm measures an error
 # budget trend, not the health of a 10-minute canary.
 #
 # Burn-rate math (Google SRE workbook, "multiwindow, multi-burn-rate alerts"):
 #
-#   error budget      = 1 - target                    = 0.005 (0.5 %)
-#   error ratio (w)   = 5xx requests / requests over window w
-#   burn rate (w)     = error ratio (w) / error budget
+#   error budget      = 1 - target
+#   bad ratio (w)     = bad requests / requests over window w
+#   burn rate (w)     = bad ratio (w) / error budget
 #
 #   A burn rate of 1 spends exactly the whole budget in 30 days. 14.4 over 1h
 #   spends 2 % of the 30-day budget in that hour (14.4 * 1h / 720h); 6 over 6h
-#   spends 5 %. The long window makes the alert significant, the short window
-#   (1/12 of the long one) makes it reset within minutes once the errors stop.
-#   The alarm fires only when BOTH windows burn faster than the threshold:
+#   spends 5 %.
 #
-#     IF(burn_long > T AND burn_short > T, 1, 0) >= 1
+# ONE PERIOD PER ALARM. CloudWatch rejects an alarm whose metrics use
+# different periods ("All metrics in the alarm should have the same period"),
+# so the textbook "burn(long) > T AND burn(short) > T" cannot be one metric-math
+# alarm with a long-window and a short-window query. Each alarm therefore uses
+# the SHORT window as its period and expresses the long window as M-out-of-N:
 #
-#   which is the same as min(burn_long, burn_short) > T, evaluated inside one
-#   metric-math alarm (no composite alarm at $0.50/month).
+#   period = short window, evaluation_periods = datapoints_to_alarm = long / short
 #
-# Error ratio without extra metrics: every HTTP API request adds a 0 or a 1 to
-# the AWS/ApiGateway "5xx" metric, so its Average statistic over a window IS
-# the 5xx ratio of that window (5xx Sum / Count). One metric per window keeps
-# the billed alarm metrics at 2 per burn alarm.
+# i.e. the alarm fires only when EVERY short window inside the long window
+# burns faster than T. That is the standard single-alarm approximation of the
+# multi-window AND, and it is stricter than the textbook condition: a single
+# 5-minute spike that pushes the 1-hour average over T does not fire it, a
+# sustained burn does. The reset stays fast (the point of the short window):
+# the first short window below T (or without traffic, missing data =
+# notBreaching) breaks the 12-of-12 chain and the alarm returns to OK.
 #
-# Window alignment: each window is its own metric query (period = window). With
-# the default sliding evaluation window every query ends at the evaluation
-# time; FILL(long, REPEAT) carries the latest long-window value onto the
-# short-window timestamps in case CloudWatch returns them on different
-# timestamps, so both terms always describe the most recent window.
+# Latency burn alarm (demo-tuned): the latency SLO also has the page-level
+# api-latency-p95 alarm (2 minutes, CodeDeploy rollback alarm); this alarm
+# measures the latency ERROR BUDGET. Windows of 1 h / 6 h are too slow for a
+# live demo, so it uses 1-minute windows, 5 of 5 (5 minutes sustained) at 6x
+# (more than 30 % of the requests in every minute slower than 3,000 ms). An
+# injected api_latency fault (GET /companies sleeps 3.5 s) with steady page
+# loads fires it within ~6-8 minutes and it returns to OK within ~2-3 minutes
+# of the fault being cleared.
+#
+# Bad ratios without extra metrics:
+#   * availability: every HTTP API request adds a 0 or a 1 to the
+#     AWS/ApiGateway "5xx" metric, so its Average over a period IS the 5xx
+#     ratio of that period.
+#   * latency: the percentile-rank statistic PR(:3000) of AWS/Lambda Duration
+#     (api live alias) is the % of invocations at or under 3,000 ms, so
+#     (100 - PR) / 5 is the burn rate (budget 5 % of requests).
+# One metric per alarm.
 #
 # Cost: CloudWatch bills standard alarms per alarm METRIC ($0.10 each per
-# month after the 10 free ones). The 7 existing alarms use 1 metric each;
-# these 3 add 2 + 2 + 2 = 6 alarm metrics (13 in total, 3 over the free tier:
-# about $0.30/month). No custom metric, no composite alarm, no Application
-# Signals (see README "Observability").
+# month after the 10 free ones; metric-math expressions are not billed). The 7
+# service alarms use 1 metric each, these 3 add 1 + 1 + 1: 10 alarm metrics,
+# all inside the free tier. No custom metric, no composite alarm, no
+# Application Signals (see README "Observability").
 ###############################################################################
 locals {
   # "0.0050": formatted so the expression text stays stable.
-  budget = format("%.4f", 1 - var.availability_target)
+  availability_budget = format("%.4f", 1 - var.availability_target)
+  # "5.0": the latency budget in % of requests (PR() returns a percentage).
+  latency_budget_pct = format("%.1f", 100 * (1 - var.latency_target))
 
   # 5xx ratio of the HTTP API (all routes, the $default stage is the only one).
   api_5xx = {
@@ -69,26 +89,27 @@ locals {
     dimensions  = { ApiId = var.api_id }
   }
 
+  # Long window = period x windows: 300 s x 12 = 1 h; 1,800 s x 12 = 6 h.
   burn_alarms = {
     fast = {
-      long_seconds  = 3600
-      short_seconds = 300
-      burn_rate     = var.fast_burn_rate
-      windows       = "1h + 5m"
-      budget_spent  = "2 %"
+      period_seconds = 300
+      windows        = 12
+      burn_rate      = var.fast_burn_rate
+      description    = "every 5-minute window of the last hour (12 of 12)"
+      budget_spent   = "2 % of the 30-day budget per hour"
     }
     slow = {
-      long_seconds  = 21600
-      short_seconds = 1800
-      burn_rate     = var.slow_burn_rate
-      windows       = "6h + 30m"
-      budget_spent  = "5 %"
+      period_seconds = 1800
+      windows        = 12
+      burn_rate      = var.slow_burn_rate
+      description    = "every 30-minute window of the last 6 hours (12 of 12)"
+      budget_spent   = "5 % of the 30-day budget per 6 hours"
     }
   }
 
-  scheduler_dimensions = {
-    FunctionName = var.scheduler_function_name
-    Resource     = "${var.scheduler_function_name}:${var.scheduler_alias_name}"
+  api_alias_dimensions = {
+    FunctionName = var.api_function_name
+    Resource     = "${var.api_function_name}:${var.api_alias_name}"
   }
 }
 
@@ -96,19 +117,18 @@ resource "aws_cloudwatch_metric_alarm" "availability_burn" {
   for_each = local.burn_alarms
 
   alarm_name        = "${var.project}-slo-api-availability-${each.key}-burn"
-  alarm_description = "SLO: API availability ${var.availability_target * 100} % over 30 days. The 5xx error budget burns faster than ${each.value.burn_rate}x in BOTH the ${each.value.windows} windows (${each.value.budget_spent} of the 30-day budget per long window). Incident trigger only, never a CodeDeploy rollback alarm."
+  alarm_description = "SLO: API availability ${var.availability_target * 100} % over 30 days. The 5xx error budget burns faster than ${each.value.burn_rate}x in ${each.value.description}: ${each.value.budget_spent}. Single-period approximation of the multi-window burn-rate alert. Incident trigger only, never a CodeDeploy rollback alarm."
 
-  # burn = IF(long > T AND short > T, 1, 0); alarm when burn >= 1.
-  comparison_operator = "GreaterThanOrEqualToThreshold"
-  threshold           = 1
-  evaluation_periods  = 1
-  datapoints_to_alarm = 1
-  # No requests in the short window = no datapoint = not burning (fast reset).
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = each.value.burn_rate
+  evaluation_periods  = each.value.windows
+  datapoints_to_alarm = each.value.windows
+  # No requests in a window = no datapoint = not burning (fast reset).
   treat_missing_data = "notBreaching"
 
   metric_query {
-    id          = "ratio_long"
-    label       = "5xx ratio, long window"
+    id          = "ratio"
+    label       = "5xx ratio"
     return_data = false
 
     metric {
@@ -116,42 +136,14 @@ resource "aws_cloudwatch_metric_alarm" "availability_burn" {
       metric_name = local.api_5xx.metric_name
       dimensions  = local.api_5xx.dimensions
       stat        = "Average"
-      period      = each.value.long_seconds
+      period      = each.value.period_seconds
     }
   }
 
   metric_query {
-    id          = "ratio_short"
-    label       = "5xx ratio, short window"
-    return_data = false
-
-    metric {
-      namespace   = local.api_5xx.namespace
-      metric_name = local.api_5xx.metric_name
-      dimensions  = local.api_5xx.dimensions
-      stat        = "Average"
-      period      = each.value.short_seconds
-    }
-  }
-
-  metric_query {
-    id          = "burn_long"
-    label       = "Burn rate, long window"
-    expression  = "FILL(ratio_long, REPEAT) / ${local.budget}"
-    return_data = false
-  }
-
-  metric_query {
-    id          = "burn_short"
-    label       = "Burn rate, short window"
-    expression  = "ratio_short / ${local.budget}"
-    return_data = false
-  }
-
-  metric_query {
-    id          = "burning"
-    label       = "Both windows above ${each.value.burn_rate}x (1 = burning)"
-    expression  = "IF(burn_long > ${each.value.burn_rate} AND burn_short > ${each.value.burn_rate}, 1, 0)"
+    id          = "burn"
+    label       = "Availability burn rate (${each.value.period_seconds / 60} min windows)"
+    expression  = "ratio / ${local.availability_budget}"
     return_data = true
   }
 
@@ -159,52 +151,35 @@ resource "aws_cloudwatch_metric_alarm" "availability_burn" {
   ok_actions    = [var.alerts_topic_arn]
 }
 
-# Freshness: the daily scheduler (EventBridge Scheduler -> scheduler:live)
-# must finish at least one invocation without a Lambda error in any 26-hour
-# span. Hourly buckets of successful runs (Invocations - Errors); the alarm
-# fires only when ALL 26 buckets are below 1. Missing data (no invocation at
-# all) is breaching on purpose: a deleted or disabled schedule must alarm.
-# 3,600 s x 26 = 26 h, inside the 7-day limit of alarms with a >= 1 h period.
-resource "aws_cloudwatch_metric_alarm" "ingestion_freshness" {
-  alarm_name        = "${var.project}-slo-ingestion-freshness"
-  alarm_description = "SLO: ingestion freshness. The scheduled ingestion (${var.scheduler_function_name}:${var.scheduler_alias_name}) has not completed a successful run for ${var.freshness_max_age_hours} hours (missed schedule, disabled rule or every run failing). Incident trigger only, never a CodeDeploy rollback alarm."
+resource "aws_cloudwatch_metric_alarm" "latency_burn" {
+  alarm_name        = "${var.project}-slo-api-latency-burn"
+  alarm_description = "SLO: API latency, ${var.latency_target * 100} % of requests in <= ${var.latency_threshold_ms} ms over 30 days. The latency error budget burns faster than ${var.latency_burn_rate}x (more than ${format("%g", var.latency_burn_rate * 100 * (1 - var.latency_target))} % of the requests slower than ${var.latency_threshold_ms} ms) in every ${var.latency_period_seconds / 60}-minute window for ${var.latency_windows} windows in a row. Incident trigger only, never a CodeDeploy rollback alarm."
 
-  comparison_operator = "LessThanThreshold"
-  threshold           = 1
-  evaluation_periods  = var.freshness_max_age_hours
-  datapoints_to_alarm = var.freshness_max_age_hours
-  treat_missing_data  = "breaching"
+  comparison_operator = "GreaterThanThreshold"
+  threshold           = var.latency_burn_rate
+  evaluation_periods  = var.latency_windows
+  datapoints_to_alarm = var.latency_windows
+  # No invocations in a window = no datapoint = not burning (fast reset).
+  treat_missing_data = "notBreaching"
 
   metric_query {
-    id          = "runs"
+    id          = "fast"
+    label       = "% of API requests <= ${var.latency_threshold_ms} ms"
     return_data = false
 
     metric {
       namespace   = "AWS/Lambda"
-      metric_name = "Invocations"
-      dimensions  = local.scheduler_dimensions
-      stat        = "Sum"
-      period      = 3600
+      metric_name = "Duration"
+      dimensions  = local.api_alias_dimensions
+      stat        = "PR(:${var.latency_threshold_ms})"
+      period      = var.latency_period_seconds
     }
   }
 
   metric_query {
-    id          = "failed"
-    return_data = false
-
-    metric {
-      namespace   = "AWS/Lambda"
-      metric_name = "Errors"
-      dimensions  = local.scheduler_dimensions
-      stat        = "Sum"
-      period      = 3600
-    }
-  }
-
-  metric_query {
-    id          = "succeeded"
-    label       = "Successful scheduler runs per hour"
-    expression  = "FILL(runs, 0) - FILL(failed, 0)"
+    id          = "burn"
+    label       = "Latency burn rate (${var.latency_period_seconds / 60} min windows)"
+    expression  = "(100 - fast) / ${local.latency_budget_pct}"
     return_data = true
   }
 

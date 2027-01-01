@@ -13,13 +13,13 @@ variable "api_id" {
   type        = string
 }
 
-variable "scheduler_function_name" {
-  description = "Daily scheduler Lambda (freshness SLO)."
+variable "api_function_name" {
+  description = "Dashboard API Lambda (latency SLO: AWS/Lambda Duration)."
   type        = string
 }
 
-variable "scheduler_alias_name" {
-  description = "Alias the schedule invokes (metrics scoped to Resource = <function>:<alias>)."
+variable "api_alias_name" {
+  description = "Alias API Gateway invokes (metrics scoped to Resource = <function>:<alias>)."
   type        = string
 }
 
@@ -35,24 +35,58 @@ variable "availability_target" {
 }
 
 variable "fast_burn_rate" {
-  description = "Fast-burn threshold (1h + 5m windows): 14.4 = 2 % of the 30-day budget per hour."
+  description = "Fast-burn threshold (12 x 5 min windows = 1 h sustained): 14.4 = 2 % of the 30-day budget per hour."
   type        = number
   default     = 14.4
 }
 
 variable "slow_burn_rate" {
-  description = "Slow-burn threshold (6h + 30m windows): 6 = 5 % of the 30-day budget per 6 hours."
+  description = "Slow-burn threshold (12 x 30 min windows = 6 h sustained): 6 = 5 % of the 30-day budget per 6 hours."
   type        = number
   default     = 6
 }
 
-variable "freshness_max_age_hours" {
-  description = "Maximum age of the last successful scheduled ingestion (daily schedule + 2 h slack)."
+variable "latency_target" {
+  description = "API latency SLO target (fraction of requests at or under latency_threshold_ms over 30 days)."
   type        = number
-  default     = 26
+  default     = 0.95
 
   validation {
-    condition     = var.freshness_max_age_hours >= 1 && var.freshness_max_age_hours <= 168 && floor(var.freshness_max_age_hours) == var.freshness_max_age_hours
-    error_message = "freshness_max_age_hours must be a whole number of hours between 1 and 168 (alarm limit: 7 days)."
+    condition     = var.latency_target > 0.5 && var.latency_target < 1
+    error_message = "latency_target must be between 0.5 and 1 (exclusive)."
+  }
+}
+
+variable "latency_threshold_ms" {
+  description = "API latency SLO threshold (the api-latency-p95 alarm threshold)."
+  type        = number
+  default     = 3000
+}
+
+variable "latency_burn_rate" {
+  description = "Latency burn-rate threshold: 6 = more than 30 % of the requests slower than the threshold (budget 5 %)."
+  type        = number
+  default     = 6
+}
+
+variable "latency_period_seconds" {
+  description = "Latency burn alarm window (the alarm period). Short on purpose: the alarm must fire and reset within minutes in a live demo."
+  type        = number
+  default     = 60
+
+  validation {
+    condition     = var.latency_period_seconds >= 60 && var.latency_period_seconds % 60 == 0
+    error_message = "latency_period_seconds must be a multiple of 60."
+  }
+}
+
+variable "latency_windows" {
+  description = "Consecutive latency windows that must all burn (evaluation_periods = datapoints_to_alarm): 5 x 60 s = 5 minutes sustained."
+  type        = number
+  default     = 5
+
+  validation {
+    condition     = var.latency_windows >= 1 && var.latency_windows <= 10 && floor(var.latency_windows) == var.latency_windows
+    error_message = "latency_windows must be a whole number between 1 and 10."
   }
 }

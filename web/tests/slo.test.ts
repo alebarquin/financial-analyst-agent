@@ -5,6 +5,7 @@ import { api } from "../lib/api";
 import {
   budgetBarClass,
   budgetBarWidth,
+  burnAlarmText,
   burnHot,
   burnThreshold,
   formatBurn,
@@ -111,6 +112,18 @@ describe("SLO helpers", () => {
     assert.equal(burnHot(THRESHOLDS, "1h", 10), false);
     assert.equal(burnHot(THRESHOLDS, "6h", 10), true);
     assert.equal(burnHot(THRESHOLDS, "6h", null), false);
+  });
+
+  test("alarm text describes the single-period burn alarms", () => {
+    assert.equal(
+      burnAlarmText(THRESHOLDS),
+      "Availability alarms fire at 14.4x in every 5 min window for 1 h and 6x in every 30 min window for 6 h.",
+    );
+    assert.equal(
+      burnAlarmText({ ...THRESHOLDS, latency_burn_rate: 6, latency_alarm_minutes: 5 }),
+      "Availability alarms fire at 14.4x in every 5 min window for 1 h and 6x in every 30 min window for 6 h; " +
+        "the latency alarm at 6x in every minute for 5 min.",
+    );
   });
 
   test("SLI detail", () => {

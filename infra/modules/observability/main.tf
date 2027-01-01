@@ -44,7 +44,7 @@ locals {
       properties = {
         markdown = join("\n", [
           "## SLOs (rolling 30 days) and error budgets",
-          "**Availability** >= ${var.slo_availability_target * 100} % non-5xx HTTP API requests | **Latency** >= ${var.slo_latency_target * 100} % of API requests <= ${var.slo_latency_threshold_ms} ms (p95 < ${var.slo_latency_threshold_ms} ms) | **Freshness** a successful scheduled ingestion within the last 26 h. Burn rate 1 = the whole budget in 30 days; alarms page at 14.4x (1h AND 5m) and 6x (6h AND 30m). Budget exhausted = freeze non-essential changes (README).",
+          "**Availability** >= ${var.slo_availability_target * 100} % non-5xx HTTP API requests | **Latency** >= ${var.slo_latency_target * 100} % of API requests <= ${var.slo_latency_threshold_ms} ms (p95 < ${var.slo_latency_threshold_ms} ms) | **Freshness** a successful scheduled ingestion within the last 26 h (no alarm; computed by GET /status/slo). Burn rate 1 = the whole budget in 30 days. Alarms: availability ${var.slo_fast_burn_rate}x in every 5 min window for 1 h (12 of 12) and ${var.slo_slow_burn_rate}x in every 30 min window for 6 h (12 of 12); latency ${var.slo_latency_burn_rate}x in every ${var.slo_latency_period_seconds / 60} min window for ${var.slo_latency_windows} windows in a row. Budget exhausted = freeze non-essential changes (README).",
         ])
       }
     },
@@ -116,14 +116,16 @@ locals {
       width  = 12
       height = 6
       properties = {
-        title  = "API availability: error-budget burn rate (1h, 6h)"
+        # The alarms' own metrics: one period per alarm (5 min fast, 30 min
+        # slow); an alarm fires when 12 consecutive points are above its line.
+        title  = "API availability: error-budget burn rate per 5 min (fast alarm) and per 30 min (slow alarm)"
         region = var.region
         view   = "timeSeries"
         metrics = [
-          ["AWS/ApiGateway", "5xx", "ApiId", var.api_id, { id = "ratio1h", stat = "Average", period = 3600, visible = false }],
-          ["AWS/ApiGateway", "5xx", "ApiId", var.api_id, { id = "ratio6h", stat = "Average", period = 21600, visible = false }],
-          [{ expression = "ratio1h / ${local.availability_budget}", label = "Burn rate, 1h window", id = "burn1h", color = "#d62728" }],
-          [{ expression = "ratio6h / ${local.availability_budget}", label = "Burn rate, 6h window", id = "burn6h", color = "#ff7f0e" }],
+          ["AWS/ApiGateway", "5xx", "ApiId", var.api_id, { id = "ratio5m", stat = "Average", period = 300, visible = false }],
+          ["AWS/ApiGateway", "5xx", "ApiId", var.api_id, { id = "ratio30m", stat = "Average", period = 1800, visible = false }],
+          [{ expression = "ratio5m / ${local.availability_budget}", label = "Burn rate, 5 min windows", id = "burn5m", color = "#d62728" }],
+          [{ expression = "ratio30m / ${local.availability_budget}", label = "Burn rate, 30 min windows", id = "burn30m", color = "#ff7f0e" }],
         ]
         annotations = {
           horizontal = [
@@ -141,19 +143,19 @@ locals {
       width  = 12
       height = 6
       properties = {
-        title  = "API latency: error-budget burn rate (1h, 6h) of requests slower than ${var.slo_latency_threshold_ms} ms"
+        # The latency burn alarm's own metric (1 min windows) plus the 1 h trend.
+        title  = "API latency: error-budget burn rate of requests slower than ${var.slo_latency_threshold_ms} ms (alarm windows and 1h)"
         region = var.region
         view   = "timeSeries"
         metrics = [
+          ["AWS/Lambda", "Duration", "FunctionName", var.api_function_name, "Resource", local.api_alias_resource, { id = "fastalarm", stat = local.latency_stat, period = var.slo_latency_period_seconds, visible = false }],
           ["AWS/Lambda", "Duration", "FunctionName", var.api_function_name, "Resource", local.api_alias_resource, { id = "fast1h", stat = local.latency_stat, period = 3600, visible = false }],
-          ["AWS/Lambda", "Duration", "FunctionName", var.api_function_name, "Resource", local.api_alias_resource, { id = "fast6h", stat = local.latency_stat, period = 21600, visible = false }],
-          [{ expression = "(100 - fast1h) / ${local.latency_budget_pct}", label = "Burn rate, 1h window", id = "burn1h", color = "#d62728" }],
-          [{ expression = "(100 - fast6h) / ${local.latency_budget_pct}", label = "Burn rate, 6h window", id = "burn6h", color = "#ff7f0e" }],
+          [{ expression = "(100 - fastalarm) / ${local.latency_budget_pct}", label = "Burn rate, ${var.slo_latency_period_seconds / 60} min windows (alarm)", id = "burnalarm", color = "#d62728" }],
+          [{ expression = "(100 - fast1h) / ${local.latency_budget_pct}", label = "Burn rate, 1h window", id = "burn1h", color = "#ff7f0e" }],
         ]
         annotations = {
           horizontal = [
-            { label = "Fast burn (${var.slo_fast_burn_rate}x)", value = var.slo_fast_burn_rate, color = "#d62728" },
-            { label = "Slow burn (${var.slo_slow_burn_rate}x)", value = var.slo_slow_burn_rate, color = "#ff7f0e" },
+            { label = "Latency burn alarm (${var.slo_latency_burn_rate}x)", value = var.slo_latency_burn_rate, color = "#d62728" },
           ]
         }
         yAxis = { left = { min = 0 } }
@@ -166,7 +168,7 @@ locals {
       width  = 12
       height = 4
       properties = {
-        title  = "SLO alarms (burn rate + freshness; incident triggers, not rollback alarms)"
+        title  = "SLO burn-rate alarms (incident triggers, not rollback alarms)"
         alarms = [for name in var.slo_alarm_names : "${local.alarm_arn}${name}"]
         sortBy = "stateUpdatedTimestamp"
       }

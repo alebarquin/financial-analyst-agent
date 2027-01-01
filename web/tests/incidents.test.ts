@@ -231,6 +231,9 @@ describe("incident helpers", () => {
     assert.equal(PROJECT_ALARMS.length, 10);
     assert.ok(PROJECT_ALARMS.every((a) => alarmFullName(a.label).startsWith("financial-analyst-agent-")));
     assert.equal(alarmFullName("api-latency-p95"), "financial-analyst-agent-api-latency-p95");
+    const labels = PROJECT_ALARMS.map((a) => a.label);
+    assert.ok(labels.includes("slo-api-latency-burn"));
+    assert.ok(!labels.includes("slo-ingestion-freshness"));
     assert.equal(alarmFullName(MANUAL_HEALTH_CHECK), MANUAL_HEALTH_CHECK);
     assert.deepEqual(
       FAULT_MODES.map((m) => m.mode),

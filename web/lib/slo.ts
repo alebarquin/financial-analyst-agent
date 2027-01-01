@@ -57,6 +57,18 @@ export function burnThreshold(t: SloStatusResponse["thresholds"], window: BurnWi
   return null;
 }
 
+/**
+ * When the burn alarms fire. CloudWatch alarms use one period each, so the
+ * long window is "every short window inside it" (12 x 5 min = 1 h, 12 x 30 min = 6 h).
+ */
+export function burnAlarmText(t: SloStatusResponse["thresholds"]): string {
+  const availability =
+    `Availability alarms fire at ${t.fast_burn_rate}x in every 5 min window for 1 h ` +
+    `and ${t.slow_burn_rate}x in every 30 min window for 6 h`;
+  if (t.latency_burn_rate === undefined || t.latency_alarm_minutes === undefined) return `${availability}.`;
+  return `${availability}; the latency alarm at ${t.latency_burn_rate}x in every minute for ${t.latency_alarm_minutes} min.`;
+}
+
 /** True when this window alone is above its alarm threshold. */
 export function burnHot(t: SloStatusResponse["thresholds"], window: BurnWindow, value: number | null): boolean {
   const threshold = burnThreshold(t, window);

@@ -9,17 +9,19 @@ locals {
   observability_dashboard_name = "${var.project}-observability"
 }
 
-# SLOs: 3 alarms (2 availability burn-rate alarms + 1 freshness alarm), all
-# incident triggers through the existing "<project>-alarm-state-change" rule.
-# Deliberately NOT passed to modules/codedeploy (not rollback alarms).
+# SLOs: 3 burn-rate alarms (availability fast + slow, latency), all incident
+# triggers through the existing "<project>-alarm-state-change" rule.
+# Deliberately NOT passed to modules/codedeploy (not rollback alarms). The
+# ingestion freshness SLO has no alarm: GET /status/slo and the dashboard
+# compute it.
 module "slo" {
   source = "../../modules/slo"
 
-  project                 = var.project
-  alerts_topic_arn        = module.alerts.topic_arn
-  api_id                  = module.api.api_id
-  scheduler_function_name = module.ingestion.scheduler_function_name
-  scheduler_alias_name    = module.ingestion.scheduler_alias_name
+  project           = var.project
+  alerts_topic_arn  = module.alerts.topic_arn
+  api_id            = module.api.api_id
+  api_function_name = module.api.function_name
+  api_alias_name    = module.api.alias_name
 }
 
 module "observability" {

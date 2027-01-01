@@ -29,7 +29,7 @@ export const PROJECT_ALARMS: { label: string; title: string }[] = [
   { label: "transcripts-dlq-not-empty", title: "Failed transcript ingestions" },
   { label: "slo-api-availability-fast-burn", title: "API availability SLO: fast burn" },
   { label: "slo-api-availability-slow-burn", title: "API availability SLO: slow burn" },
-  { label: "slo-ingestion-freshness", title: "Ingestion freshness SLO" },
+  { label: "slo-api-latency-burn", title: "API latency SLO: burn" },
 ];
 
 export function alarmFullName(label: string): string {
