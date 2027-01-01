@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
-from financial_analyst.agent import handler
+from financial_analyst.agent import guardrails, handler
 from financial_analyst.ingest import worker
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -65,3 +66,252 @@ def test_bedrock_permissions_are_scoped_to_the_configured_models():
     assert "inference-profile/${m}" in iam and "foundation-model/" in iam
     assert '"bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"' in iam
     assert "foundation-model/*" not in iam and "inference-profile/*" not in iam
+
+
+# ---------------------------------------------------------------------------
+# Incident triage
+# ---------------------------------------------------------------------------
+OIDC = ROOT / "infra" / "modules" / "github-oidc-roles"
+DEV = ROOT / "infra" / "envs" / "dev"
+INGESTION = ROOT / "infra" / "modules" / "ingestion"
+BOUNDARY_LIMIT = 6_144  # AWS managed policy size limit (whitespace not counted)
+
+
+def _statement(text: str, sid: str) -> str:
+    match = re.search(rf'sid\s+=\s+"{sid}"(.*?)\n  }}', text, re.DOTALL)
+    assert match, sid
+    return match.group(1)
+
+
+def test_alarm_state_change_rule_on_the_default_bus_starts_a_triage():
+    events = _read("events.tf")
+    rule = events[events.index('resource "aws_cloudwatch_event_rule" "alarm_state_change"') :]
+    rule = rule[: rule.index("\n}\n")]
+    assert 'name        = "${var.project}-alarm-state-change"' in rule
+    assert "event_bus_name" not in rule  # the default bus (CloudWatch publishes there)
+    assert 'source        = ["aws.cloudwatch"]' in rule
+    assert '"detail-type" = ["CloudWatch Alarm State Change"]' in rule
+    assert 'alarmName = [{ prefix = "${var.project}-" }]' in rule
+    assert 'state     = { value = ["ALARM", "OK"] }' in rule
+    target = events[events.index('resource "aws_cloudwatch_event_target" "triage"') :]
+    assert "arn       = aws_sfn_state_machine.analyst.arn" in target
+    assert "role_arn  = aws_iam_role.events.arn" in target
+    for path in (
+        'alarm_name      = "$.detail.alarmName"',
+        'state_value     = "$.detail.state.value"',
+        'previous_state  = "$.detail.previousState.value"',
+        'alarm_reason    = "$.detail.state.reason"',
+        'state_timestamp = "$.detail.state.timestamp"',
+    ):
+        assert path in target, path
+    template = re.search(r"<<-EOT\n\s*(\{.*\})\n\s*EOT", target).group(1)
+    filled = re.sub(r"<([a-z_]+)>", r'"\1"', template)
+    payload = json.loads(filled)
+    assert payload == {
+        "kind": "triage",
+        "alarm_name": "alarm_name",
+        "state_value": "state_value",
+        "previous_state": "previous_state",
+        "alarm_reason": "alarm_reason",
+        "state_timestamp": "state_timestamp",
+        "force": False,
+        "source": "eventbridge",
+    }
+    assert "triage" in handler.KINDS
+    # An EventBridge source can never override the monthly AI hard stop.
+    assert "eventbridge" in guardrails.AUTOMATIC_SOURCES
+
+
+def test_needs_report_emails_triage_unless_skipped():
+    definition = _read("stepfunctions.tf")
+    block = definition[definition.index("NeedsReport = {") : definition.index("SendReport = {")]
+    assert '{ Variable = "$.kind", StringEquals = "transcript" }' in block
+    assert block.count('{ Variable = "$.kind", StringEquals = "triage" }') == 2
+    assert '{ Variable = "$.skip_email_report", BooleanEquals = true }' in block
+    assert '{ Variable = "$.analysis.skip_email", BooleanEquals = true }' in block
+    assert 'Default = "SendReport"' in block
+
+
+def test_agent_triage_permissions_are_read_only_and_project_scoped():
+    iam = _read("iam.tf")
+    logs = _statement(iam, "TriageLogsInsightsStart")
+    assert 'actions   = ["logs:StartQuery"]' in logs
+    assert "resources = local.triage_log_groups" in logs
+    for group in (
+        '"/aws/lambda/${var.project}-*"',
+        '"/aws/vendedlogs/states/${var.project}-*"',
+        '"/aws/apigateway/${var.project}-*"',
+    ):
+        assert group in iam, group
+    assert "log-group:${group}:*" in iam and '"arn:aws:logs:${var.region}:' in iam
+    assert '["logs:GetQueryResults", "logs:StopQuery"]' in _statement(
+        iam, "TriageLogsInsightsResults"
+    )
+    assert '["cloudwatch:DescribeAlarms", "cloudwatch:GetMetricData"]' in _statement(
+        iam, "TriageMetricsAndAlarms"
+    )
+    assert '["xray:GetTraceSummaries", "xray:BatchGetTraces"]' in _statement(iam, "TriageTraces")
+    queues = _statement(iam, "TriageQueues")
+    assert '["sqs:GetQueueAttributes", "sqs:ReceiveMessage"]' in queues
+    assert ":${var.project}-*" in queues
+    states = _statement(iam, "TriageExecutions")
+    assert ":stateMachine:${var.project}-*" in states and ":execution:${var.project}-*:*" in states
+    deploys = _statement(iam, "TriageDeployments")
+    assert ":application:${var.project}-*" in deploys
+    assert ":deploymentgroup:${var.project}-*/*" in deploys
+    lambdas = _statement(iam, "TriageLambdaVersions")
+    assert ":function:${var.project}-*" in lambdas
+    # Read-only: no mutating action of these services anywhere in the agent role.
+    agent_doc = iam[iam.index('data "aws_iam_policy_document" "agent"') :]
+    agent_doc = agent_doc[: agent_doc.index('resource "aws_iam_role_policy" "agent"')]
+    for action in (
+        "sqs:DeleteMessage",
+        "sqs:SendMessage",
+        "states:StartExecution",
+        "codedeploy:CreateDeployment",
+        "lambda:UpdateAlias",
+        "lambda:UpdateFunction",
+        "cloudwatch:PutMetricAlarm",
+        "cloudwatch:SetAlarmState",
+    ):
+        assert action not in agent_doc, action
+
+
+def test_agent_gets_the_non_circular_triage_environment():
+    main, dev = _read("main.tf"), (DEV / "agent.tf").read_text()
+    for name, value in (
+        ("PROJECT_NAME", "var.project"),
+        ("STATE_MACHINE_NAME", "local.state_machine_name"),
+        ("CODEDEPLOY_APP_NAME", "var.codedeploy_app_name"),
+        ("FILINGS_QUEUE_URL", "var.filings_queue_url"),
+        ("FILINGS_DLQ_URL", "var.filings_dlq_url"),
+        ("TRANSCRIPTS_QUEUE_URL", "var.transcripts_queue_url"),
+        ("TRANSCRIPTS_DLQ_URL", "var.transcripts_dlq_url"),
+    ):
+        assert re.search(rf"\b{name}\s+=\s+{re.escape(value)}\n", main), name
+    assert "STATE_MACHINE_ARN" not in main  # would be a dependency cycle
+    for wiring in (
+        r"codedeploy_app_name\s+= local\.codedeploy_app_name",
+        r"filings_queue_url\s+= module\.ingestion\.queue_url",
+        r"filings_dlq_url\s+= module\.ingestion\.dlq_url",
+        r"transcripts_queue_url\s+= module\.ingestion\.transcripts_queue_url",
+        r"transcripts_dlq_url\s+= module\.ingestion\.transcripts_dlq_url",
+    ):
+        assert re.search(wiring, dev), wiring
+    outputs = (INGESTION / "outputs.tf").read_text()
+    for name in ("queue_url", "dlq_url", "transcripts_queue_url", "transcripts_dlq_url"):
+        assert f'output "{name}"' in outputs, name
+
+
+def test_no_new_alarms_or_always_on_resources_for_triage():
+    infra = ROOT / "infra"
+    alarms = [
+        m
+        for p in infra.rglob("*.tf")
+        if ".terraform" not in p.parts
+        for m in re.findall(r'resource "aws_cloudwatch_metric_alarm" "(\w+)"', p.read_text())
+    ]
+    assert sorted(alarms) == sorted(
+        [
+            "api_errors",
+            "api_latency_p95",
+            "dlq_not_empty",
+            "transcripts_dlq_not_empty",
+            "lambda_errors",
+            "agent_errors",
+        ]
+    )
+    for path in infra.rglob("*.tf"):
+        if ".terraform" in path.parts:
+            continue
+        text = path.read_text()
+        for forbidden in ("aws_nat_gateway", "aws_ecs_", "aws_eks_", "aws_instance"):
+            assert forbidden not in text, (path, forbidden)
+
+
+# --- workload permissions boundary ----------------------------------------------
+_SUBS = {
+    "${local.p}": "financial-analyst-agent",
+    "${local.a}": "123456789012",
+    "${local.r}": "us-east-1",
+}
+
+
+def _hcl_strings(block: str) -> list[str]:
+    out = []
+    for value in re.findall(r'"([^"]*)"', block):
+        for key, sub in _SUBS.items():
+            value = value.replace(key, sub)
+        out.append(value)
+    return out
+
+
+def _policy_doc(text: str, name: str) -> str:
+    start = text.index(f'data "aws_iam_policy_document" "{name}"')
+    nxt = text.find('data "aws_iam_policy_document"', start + 10)
+    return text[start : nxt if nxt != -1 else len(text)]
+
+
+def _statements(block: str) -> list[dict]:
+    out = []
+    for match in re.finditer(r"\n  statement \{(.*?)\n  \}", block, re.DOTALL):
+        body = match.group(1)
+        sid = re.search(r'sid\s+=\s+"([^"]+)"', body)
+        statement: dict = {
+            "Sid": sid.group(1) if sid else "",
+            "Effect": re.search(r'effect\s+=\s+"([^"]+)"', body).group(1),
+            "Action": _hcl_strings(re.search(r"actions\s+=\s+\[(.*?)\]", body, re.S).group(1)),
+        }
+        resources = re.search(r"resources\s+=\s+\[(.*?)\]", body, re.DOTALL)
+        statement["Resource"] = _hcl_strings(resources.group(1)) if resources else []
+        if "local.state_bucket_arn" in body:
+            bucket = "arn:aws:s3:::example-terraform-state-bucket-name"
+            statement["Resource"] = [bucket, f"{bucket}/*"]
+        condition = re.search(r"condition \{(.*?)\n    \}", body, re.DOTALL)
+        if condition:
+            c = condition.group(1)
+            statement["Condition"] = {
+                re.search(r'test\s+=\s+"([^"]+)"', c).group(1): {
+                    re.search(r'variable\s+=\s+"([^"]+)"', c).group(1): _hcl_strings(
+                        re.search(r"values\s+=\s+\[(.*?)\]", c, re.DOTALL).group(1)
+                    )
+                }
+            }
+        out.append(statement)
+    return out
+
+
+def render_workload_boundary() -> dict:
+    """Approximate rendering of the boundary (project_resources + its own statements)."""
+    policies = (OIDC / "policies.tf").read_text()
+    locals_tf = (OIDC / "locals.tf").read_text()
+    block = locals_tf[locals_tf.index("project_arns = {") :]
+    block = block[: block.index("\n  }\n")]
+    arns = {k: _hcl_strings(v) for k, v in re.findall(r"\n    (\w+) = \[(.*?)\]", block, re.S)}
+    statements = [
+        {"Sid": f"Project{k.title()}", "Effect": "Allow", "Action": f"{k}:*", "Resource": v}
+        for k, v in arns.items()
+    ]
+    statements += _statements(_policy_doc(policies, "project_resources"))
+    statements += _statements(_policy_doc(policies, "workload_boundary"))
+    return {"Version": "2012-10-17", "Statement": statements}
+
+
+def test_workload_boundary_allows_the_unscoped_triage_reads_and_stays_small():
+    policy = render_workload_boundary()
+    by_sid = {s["Sid"]: s for s in policy["Statement"]}
+    triage = by_sid["TriageReadOnly"]
+    assert triage["Effect"] == "Allow" and triage["Resource"] == ["*"]
+    assert sorted(triage["Action"]) == [
+        "cloudwatch:GetMetricData",
+        "logs:GetQueryResults",
+        "logs:StopQuery",
+        "xray:BatchGetTraces",
+        "xray:GetTraceSummaries",
+    ]
+    assert "cloudwatch:DescribeAlarms" in by_sid["StatusReadOnly"]["Action"]
+    # logs:StartQuery, sqs, states, codedeploy, lambda: project ARNs already allowed.
+    for service in ("logs", "sqs", "states", "codedeploy", "lambda"):
+        assert by_sid[f"Project{service.title()}"]["Action"] == f"{service}:*"
+    size = len(json.dumps(policy, separators=(",", ":")))
+    assert size < BOUNDARY_LIMIT - 250, size  # headroom for the rendered JSON

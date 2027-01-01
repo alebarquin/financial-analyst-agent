@@ -2,6 +2,7 @@
 # Phase 4: AI analyst agent.
 #
 #   EventBridge (FilingIngested on a custom bus) ─┐
+#   EventBridge (project alarm state changes)    ─┤  (kind triage, default bus)
 #   POST /companies/{ticker}/analyze (admin JWT) ─┴─> Step Functions (Standard)
 #        -> agent Lambda (container image, arm64, "live" alias)
 #        -> Bedrock (allowlisted inference profile, default Amazon Nova Micro)
@@ -74,6 +75,16 @@ resource "aws_lambda_function" "agent" {
       # Once-per-month AI budget alerts (warning / hard stop, ai_spend.py). The
       # thresholds and the daily safety limit live in the runtime config (/admin).
       ALERTS_TOPIC_ARN = var.alerts_topic_arn
+      # Incident triage (read-only tools). Names and queue URLs only: the state
+      # machine ARN would be a cycle (it invokes this function's alias), so the
+      # tools build it from the name and the execution role's account.
+      PROJECT_NAME          = var.project
+      STATE_MACHINE_NAME    = local.state_machine_name
+      CODEDEPLOY_APP_NAME   = var.codedeploy_app_name
+      FILINGS_QUEUE_URL     = var.filings_queue_url
+      FILINGS_DLQ_URL       = var.filings_dlq_url
+      TRANSCRIPTS_QUEUE_URL = var.transcripts_queue_url
+      TRANSCRIPTS_DLQ_URL   = var.transcripts_dlq_url
     }
   }
 

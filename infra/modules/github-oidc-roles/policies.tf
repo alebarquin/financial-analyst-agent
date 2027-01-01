@@ -515,6 +515,22 @@ data "aws_iam_policy_document" "workload_boundary" {
     resources = ["*"]
   }
 
+  # Incident triage agent: read-only diagnostics without resource-level scoping
+  # (logs:StartQuery, sqs / states / codedeploy / lambda reads on project ARNs
+  # are covered by project_resources; DescribeAlarms by StatusReadOnly).
+  statement {
+    sid    = "TriageReadOnly"
+    effect = "Allow"
+    actions = [
+      "cloudwatch:GetMetricData",
+      "logs:GetQueryResults",
+      "logs:StopQuery",
+      "xray:BatchGetTraces",
+      "xray:GetTraceSummaries",
+    ]
+    resources = ["*"]
+  }
+
   # CodeDeploy pre-traffic hook (financial-analyst-agent-deploy-hook): reporting
   # the hook result supports no resource-level permissions (Service
   # Authorization Reference: no resource types), so it can only be "*".

@@ -681,9 +681,11 @@ def trace_view(trace: Any) -> list[dict[str, Any]]:
 
 def run_view(item: dict[str, Any]) -> dict[str, Any]:
     view = {k: _plain(item.get(k)) for k in _RUN_FIELDS}
-    # "filing" (10-K / 10-Q memo) or "transcript" (earnings call review); runs
-    # logged before transcripts existed have no kind and are filing runs.
-    view["kind"] = "transcript" if item.get("kind") == "transcript" else "filing"
+    # "filing" (10-K / 10-Q memo), "transcript" (earnings call review) or
+    # "triage" (incident triage); runs logged before transcripts existed have
+    # no kind and are filing runs.
+    kind = item.get("kind")
+    view["kind"] = kind if kind in ("transcript", "triage") else "filing"
     view["completed_at"] = item.get("finished_at")
     error = item.get("error")
     view["error"] = redact(str(error), 300) if error else None

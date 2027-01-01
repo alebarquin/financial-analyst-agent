@@ -13,6 +13,9 @@ bus or an EventBridge error is logged and never fails the ingestion.
 Earnings call transcripts: the same Lambda consumes the ``transcripts`` queue
 (second event source mapping); records whose ``eventSourceARN`` is that queue
 go to ``transcript_worker`` (see there). Filing records are unaffected.
+
+Fault injection (``faults.py``, admin demo switch): while ``ingest_error`` is
+active, ``handler`` raises before processing the batch.
 """
 
 from __future__ import annotations
@@ -24,6 +27,7 @@ from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
+from financial_analyst import faults
 from financial_analyst.ingest import store as st
 from financial_analyst.ingest import transcript_worker
 from financial_analyst.ingest.filings import FilingMessage
@@ -277,4 +281,8 @@ def handle_batch(event: Any, context: Any, deps: Deps) -> dict[str, Any]:
 
 
 def handler(event: Any, context: Any) -> dict[str, Any]:  # Lambda entry point
-    return handle_batch(event, context, build_deps())
+    deps = build_deps()
+    # Admin fault injection (faults.py): while ``ingest_error`` is active the whole
+    # batch fails as an unhandled error (ingest-errors alarm, retries, then the DLQ).
+    faults.apply_ingest_fault(deps.store.table)
+    return handle_batch(event, context, deps)

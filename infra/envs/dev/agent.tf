@@ -34,4 +34,11 @@ module "agent" {
 
   report_email         = local.report_email
   enable_email_reports = var.enable_email_reports
+
+  # Incident triage: names / URLs only (no cycle with the state machine).
+  codedeploy_app_name   = local.codedeploy_app_name
+  filings_queue_url     = module.ingestion.queue_url
+  filings_dlq_url       = module.ingestion.dlq_url
+  transcripts_queue_url = module.ingestion.transcripts_queue_url
+  transcripts_dlq_url   = module.ingestion.transcripts_dlq_url
 }

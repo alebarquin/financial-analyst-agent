@@ -1,4 +1,4 @@
-"""Analysis e-mail report: compact HTML + optional SES delivery.
+"""Analysis and incident e-mail reports: compact HTML + plain text, optional SES delivery.
 
 Sending is opt-in (``ENABLE_EMAIL_REPORTS=true`` and ``REPORT_EMAIL``). The
 address is used as both sender and recipient (an SES-verified identity, so it
@@ -13,6 +13,7 @@ from typing import Any
 from botocore.exceptions import ClientError
 
 from financial_analyst.agent.telemetry import log_event
+from financial_analyst.redact import redact
 
 _SEVERITY_COLORS = {"high": "#b42318", "medium": "#b54708", "low": "#475467"}
 # SES rejections that mean "not deliverable here", not a bug (e.g. sandbox).
@@ -118,3 +119,208 @@ def send_report(ses: Any, record: dict[str, Any], *, enabled: bool, address: str
         raise
     log_event("email report sent", **base)
     return {"sent": True, "message_id": resp.get("MessageId")}
+
+
+# ---------------------------------------------------------------------------
+# Incident triage e-mails (new OPEN incident / alarm back to OK)
+# ---------------------------------------------------------------------------
+_INCIDENT_SEVERITY_COLORS = {
+    "critical": "#7a0916",
+    "high": "#b42318",
+    "medium": "#b54708",
+    "low": "#475467",
+}
+
+
+def _clean(value: Any, max_chars: int = 600) -> str:
+    return str(redact(str(value if value is not None else ""), max_chars))
+
+
+def _duration_text(seconds: Any) -> str:
+    try:
+        total = int(seconds)
+    except (TypeError, ValueError):
+        return "unknown"
+    hours, rest = divmod(max(total, 0), 3_600)
+    minutes, secs = divmod(rest, 60)
+    if hours:
+        return f"{hours}h {minutes}m"
+    return f"{minutes}m {secs}s" if minutes else f"{secs}s"
+
+
+def triage_subject(incident: dict[str, Any], resolved: bool = False) -> str:
+    label = _clean(incident.get("alarm_label") or incident.get("alarm_name"), 80)
+    if resolved:
+        duration = _duration_text(incident.get("duration_seconds"))
+        return f"[Incident resolved] {label} back to OK after {duration}"
+    severity = _clean(incident.get("severity") or "unknown", 20).upper()
+    return f"[Incident {severity}] {label}: {_clean(incident.get('summary'), 90)}"
+
+
+def build_triage_html(incident: dict[str, Any]) -> str:
+    severity = str(incident.get("severity") or "")
+    color = _INCIDENT_SEVERITY_COLORS.get(severity, "#475467")
+    evidence = ""
+    for item in incident.get("evidence") or []:
+        if not isinstance(item, dict):
+            continue
+        url = _clean(item.get("aws_console_url"), 500)
+        link = (
+            f' <a href="{escape(url, quote=True)}">console</a>'
+            if url.startswith("https://") and ".console.aws.amazon.com/" in url
+            else ""
+        )
+        evidence += (
+            f"<li><strong>{escape(_clean(item.get('source'), 80))}</strong>"
+            f" ({escape(_clean(item.get('resource_label'), 160))}): "
+            f"<code>{escape(_clean(item.get('quote'), 300))}</code>{link}</li>"
+        )
+    steps = [_clean(s, 300) for s in incident.get("suggested_next_steps") or []]
+    bug = "Yes" if incident.get("looks_like_code_bug") else "No"
+    return f"""<!doctype html>
+<html><body style="font-family:Arial,Helvetica,sans-serif;color:#101828;max-width:680px">
+<h2 style="margin-bottom:4px">Incident {escape(_clean(incident.get("incident_id"), 64))}</h2>
+<p style="margin-top:0"><strong style="color:{color}">{escape(severity.upper())}</strong>
+&middot; {escape(_clean(incident.get("alarm_label") or incident.get("alarm_name"), 120))}
+&middot; component {escape(_clean(incident.get("affected_component"), 40))}
+&middot; opened {escape(_clean(incident.get("opened_at"), 40))}</p>
+<h3>Summary</h3><p>{escape(_clean(incident.get("summary"), 600))}</p>
+<h3>Probable root cause</h3><p>{escape(_clean(incident.get("probable_root_cause"), 1000))}</p>
+<h3>Evidence</h3><ul>{evidence or "<li>No evidence captured.</li>"}</ul>
+<h3>Suggested next steps</h3><ul>{_items(steps)}</ul>
+<p><strong>Deploy correlation:</strong>
+{escape(_clean(incident.get("deploy_correlation"), 300))}</p>
+<p><strong>Looks like a code bug:</strong> {bug} &mdash;
+{escape(_clean(incident.get("code_bug_rationale"), 600))}</p>
+<hr><p style="color:#667085;font-size:12px">Automated read-only triage by
+{escape(_clean(incident.get("model_id"), 80))}; no AWS resource was changed. Verify before
+acting.</p>
+</body></html>"""
+
+
+def build_triage_text(incident: dict[str, Any]) -> str:
+    lines = [
+        f"Incident {_clean(incident.get('incident_id'), 64)} "
+        f"[{_clean(incident.get('severity'), 20).upper()}]",
+        f"Alarm: {_clean(incident.get('alarm_label') or incident.get('alarm_name'), 120)} "
+        f"(component {_clean(incident.get('affected_component'), 40)})",
+        f"Opened: {_clean(incident.get('opened_at'), 40)}",
+        "",
+        _clean(incident.get("summary"), 600),
+        "",
+        f"Probable root cause: {_clean(incident.get('probable_root_cause'), 1000)}",
+        "",
+        "Evidence:",
+    ]
+    for item in incident.get("evidence") or []:
+        if isinstance(item, dict):
+            lines.append(f"- {_clean(item.get('source'), 80)}: {_clean(item.get('quote'), 300)}")
+    lines += ["", "Suggested next steps:"]
+    lines += [f"- {_clean(s, 300)}" for s in incident.get("suggested_next_steps") or []]
+    lines += [
+        "",
+        f"Deploy correlation: {_clean(incident.get('deploy_correlation'), 300)}",
+        f"Looks like a code bug: {'yes' if incident.get('looks_like_code_bug') else 'no'} "
+        f"({_clean(incident.get('code_bug_rationale'), 600)})",
+        "",
+        "Automated read-only triage; no AWS resource was changed.",
+    ]
+    return "\n".join(lines)
+
+
+def build_resolved_html(incident: dict[str, Any]) -> str:
+    duration = _duration_text(incident.get("duration_seconds"))
+    return f"""<!doctype html>
+<html><body style="font-family:Arial,Helvetica,sans-serif;color:#101828;max-width:680px">
+<h2 style="margin-bottom:4px;color:#067647">Resolved: {
+        escape(_clean(incident.get("alarm_label") or incident.get("alarm_name"), 120))
+    }</h2>
+<p style="margin-top:0">Incident {escape(_clean(incident.get("incident_id"), 64))} &middot;
+the alarm returned to OK after <strong>{escape(duration)}</strong>.</p>
+<p>Opened {escape(_clean(incident.get("opened_at"), 40))}, resolved
+{escape(_clean(incident.get("resolved_at"), 40))}.</p>
+<h3>Original summary</h3><p>{escape(_clean(incident.get("summary"), 600))}</p>
+<hr><p style="color:#667085;font-size:12px">Automated incident triage notification.</p>
+</body></html>"""
+
+
+def build_resolved_text(incident: dict[str, Any]) -> str:
+    return "\n".join(
+        [
+            f"Resolved: {_clean(incident.get('alarm_label') or incident.get('alarm_name'), 120)}",
+            f"Incident {_clean(incident.get('incident_id'), 64)}: the alarm returned to OK after "
+            f"{_duration_text(incident.get('duration_seconds'))}.",
+            f"Opened {_clean(incident.get('opened_at'), 40)}, resolved "
+            f"{_clean(incident.get('resolved_at'), 40)}.",
+            "",
+            f"Original summary: {_clean(incident.get('summary'), 600)}",
+        ]
+    )
+
+
+def _send(
+    ses: Any,
+    *,
+    subject_text: str,
+    html: str,
+    text: str,
+    enabled: bool,
+    address: str,
+    base: dict[str, Any],
+) -> dict[str, Any]:
+    if not enabled:
+        log_event("email report skipped", reason="disabled", **base)
+        return {"sent": False, "reason": "disabled"}
+    if not address or "@" not in address:
+        log_event("email report skipped", level="WARNING", reason="no_recipient", **base)
+        return {"sent": False, "reason": "no_recipient"}
+    try:
+        resp = ses.send_email(
+            Source=address,
+            Destination={"ToAddresses": [address]},
+            Message={
+                "Subject": {"Data": subject_text[:200], "Charset": "UTF-8"},
+                "Body": {
+                    "Html": {"Data": html, "Charset": "UTF-8"},
+                    "Text": {"Data": text, "Charset": "UTF-8"},
+                },
+            },
+        )
+    except ClientError as exc:
+        code = exc.response.get("Error", {}).get("Code", "")
+        if code in _SKIPPABLE_SES_ERRORS:
+            log_event("email report rejected by SES", level="WARNING", error_code=code, **base)
+            return {"sent": False, "reason": "rejected", "error_code": code}
+        raise
+    log_event("email report sent", **base)
+    return {"sent": True, "message_id": resp.get("MessageId")}
+
+
+def send_triage_report(
+    ses: Any, incident: dict[str, Any], *, enabled: bool, address: str
+) -> dict[str, Any]:
+    """E-mail a new OPEN incident (never raises for disabled delivery / SES sandbox)."""
+    return _send(
+        ses,
+        subject_text=triage_subject(incident),
+        html=build_triage_html(incident),
+        text=build_triage_text(incident),
+        enabled=enabled,
+        address=address,
+        base={"kind": "triage", "incident_id": incident.get("incident_id")},
+    )
+
+
+def send_triage_resolved(
+    ses: Any, incident: dict[str, Any], *, enabled: bool, address: str
+) -> dict[str, Any]:
+    """E-mail that the alarm of an incident returned to OK (with the duration)."""
+    return _send(
+        ses,
+        subject_text=triage_subject(incident, resolved=True),
+        html=build_resolved_html(incident),
+        text=build_resolved_text(incident),
+        enabled=enabled,
+        address=address,
+        base={"kind": "triage_resolved", "incident_id": incident.get("incident_id")},
+    )

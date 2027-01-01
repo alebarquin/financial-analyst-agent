@@ -89,3 +89,50 @@ resource "aws_cloudwatch_event_target" "transcript_analyst" {
     maximum_event_age_in_seconds = 3600
   }
 }
+
+###############################################################################
+# Incident triage: CloudWatch publishes "CloudWatch Alarm State Change" events
+# to the DEFAULT bus for free. This rule matches this project's alarms (name
+# prefix, ALARM / OK only) and starts the same state machine with kind =
+# triage: ALARM runs the read-only triage graph (dedupe, monthly AI hard stop,
+# daily triage cap), OK resolves the open incident without any model call.
+# No new alarms: the existing ones are the trigger.
+###############################################################################
+resource "aws_cloudwatch_event_rule" "alarm_state_change" {
+  name        = "${var.project}-alarm-state-change"
+  description = "Project CloudWatch alarm -> ALARM / OK -> incident triage (kind triage) in the analyst state machine."
+
+  event_pattern = jsonencode({
+    source        = ["aws.cloudwatch"]
+    "detail-type" = ["CloudWatch Alarm State Change"]
+    detail = {
+      alarmName = [{ prefix = "${var.project}-" }]
+      state     = { value = ["ALARM", "OK"] }
+    }
+  })
+}
+
+resource "aws_cloudwatch_event_target" "triage" {
+  rule      = aws_cloudwatch_event_rule.alarm_state_change.name
+  target_id = "analyst-state-machine-triage"
+  arn       = aws_sfn_state_machine.analyst.arn
+  role_arn  = aws_iam_role.events.arn
+
+  input_transformer {
+    input_paths = {
+      alarm_name      = "$.detail.alarmName"
+      state_value     = "$.detail.state.value"
+      previous_state  = "$.detail.previousState.value"
+      alarm_reason    = "$.detail.state.reason"
+      state_timestamp = "$.detail.state.timestamp"
+    }
+    input_template = <<-EOT
+      {"kind": "triage", "alarm_name": <alarm_name>, "state_value": <state_value>, "previous_state": <previous_state>, "alarm_reason": <alarm_reason>, "state_timestamp": <state_timestamp>, "force": false, "source": "eventbridge"}
+    EOT
+  }
+
+  retry_policy {
+    maximum_retry_attempts       = 4
+    maximum_event_age_in_seconds = 3600
+  }
+}

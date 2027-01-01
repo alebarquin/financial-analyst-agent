@@ -74,7 +74,16 @@ def test_every_admin_route_is_deployed_with_the_jwt_authorizer():
         for method, pattern, _ in handler.ROUTES
         if pattern.pattern.startswith("^/admin/")
     }
-    assert admin_routes == {
+    triage_routes = {
+        "GET /admin/incidents",
+        "GET /admin/incidents/{incident_id}",
+        "POST /admin/incidents/triage",
+        "GET /admin/faults",
+        "PUT /admin/faults",
+        "POST /admin/faults/dlq-poison",
+        "POST /admin/faults/dlq-clear",
+    }
+    assert admin_routes - triage_routes == {
         "GET /admin/ai/config",
         "PUT /admin/ai/config",
         "POST /admin/ai/config/rollback",
@@ -84,8 +93,11 @@ def test_every_admin_route_is_deployed_with_the_jwt_authorizer():
         "GET /admin/ai/runs/{run_id}",
         "POST /admin/ai/transcripts/analyze",
     }
+    assert triage_routes <= admin_routes
     for route in admin_routes:
         assert deployed.get(route) == "true", route
+    # The public incident list needs no JWT.
+    assert deployed.get("GET /incidents") == "false"
     # Every handler route is deployed, and nothing else.
     assert set(deployed) == {_route_key(m, p) for m, p, _ in handler.ROUTES}
     assert '"PUT"' in main  # CORS preflight allows the config save
@@ -117,8 +129,11 @@ def test_api_lambda_gets_the_env_and_permissions_admin_py_reads():
 
 def test_agent_writes_dry_run_items_but_never_the_config():
     iam = _read(AGENT / "iam.tf")
-    assert 'values   = ["COMPANY#*", "AGENT_RUNS", "GUARDRAIL#*", "SPEND#AI#*", "DRY_RUN"]' in iam
-    assert 'CONFIG#AI"' not in iam
+    assert (
+        'values   = ["COMPANY#*", "AGENT_RUNS", "GUARDRAIL#*", "SPEND#AI#*", "DRY_RUN", '
+        '"INCIDENTS", "INCIDENT_OPEN#*"]'
+    ) in iam
+    assert 'CONFIG#AI"' not in iam and 'CONFIG#FAULT"' not in iam
 
 
 def test_agent_publishes_budget_alerts_to_the_alerts_topic_only():
@@ -128,3 +143,23 @@ def test_agent_publishes_budget_alerts_to_the_alerts_topic_only():
     assert 'actions   = ["sns:Publish"]' in block
     assert "resources = [var.alerts_topic_arn]" in block
     assert re.search(r"\bALERTS_TOPIC_ARN\s+=\s+var\.alerts_topic_arn", main)
+
+
+def test_api_writes_the_fault_switch_and_only_touches_the_filings_dlq():
+    iam, main = _read(API / "iam.tf"), _read(API / "main.tf")
+    assert '"CONFIG#AI", "AUDIT#AI_CONFIG", "DRY_RUN", "CONFIG#FAULT"' in iam
+    block = iam[iam.index('sid       = "FaultInjectionFilingsDlq"') :]
+    block = block[: block.index("\n  }")]
+    for action in ("SendMessage", "ReceiveMessage", "DeleteMessage", "GetQueueAttributes"):
+        assert f'"sqs:{action}"' in block, action
+    assert "resources = [var.dlq_arn]" in block
+    assert iam.count("sqs:DeleteMessage") == 1
+    assert re.search(r"\bFILINGS_DLQ_URL\s+=\s+var\.dlq_url", main)
+
+
+def test_ingest_reads_the_fault_switch_read_only():
+    iam = _read(ROOT / "infra" / "modules" / "ingestion" / "iam.tf")
+    block = iam[iam.index('sid       = "ReadFaultSwitch"') :]
+    block = block[: block.index("\n  }")]
+    assert 'actions   = ["dynamodb:GetItem"]' in block
+    assert 'values   = ["CONFIG#FAULT"]' in block

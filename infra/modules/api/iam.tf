@@ -114,7 +114,8 @@ data "aws_iam_policy_document" "api" {
   }
 
   # Admin panel: config versions + CURRENT + audit entry (one
-  # TransactWriteItems, authorized per Put) and the dry-run status items.
+  # TransactWriteItems, authorized per Put), the dry-run status items and the
+  # fault-injection switch (CONFIG#FAULT, PUT /admin/faults).
   statement {
     sid       = "AdminConfigWrites"
     effect    = "Allow"
@@ -124,7 +125,7 @@ data "aws_iam_policy_document" "api" {
     condition {
       test     = "ForAllValues:StringEquals"
       variable = "dynamodb:LeadingKeys"
-      values   = ["CONFIG#AI", "AUDIT#AI_CONFIG", "DRY_RUN"]
+      values   = ["CONFIG#AI", "AUDIT#AI_CONFIG", "DRY_RUN", "CONFIG#FAULT"]
     }
   }
 
@@ -157,6 +158,15 @@ data "aws_iam_policy_document" "api" {
     effect    = "Allow"
     actions   = ["sqs:SendMessage"]
     resources = [var.queue_arn]
+  }
+
+  # Admin fault injection: POST /admin/faults/dlq-poison sends one synthetic
+  # message; dlq-clear receives (VisibilityTimeout 0) and deletes ONLY those.
+  statement {
+    sid       = "FaultInjectionFilingsDlq"
+    effect    = "Allow"
+    actions   = ["sqs:SendMessage", "sqs:ReceiveMessage", "sqs:DeleteMessage", "sqs:GetQueueAttributes"]
+    resources = [var.dlq_arn]
   }
 
   statement {

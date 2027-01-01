@@ -4,7 +4,9 @@ Every route requires a Cognito JWT whose ``cognito:groups`` claim contains
 ``admin`` (``require_admin``: 401 without verified claims, 403 without the
 group). API Gateway enforces the JWT authorizer on the routes as well.
 
-* ``GET  /admin/ai/config``           active config, catalog, versions, audit, spend, graph
+* ``GET  /admin/ai/config``           active config, catalog, versions, audit, spend, graphs
+                                      (``graph`` / ``transcript_graph`` kept; ``triage_graph``
+                                      and ``graphs`` = all three)
 * ``PUT  /admin/ai/config``           validate + save a new version (audit entry)
 * ``POST /admin/ai/config/rollback``  restore version N as a new version
 * ``POST /admin/ai/test-model``       16-token Bedrock ``converse`` ("Reply OK")
@@ -212,6 +214,8 @@ def get_config(deps: ApiDeps) -> dict[str, Any]:
         "recent_runs": recent,
         "graph": graph_spec.graph_structure(),
         "transcript_graph": graph_spec.transcript_graph_structure(),
+        "triage_graph": graph_spec.triage_graph_structure(),
+        "graphs": graph_spec.all_graph_structures(),
         "dry_run_available": bool(deps.agent_function_arn),
         "transcript_analysis_available": bool(deps.sfn and deps.analyst_state_machine_arn),
     }

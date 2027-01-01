@@ -5,11 +5,18 @@ Routes (see infra/modules/api):
 * public:        GET /health, /companies, /companies/{ticker}, /search/tickers, /status,
                  /deployments, /companies/{ticker}/analyses, /agent/runs,
                  /companies/{ticker}/transcripts, /companies/{ticker}/transcripts/{quarter},
-                 /companies/{ticker}/guidance
+                 /companies/{ticker}/guidance, /incidents (sanitized incident summaries)
 * JWT (Cognito): POST /companies, DELETE /companies/{ticker},
                  POST /companies/{ticker}/analyze (starts the AI analyst;
                  ``override_budget`` requires the ``admin`` group)
-* JWT + admin group: /admin/ai/* (admin panel, see ``admin.py``)
+* JWT + admin group: /admin/ai/* (admin panel, see ``admin.py``), /admin/incidents*
+                 and /admin/faults* (incident triage + fault injection, ``incidents.py``)
+
+Fault injection (``faults.py``): while an admin switch is active, ONLY
+``GET /companies`` fails (``api_error``: an unhandled exception, so the Lambda
+``Errors`` metric and the ``api-errors`` alarm count it) or slows down
+(``api_latency``). ``/health``, ``/status``, ``/incidents`` and ``/admin/*``
+are never affected.
 
 API Gateway enforces the JWT authorizer; the handler additionally refuses the
 write routes when the request carries no verified JWT claims (defense in depth
@@ -34,8 +41,8 @@ from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
 
-from financial_analyst import config
-from financial_analyst.api import admin, service, transcripts
+from financial_analyst import config, faults
+from financial_analyst.api import admin, incidents, service, transcripts
 from financial_analyst.api.service import ApiDeps, ApiError
 from financial_analyst.ingest.runtime import Settings
 from financial_analyst.ingest.store import Store, json_default
@@ -194,6 +201,46 @@ def _admin_analyze_transcript(deps, event, params):
     return 202, admin.start_transcript_analysis(deps, _body(event), actor)
 
 
+# --- incidents + fault injection ---------------------------------------------
+def _list_incidents(deps, event, params):
+    return 200, incidents.list_public_incidents(deps, _query(event))
+
+
+def _admin_list_incidents(deps, event, params):
+    admin.require_admin(event)
+    return 200, incidents.list_admin_incidents(deps, _query(event))
+
+
+def _admin_get_incident(deps, event, params):
+    admin.require_admin(event)
+    return 200, incidents.get_admin_incident(deps, params["incident_id"])
+
+
+def _admin_start_triage(deps, event, params):
+    actor = admin.require_admin(event)
+    return 202, incidents.start_triage(deps, _body(event), actor)
+
+
+def _admin_get_faults(deps, event, params):
+    admin.require_admin(event)
+    return 200, incidents.get_faults(deps)
+
+
+def _admin_put_faults(deps, event, params):
+    actor = admin.require_admin(event)
+    return 200, incidents.put_faults(deps, _body(event), actor)
+
+
+def _admin_dlq_poison(deps, event, params):
+    admin.require_admin(event)
+    return 200, incidents.dlq_poison(deps)
+
+
+def _admin_dlq_clear(deps, event, params):
+    admin.require_admin(event)
+    return 200, incidents.dlq_clear(deps)
+
+
 ROUTES: list[tuple[str, re.Pattern[str], Handler]] = [
     ("GET", re.compile(r"^/health$"), _health),
     ("GET", re.compile(r"^/companies$"), _list_companies),
@@ -221,7 +268,18 @@ ROUTES: list[tuple[str, re.Pattern[str], Handler]] = [
     ("GET", re.compile(r"^/admin/ai/dry-run/(?P<dry_run_id>[^/]+)$"), _admin_get_dry_run),
     ("GET", re.compile(r"^/admin/ai/runs/(?P<run_id>[^/]+)$"), _admin_get_run),
     ("POST", re.compile(r"^/admin/ai/transcripts/analyze$"), _admin_analyze_transcript),
+    ("GET", re.compile(r"^/incidents$"), _list_incidents),
+    ("GET", re.compile(r"^/admin/incidents$"), _admin_list_incidents),
+    ("GET", re.compile(r"^/admin/incidents/(?P<incident_id>[^/]+)$"), _admin_get_incident),
+    ("POST", re.compile(r"^/admin/incidents/triage$"), _admin_start_triage),
+    ("GET", re.compile(r"^/admin/faults$"), _admin_get_faults),
+    ("PUT", re.compile(r"^/admin/faults$"), _admin_put_faults),
+    ("POST", re.compile(r"^/admin/faults/dlq-poison$"), _admin_dlq_poison),
+    ("POST", re.compile(r"^/admin/faults/dlq-clear$"), _admin_dlq_clear),
 ]
+
+# The only route the fault-injection switch affects (see faults.py).
+FAULT_ROUTE = ("GET", "/companies")
 
 
 def _route(method: str, path: str) -> tuple[Handler, dict[str, str]]:
@@ -247,6 +305,10 @@ def handle(event: Any, deps: ApiDeps) -> dict[str, Any]:
     if len(path) > 1:
         path = path.rstrip("/")
     started = time.monotonic()
+    if (method, path) == FAULT_ROUTE:
+        # Outside the try on purpose: an injected api_error must escape as an
+        # unhandled Lambda error (the api-errors alarm counts Lambda Errors).
+        faults.apply_api_fault(deps.store.table, now=service._now())
     try:
         fn, params = _route(method, path)
         params.update(event.get("pathParameters") or {})

@@ -19,13 +19,21 @@ Actions (``event["action"]``):
                       failures (an async error would page the error alarm).
 * ``get_graph``       graph JSON (nodes, edges, Mermaid) of the compiled graph.
 
-``kind`` (``filing`` by default, or ``transcript``) selects the workflow of
+``kind`` (``filing`` by default, ``transcript`` or ``triage``) selects the workflow of
 ``check_guardrails`` / ``run_analysis`` / ``record_failure`` / ``send_report``:
 ``transcript`` analyzes a stored earnings call (``quarter`` = fiscal ``YYYYQn``,
 default: the newest stored call) with the sibling graph ``transcript_graph.py``.
 Both share the runtime config, the model allowlist and the guardrails
 (``guardrails.py``); run records carry ``kind`` so the dashboard and admin can
 tell them apart.
+
+``triage`` (EventBridge "CloudWatch Alarm State Change" of a project alarm, or
+the admin "Triage now"): ``alarm_name``, ``state_value`` (``ALARM`` | ``OK``),
+``previous_state``, ``alarm_reason``, ``state_timestamp``. ``ALARM`` runs the
+read-only incident triage graph (``triage_graph.py``) behind its own gate
+(dedupe on the open incident, the monthly AI hard stop, the daily triage cap);
+``OK`` resolves the open incident (duration, lock released) without any model
+call. ``send_report`` e-mails the new incident or its resolution.
 
 AI spend (``ai_spend.py``): every invocation that called Bedrock charges its
 cost to the month's ledger exactly once (charge id = run id + Lambda request
@@ -51,6 +59,7 @@ names, account ids or e-mail addresses.
 from __future__ import annotations
 
 import json
+import os
 import re
 import uuid
 from dataclasses import dataclass
@@ -61,6 +70,7 @@ from typing import Any
 from botocore.exceptions import BotoCoreError, ClientError
 
 from financial_analyst import __version__
+from financial_analyst import config as app_config
 from financial_analyst.agent import email_report, graph_spec
 from financial_analyst.agent.ai_spend import (
     RUN_FLAG,
@@ -80,7 +90,12 @@ from financial_analyst.agent.graph import (
     export_graph_structure,
     run_analysis,
 )
-from financial_analyst.agent.guardrails import WARNING_STATES, admit_run, override_allowed
+from financial_analyst.agent.guardrails import (
+    WARNING_STATES,
+    admit_run,
+    admit_triage,
+    override_allowed,
+)
 from financial_analyst.agent.repository import (
     AGENT_RUNS_PK,
     RUN_TTL_DAYS,
@@ -105,6 +120,17 @@ from financial_analyst.agent.transcript_graph import (
     build_transcript_graph,
     run_transcript_analysis,
 )
+from financial_analyst.agent.triage_graph import (
+    NODES as TRIAGE_NODES,
+)
+from financial_analyst.agent.triage_graph import (
+    TriageDeps,
+    alarm_label,
+    build_triage_graph,
+    run_triage,
+)
+from financial_analyst.agent.triage_store import MANUAL_ALARM, TriageStore
+from financial_analyst.agent.triage_tools import TriageContext
 from financial_analyst.ingest.store import Store
 from financial_analyst.redact import redact
 
@@ -116,8 +142,12 @@ ANALYSIS_KEY_RE = re.compile(r"^analyses/cik=\d{10}/accession=\d{10}-\d{2}-\d{6}
 DRY_RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{8,64}$")
 QUARTER_RE = re.compile(r"^\d{4}Q[1-4]$")
 ERROR_MAX_CHARS = 500
-FILING, TRANSCRIPT = "filing", "transcript"
-KINDS = (FILING, TRANSCRIPT)
+FILING, TRANSCRIPT, TRIAGE = "filing", "transcript", "triage"
+KINDS = (FILING, TRANSCRIPT, TRIAGE)
+ALARM_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+ALARM_STATES = ("ALARM", "OK")
+INCIDENT_SK_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z#inc-[0-9]{14}-[0-9a-f]{6}$")
+ALARM_REASON_MAX_CHARS = 500
 
 
 # Nested results of earlier Step Functions states, merged in this order.
@@ -152,6 +182,8 @@ class Runtime:
     deps: AgentDeps
     ses: Any = None
     sns: Any = None
+    # A fresh TriageContext per triage run (clients are shared, clocks are not).
+    triage_context: Any = None
 
 
 def _now() -> datetime:
@@ -173,7 +205,38 @@ def build_runtime() -> Runtime:
     deps = AgentDeps(repo=AgentRepository(store), settings=settings, llm_factory=build_llm)
     ses = boto3.client("ses") if settings.enable_email_reports else None
     sns = boto3.client("sns") if settings.alerts_topic_arn else None
-    return Runtime(deps=deps, ses=ses, sns=sns)
+    return Runtime(deps=deps, ses=ses, sns=sns, triage_context=_triage_context_factory(table))
+
+
+def _triage_context_factory(table: Any, env: dict[str, str] | None = None) -> Any:
+    """Per-run TriageContext with shared, short-timeout boto3 clients (read-only tools)."""
+    import boto3
+    from botocore.config import Config
+
+    env = dict(os.environ) if env is None else env
+    clients: dict[str, Any] = {}
+    client_config = Config(connect_timeout=5, read_timeout=20, retries={"max_attempts": 2})
+    project = env.get("PROJECT_NAME") or app_config.PROJECT
+    queue_urls = {
+        "filings": env.get("FILINGS_QUEUE_URL", ""),
+        "filings-dlq": env.get("FILINGS_DLQ_URL", ""),
+        "transcripts": env.get("TRANSCRIPTS_QUEUE_URL", ""),
+        "transcripts-dlq": env.get("TRANSCRIPTS_DLQ_URL", ""),
+    }
+
+    def make() -> TriageContext:
+        return TriageContext(
+            project=project,
+            region=env.get("AWS_REGION") or env.get("BEDROCK_REGION") or "us-east-1",
+            table=table,
+            client_factory=lambda service: boto3.client(service, config=client_config),
+            state_machine_name=env.get("STATE_MACHINE_NAME") or f"{project}-analyst",
+            codedeploy_app=env.get("CODEDEPLOY_APP_NAME", ""),
+            queue_urls=dict(queue_urls),
+            _clients=clients,
+        )
+
+    return make
 
 
 # ---------------------------------------------------------------------------
@@ -350,6 +413,14 @@ def healthcheck(env: dict[str, str] | None = None) -> dict[str, Any]:
             or transcript["edges"] != graph_spec.transcript_edges()
         ):
             problems.append("unexpected transcript graph topology")
+        triage = describe_compiled(
+            build_triage_graph(
+                TriageDeps(agent=deps, ctx=TriageContext(project=app_config.PROJECT)),
+                RunTracker(model_id=settings.model_id),
+            )
+        )
+        if tuple(triage["nodes"]) != TRIAGE_NODES or triage["edges"] != graph_spec.triage_edges():
+            problems.append("unexpected triage graph topology")
     except Exception as exc:  # report, never raise: the hook reads the status
         nodes = []
         problems.append(f"graph compilation failed ({type(exc).__name__})")
@@ -543,6 +614,8 @@ def _guardrail_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
     }
     if kind == TRANSCRIPT:
         return _transcript_guardrail_step(rt, event, base, now)
+    if kind == TRIAGE:
+        return _triage_guardrail_step(rt, event, base, now)
     ticker, accession = _ticker(event), _accession(event)
     try:
         target = _resolve(rt.deps.repo, ticker, accession)
@@ -578,6 +651,231 @@ def _guardrail_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
     if not decision["proceed"]:
         _record_run(rt, started_at, run_id, _skip_record(target, decision, FILING))
     return result
+
+
+# ---------------------------------------------------------------------------
+# Incident triage (kind = triage)
+# ---------------------------------------------------------------------------
+def _alarm_name(event: dict[str, Any]) -> str:
+    name = event.get("alarm_name")
+    if name in (None, ""):
+        return MANUAL_ALARM
+    if not isinstance(name, str) or not ALARM_NAME_RE.match(name):
+        raise BadRequestError("alarm_name must be 1-128 characters (A-Z, a-z, 0-9, _ . -)")
+    return name
+
+
+def _state_value(event: dict[str, Any]) -> str:
+    value = event.get("state_value")
+    if value in (None, ""):
+        return "ALARM"
+    if value not in ALARM_STATES:
+        raise BadRequestError(f"state_value must be one of {', '.join(ALARM_STATES)}")
+    return str(value)
+
+
+def _opt_text(event: dict[str, Any], key: str, max_chars: int = 64) -> str | None:
+    value = event.get(key)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    return str(redact(value.strip(), max_chars))
+
+
+def _triage_fields(event: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "alarm_name": _alarm_name(event),
+        "state_value": _state_value(event),
+        "previous_state": _opt_text(event, "previous_state", 32),
+        "alarm_reason": _opt_text(event, "alarm_reason", ALARM_REASON_MAX_CHARS),
+        "state_timestamp": _opt_text(event, "state_timestamp", 40),
+    }
+
+
+def _project(rt: Runtime) -> str:
+    ctx = _new_triage_context(rt)
+    return ctx.project
+
+
+def _new_triage_context(rt: Runtime) -> TriageContext:
+    if rt.triage_context is not None:
+        return rt.triage_context()
+    return TriageContext(
+        project=app_config.PROJECT, region=rt.deps.settings.region, table=rt.deps.repo.table
+    )
+
+
+def _triage_guardrail_step(
+    rt: Runtime, event: dict[str, Any], base: dict[str, Any], now: datetime
+) -> dict[str, Any]:
+    """Dedupe on the open incident, monthly AI hard stop, daily triage cap (ALARM);
+    an open incident to resolve (OK)."""
+    fields = _triage_fields(event)
+    run_id, started_at = base["run_id"], base["started_at"]
+    table = rt.deps.repo.table
+    lock = TriageStore(table).open_lock(fields["alarm_name"])
+    active = _active_config(rt)
+    decision = admit_triage(
+        table,
+        _policy(active),
+        now=now,
+        state_value=fields["state_value"],
+        open_lock=lock,
+        force=base["force"],
+        override_budget=base["override_budget"],
+        daily_cap=active.max_triage_runs_per_day,
+    )
+    if decision.budget_state in WARNING_STATES:
+        _budget_alerts(rt, active, now)
+    if decision.budget_override:
+        log_event("monthly AI hard stop overridden", level="WARNING", detail=decision.detail)
+    label = alarm_label(fields["alarm_name"], _project(rt))
+    result = {
+        **base,
+        **fields,
+        "ticker": label[:64],
+        **decision.as_dict(),
+        "skip": not decision.proceed,
+    }
+    log_event("guardrails checked", **result)
+    if not decision.proceed and fields["state_value"] == "ALARM":
+        _record_run(
+            rt,
+            started_at,
+            run_id,
+            {
+                "status": "SKIPPED",
+                "reason": decision.reason,
+                "detail": decision.detail or None,
+                "kind": TRIAGE,
+                "ticker": label[:64],
+                "alarm_name": fields["alarm_name"],
+            },
+        )
+    return result
+
+
+def _resolve_incident(rt: Runtime, event: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
+    """Alarm back to OK: no Bedrock tokens, no daily cap slot."""
+    run_id, started_at = _run_id(event), _started_at(event, _now())
+    resolved = TriageStore(rt.deps.repo.table).resolve(fields["alarm_name"], _now())
+    base = {"kind": TRIAGE, "run_id": run_id, "started_at": started_at, **fields}
+    if resolved is None:
+        log_event("nothing to resolve", run_id=run_id, alarm_name=fields["alarm_name"])
+        return {**base, "status": "SKIPPED", "resolved": False, "skip_email": True,
+                "reason": "no_open_incident"}  # fmt: skip
+    result = {
+        **base,
+        "status": "RESOLVED",
+        "resolved": True,
+        "skip_email": False,
+        "incident_id": resolved.get("incident_id"),
+        "incident_sk": resolved.get("incident_sk") or resolved.get("SK"),
+        "resolved_at": resolved.get("resolved_at"),
+        "duration_seconds": resolved.get("duration_seconds"),
+    }
+    log_event("incident resolved", **result)
+    return result
+
+
+def _run_triage_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
+    now = _now()
+    if _flag(event.get("guardrails_reserved")):
+        fields = _triage_fields(event)
+        run_id, started_at = _run_id(event), _started_at(event, now)
+    else:
+        check = _guardrail_step(rt, event)
+        if not check["proceed"]:
+            return {"status": "SKIPPED", "skip_email": True, **check}
+        fields = {k: check.get(k) for k in _triage_fields(event)}
+        run_id, started_at = check["run_id"], check["started_at"]
+    if fields["state_value"] == "OK":
+        return _resolve_incident(rt, {**event, "run_id": run_id, "started_at": started_at}, fields)
+
+    overrides = _overrides(rt.deps.settings, event)
+    config = _active_config(rt).with_run_overrides(overrides["model_id"], overrides["effort"])
+    tracker = _tracker_for(config, graph_spec.TRIAGE_INVESTIGATE)
+    ctx = _new_triage_context(rt)
+    label = alarm_label(fields["alarm_name"], ctx.project)
+    log_event(
+        "incident triage started",
+        run_id=run_id,
+        alarm_name=fields["alarm_name"],
+        model_id=tracker.model_id,
+        config_version=config.version,
+    )
+    charge = {"run_id": run_id, "started_at": started_at, "tracker": tracker, "config": config}
+    try:
+        final = run_triage(
+            TriageDeps(agent=rt.deps, ctx=ctx),
+            tracker,
+            run_id=run_id,
+            started_at=started_at,
+            source=str(event.get("source") or "")[:32] or None,
+            force=_flag(event.get("force")),
+            config=config,
+            **fields,
+        )
+    except Exception as exc:
+        _charge(rt, event, kind=TRIAGE, **charge)
+        error = _error_text(f"{type(exc).__name__}: {exc}")
+        if is_transient(exc):
+            log_event("triage hit a transient error", level="WARNING", run_id=run_id, error=error)
+            raise TransientAgentError(error) from exc
+        log_event("incident triage failed", level="ERROR", run_id=run_id, error=error)
+        _record_failure(
+            rt, started_at, run_id, label[:64], None, error, tracker,
+            {"kind": TRIAGE, "alarm_name": fields["alarm_name"]},
+        )  # fmt: skip
+        raise
+    _charge(rt, event, kind=TRIAGE, **charge)
+    incident = final["incident"]
+    result = {
+        "status": "SUCCEEDED",
+        "kind": TRIAGE,
+        "run_id": run_id,
+        "started_at": started_at,
+        "alarm_name": fields["alarm_name"],
+        "state_value": fields["state_value"],
+        "incident_id": incident["incident_id"],
+        "incident_sk": incident["incident_sk"],
+        "incident_status": incident["status"],
+        "severity": incident["severity"],
+        "affected_component": incident["affected_component"],
+        "report_source": incident["report_source"],
+        "resolved": False,
+        "skip_email": False,
+        **tracker.summary(),
+    }
+    log_event("incident triage succeeded", **result)
+    return result
+
+
+def _triage_report_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
+    settings = rt.deps.settings
+    base = {"run_id": event.get("run_id"), "incident_id": event.get("incident_id"),
+            "kind": TRIAGE}  # fmt: skip
+    if _flag(event.get("skip_email_report")):
+        log_event("email report skipped", reason="skipped_by_request", **base)
+        return {**base, "sent": False, "reason": "skipped_by_request"}
+    if _flag(event.get("skip_email")):
+        return {**base, "sent": False, "reason": "nothing_to_notify"}
+    if not settings.enable_email_reports:
+        log_event("email report skipped", reason="disabled", **base)
+        return {**base, "sent": False, "reason": "disabled"}
+    sk = event.get("incident_sk")
+    if not isinstance(sk, str) or not INCIDENT_SK_RE.match(sk):
+        raise BadRequestError("incident_sk must be <started_at>#<incident_id>")
+    incident = TriageStore(rt.deps.repo.table).get_incident(sk)
+    if incident is None:
+        raise BadRequestError("incident not found")
+    send = (
+        email_report.send_triage_resolved
+        if _flag(event.get("resolved"))
+        else email_report.send_triage_report
+    )
+    outcome = send(rt.ses, incident, enabled=True, address=settings.report_email)
+    outcome.pop("message_id", None)
+    return {**base, **outcome}
 
 
 def _run_transcript_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
@@ -659,6 +957,8 @@ def _run_transcript_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
 def _run_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
     if _kind(event) == TRANSCRIPT:
         return _run_transcript_step(rt, event)
+    if _kind(event) == TRIAGE:
+        return _run_triage_step(rt, event)
     now = _now()
     if _flag(event.get("guardrails_reserved")):
         ticker, accession = _ticker(event), _accession(event)
@@ -796,6 +1096,8 @@ def _record_failure(
 
 def _failure_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
     now = _now()
+    if event.get("kind") == TRIAGE:
+        return _triage_failure_step(rt, event, now)
     ticker = _ticker(event)
     run_id, started_at = _run_id(event), _started_at(event, now)
     error = _error_text(event.get("error"))
@@ -815,7 +1117,26 @@ def _failure_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
     return {"status": "FAILED", "run_id": run_id, "ticker": ticker, "recorded": recorded}
 
 
+def _triage_failure_step(rt: Runtime, event: dict[str, Any], now: datetime) -> dict[str, Any]:
+    alarm_name = event.get("alarm_name")
+    if not isinstance(alarm_name, str) or not ALARM_NAME_RE.match(alarm_name):
+        alarm_name = MANUAL_ALARM
+    label = alarm_label(alarm_name, _project(rt))[:64]
+    run_id, started_at = _run_id(event), _started_at(event, now)
+    error = _error_text(event.get("error"))
+    extra = {
+        "kind": TRIAGE,
+        "alarm_name": alarm_name,
+        "model_id": event.get("model_id") if isinstance(event.get("model_id"), str) else None,
+    }
+    recorded = _record_failure(rt, started_at, run_id, label, None, error, extra=extra)
+    log_event("failure recorded", run_id=run_id, ticker=label, recorded=recorded, error=error)
+    return {"status": "FAILED", "run_id": run_id, "ticker": label, "recorded": recorded}
+
+
 def _report_step(rt: Runtime, event: dict[str, Any]) -> dict[str, Any]:
+    if event.get("kind") == TRIAGE:
+        return _triage_report_step(rt, event)
     if event.get("kind") == TRANSCRIPT:
         # E-mail reports cover filing memos only; the call review is on the dashboard.
         return {"run_id": event.get("run_id"), "ticker": event.get("ticker"), "sent": False,
