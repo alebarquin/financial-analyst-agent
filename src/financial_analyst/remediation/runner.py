@@ -33,7 +33,8 @@ One run:
      ``FAILED`` (``policy_violation: modified disallowed path``);
    * added lines with account ids, e-mail addresses, AWS keys, execute-api
      hosts, Cognito pool ids or private keys -> revert, ``FAILED``;
-   * ``ruff format`` + ``ruff check`` on the changed Python files and
+   * best-effort ``ruff check --fix`` (safe fixes only), then ``ruff format``
+     + strict ``ruff check`` on the changed Python files and
      ``pytest`` (the changed test files, else the whole suite) must pass.
 5. Commit, push the branch, open a PR for HUMAN review (the agent never
    merges), dispatch ``ci.yml`` on the branch (pushes made with the workflow
@@ -135,6 +136,8 @@ STRICT RULES (a deterministic gate reverts your work and fails the run if you br
    public API and the module's conventions).
 5. Verify ONLY what you changed, in one Bash call:
    `ruff check <changed files> && python -m pytest -q <targeted test file>`.
+   Pass BOTH the changed src/ AND tests/ files to `ruff check` (remove unused imports
+   such as a leftover `import traceback` in the test file).
    NEVER run the full test suite or `ruff check .`: the runner's deterministic gate runs
    the checks again after you finish. Iterate only until those targeted checks pass.
 6. As soon as the targeted checks pass, STOP calling tools and write the summary.
@@ -677,11 +680,19 @@ def select_remediation(table: Any, incident_id: str | None) -> dict[str, Any] | 
 
 
 def run_checks(deps: RunnerDeps, files: list[str]) -> list[dict[str, Any]]:
-    """ruff format + ruff check on the changed Python files, then pytest."""
+    """Safe ruff auto-fixes, then ruff format + strict ruff check on the changed Python
+    files, then pytest.
+
+    ``ruff check --fix`` (safe fixes only, never ``--unsafe-fixes``) is best effort: it
+    removes trivially fixable issues such as an unused import (F401) the agent left
+    behind. Its exit code is ignored and it is not recorded as a check; the strict
+    ``ruff check`` that follows is the gate.
+    """
     py = [f for f in files if f.endswith(".py") and (deps.repo_dir / f).is_file()]
     tests = [f for f in py if f.startswith("tests/") and PurePosixPath(f).name.startswith("test_")]
     commands: list[tuple[str, list[str]]] = []
     if py:
+        deps.run([deps.python, "-m", "ruff", "check", "--fix", *py], cwd=deps.repo_dir)
         commands += [
             ("ruff format", [deps.python, "-m", "ruff", "format", *py]),
             ("ruff check", [deps.python, "-m", "ruff", "check", *py]),
