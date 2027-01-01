@@ -7,7 +7,7 @@ import { isAuthConfigured } from "@/lib/config";
 import { AuthModal } from "./AuthModal";
 
 interface AuthContextValue {
-  /** False until sessionStorage has been read on the client. */
+  /** False until the stored session has been read on the client. */
   ready: boolean;
   configured: boolean;
   session: AuthSession | null;
@@ -18,7 +18,10 @@ interface AuthContextValue {
   signIn: (email: string, password: string) => Promise<SignInResult>;
   completeNewPassword: (challenge: PendingChallenge, newPassword: string) => Promise<SignInResult>;
   completeMfa: (challenge: PendingChallenge, code: string) => Promise<SignInResult>;
+  /** Signs out this browser (revokes its refresh token). */
   signOut: () => Promise<void>;
+  /** Cognito GlobalSignOut: revokes the user's sessions on every device. */
+  signOutEverywhere: () => Promise<auth.SignOutEverywhereResult>;
   getIdToken: () => Promise<string | null>;
   /** Opens the sign-in modal. */
   openSignIn: () => void;
@@ -35,8 +38,14 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const sync = () => setSession(auth.loadSession());
     sync();
     setReady(true);
-    window.addEventListener(auth.SESSION_EVENT, sync);
-    return () => window.removeEventListener(auth.SESSION_EVENT, sync);
+    // Same-tab changes and other tabs (storage event) keep every tab in sync.
+    const unsubscribe = auth.subscribeToSession(sync);
+    // Silent renewal of the ID / access tokens while the page is open.
+    const stopKeeper = auth.startSessionKeeper();
+    return () => {
+      unsubscribe();
+      stopKeeper();
+    };
   }, []);
 
   const getIdToken = useCallback(async () => {
@@ -60,6 +69,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       completeNewPassword: auth.completeNewPassword,
       completeMfa: auth.completeMfa,
       signOut: auth.signOut,
+      signOutEverywhere: auth.signOutEverywhere,
       getIdToken,
       openSignIn,
     }),

@@ -3,6 +3,9 @@ import type { NextConfig } from "next";
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
+  // No Content-Security-Policy is set. If one is added, connect-src must allow the
+  // API origin and https://cognito-idp.<region>.amazonaws.com (sign-in, silent
+  // token refresh, RevokeToken and GlobalSignOut from lib/auth.ts).
   async headers() {
     return [
       {

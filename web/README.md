@@ -34,9 +34,18 @@ Add the dashboard origin (e.g. `http://localhost:3000`, the Vercel URL) to the A
 
 Admin sign-in is a small fetch-only Cognito client (`lib/auth.ts`): `USER_PASSWORD_AUTH`,
 the `NEW_PASSWORD_REQUIRED` challenge for the first login with an admin-created temporary
-password, optional TOTP, refresh and token revocation. Tokens live in `sessionStorage` only
-and are sent as `Authorization: Bearer <idToken>` on `POST /companies`,
-`DELETE /companies/{ticker}` and `POST /companies/{ticker}/analyze`.
+password, optional TOTP, refresh, token revocation and `GlobalSignOut`. The session is
+persisted in `localStorage` (one sign-in per browser, a 10-year refresh token; older
+`sessionStorage` sessions are migrated once) and the ID token is sent as
+`Authorization: Bearer <idToken>` on the JWT routes (`POST /companies`,
+`DELETE /companies/{ticker}`, `POST /companies/{ticker}/analyze`, `/admin/ai/*`).
+The 60-minute ID / access tokens are renewed silently (before expiry, on tab
+focus / visibility / back online, and after a 401, which is retried once) with a
+single-flight refresh. Only a definitive Cognito rejection clears the session; network
+errors, throttling and 5xx keep it. Tabs stay in sync through the `storage` event.
+*Sign out* revokes this browser's refresh token; *Sign out everywhere* (`/admin`) revokes
+all of them. The session stays on the browser until sign-out. Users signed in before this
+change sign in once more to get the long-lived refresh token.
 
 ## Checks
 
@@ -44,9 +53,10 @@ and are sent as `Authorization: Bearer <idToken>` on `POST /companies`,
 npm run lint
 npm run typecheck   # next typegen && tsc --noEmit
 npm run build
+npm test            # Node's built-in test runner: auth / API client (tests/*.test.ts)
 ```
 
-CI runs the same three in the `web` job.
+CI runs the same four in the `web` job.
 
 ## Vercel ignored build step
 

@@ -1,2 +1,5 @@
 .vercel
 .env*
+
+# Compiled unit tests (npm test)
+.test-dist/

@@ -694,11 +694,25 @@ POOL_ID=$(AWS_PROFILE=dev terraform -chdir=infra/envs/dev output -raw cognito_us
 aws cognito-idp admin-create-user --profile dev --region us-east-1 \
   --user-pool-id "$POOL_ID" --username "<your-email>" \
   --user-attributes Name=email,Value="<your-email>" Name=email_verified,Value=true
-# Admin panel (/admin): add the user to the Terraform-managed "admin" group, then sign
-# out and in again so the new ID token carries cognito:groups.
+# Admin panel (/admin): add the user to the Terraform-managed "admin" group. The next
+# silent token refresh (within the hour) or a new sign-in adds it to cognito:groups.
 aws cognito-idp admin-add-user-to-group --profile dev --region us-east-1 \
   --user-pool-id "$POOL_ID" --username "<your-email>" --group-name admin
 ```
+
+**Sessions (persistent sign-in).** Sign in once per browser and stay signed in. The app
+client issues 60-minute ID / access tokens and a refresh token valid for 3650 days (the
+Cognito maximum; no rotation, token revocation on). The dashboard keeps the session in
+`localStorage` and renews the tokens silently: shortly before they expire, when the tab
+becomes visible, regains focus or comes back online, and after a 401 from the API (the
+request is then retried once). The session is only dropped on sign-out or when Cognito
+definitively rejects the refresh token (revoked, expired, user disabled / deleted /
+password reset); offline, throttling or 5xx errors keep it and retry later. *Sign out*
+revokes this browser's refresh token; *Sign out everywhere* in `/admin` calls Cognito
+`GlobalSignOut` and revokes every device (ID tokens already issued stay valid at the API
+for at most 60 minutes). The session stays on that browser until you sign out, so don't
+sign in on a shared computer. Existing users (older 30-day, tab-only sessions) need to sign
+in once more to get a 10-year refresh token.
 
 ## Phase 4: AI Analyst Agent
 
@@ -1666,7 +1680,7 @@ flowchart TD
     PR["Pull request"] --> CH{"changes<br/>(git diff path filters)"}
     CH -->|always| SS["secret-scan<br/>gitleaks + identifiers"]
     CH -->|python| PY["ruff + pytest"]
-    CH -->|web| WEB["lint + typecheck + build"]
+    CH -->|web| WEB["lint + typecheck + unit tests + build"]
     CH -->|infra| TFS["terraform fmt + validate"]
     TFS --> PLAN["terraform plan<br/>(read-only plan role)"]
     PLAN --> CMT["single PR comment<br/>(redacted plan summary)"]

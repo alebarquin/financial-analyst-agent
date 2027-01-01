@@ -11,6 +11,7 @@ import pytest
 
 from financial_analyst.api import admin, service
 from financial_analyst.api import handler as api_handler
+from financial_analyst.api import transcripts as transcripts_api
 from financial_analyst.api.service import ApiDeps
 from financial_analyst.ingest import transcripts as tr
 from financial_analyst.ingest.store import company_pk
@@ -38,6 +39,8 @@ class FakeSfn:
 def api(deps, aws, monkeypatch) -> ApiDeps:
     monkeypatch.setattr(service, "_now", lambda: NOW)
     monkeypatch.setattr(admin, "_now", lambda: NOW)
+    # transcripts imports _now by name, so patching service._now does not reach it.
+    monkeypatch.setattr(transcripts_api, "_now", lambda: NOW)
     sqs = aws["sqs"]
     queue = sqs.create_queue(QueueName="financial-analyst-agent-transcripts")["QueueUrl"]
     dlq = sqs.create_queue(QueueName="financial-analyst-agent-transcripts-dlq")["QueueUrl"]

@@ -9,6 +9,7 @@ import {
   History,
   Lock,
   LoaderCircle,
+  LogOut,
   Mic,
   Play,
   RefreshCw,
@@ -62,6 +63,8 @@ const DRY_RUN_POLL_MS = 3_000;
 /* ------------------------------------------------------------------ gate -- */
 export function AdminPanel() {
   const { ready, configured, isAuthenticated, isAdmin, openSignIn, email } = useAuth();
+  // Survives the gate switching to "Access restricted" after "Sign out everywhere".
+  const [signedOutNotice, setSignedOutNotice] = useState<string | null>(null);
 
   if (!ready) {
     return (
@@ -75,6 +78,11 @@ export function AdminPanel() {
     return (
       <>
         <AdminHead />
+        {signedOutNotice && !isAuthenticated && (
+          <div className="notice notice-ok">
+            <CircleCheck size={16} /> {signedOutNotice}
+          </div>
+        )}
         <section className="card state-box">
           <Lock size={28} />
           <h2 style={{ margin: 0 }}>Access restricted</h2>
@@ -96,7 +104,79 @@ export function AdminPanel() {
       </>
     );
   }
-  return <AdminConsole />;
+  return (
+    <>
+      <AdminConsole />
+      <SessionSecuritySection onSignedOut={setSignedOutNotice} />
+    </>
+  );
+}
+
+/* ------------------------------------------------------ session security -- */
+/**
+ * "Sign out everywhere": Cognito GlobalSignOut with the admin's own access token
+ * (no IAM permission). Revokes every refresh token of this user on every device,
+ * this browser included. Only rendered for admins (the AdminPanel gate).
+ */
+function SessionSecuritySection({ onSignedOut }: { onSignedOut: (message: string) => void }) {
+  const { signOutEverywhere } = useAuth();
+  const [confirming, setConfirming] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const run = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await signOutEverywhere();
+      onSignedOut(
+        result === "signed_out"
+          ? "Signed out everywhere: every session of this account was revoked. Sign in again to continue."
+          : "This session was already invalid, so it was removed from this browser. Sign in again to continue.",
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      setBusy(false);
+      setConfirming(false);
+    }
+  };
+
+  return (
+    <section className="card panel" style={{ marginTop: "1rem" }}>
+      <div className="panel-head">
+        <h2 className="panel-title">
+          <LogOut size={17} /> Sessions
+        </h2>
+        <span className="muted" style={{ fontSize: "0.8rem" }}>
+          Sign-in lasts until sign-out on each browser
+        </span>
+      </div>
+      <p className="muted" style={{ fontSize: "0.82rem", margin: "0 0 0.6rem" }}>
+        <em>Sign out everywhere</em> revokes the refresh tokens of this account on every browser and device, including
+        this one. ID tokens already issued stay accepted by the API until they expire (at most 60 minutes).
+      </p>
+      {error && (
+        <div className="notice notice-danger" style={{ marginBottom: "0.6rem" }}>
+          <TriangleAlert size={16} /> {error}
+        </div>
+      )}
+      {confirming ? (
+        <span className="confirm-inline">
+          Sign out of every device?
+          <button type="button" className="btn btn-sm btn-danger" onClick={() => void run()} disabled={busy}>
+            {busy ? <LoaderCircle size={13} className="spin" /> : <LogOut size={13} />} Confirm
+          </button>
+          <button type="button" className="btn btn-sm btn-ghost" onClick={() => setConfirming(false)} disabled={busy}>
+            Cancel
+          </button>
+        </span>
+      ) : (
+        <button type="button" className="btn btn-sm" onClick={() => setConfirming(true)}>
+          <LogOut size={13} /> Sign out everywhere
+        </button>
+      )}
+    </section>
+  );
 }
 
 function AdminHead({ right, sub }: { right?: React.ReactNode; sub?: React.ReactNode }) {
