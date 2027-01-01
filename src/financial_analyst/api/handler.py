@@ -46,7 +46,7 @@ from collections.abc import Callable
 from functools import lru_cache
 from typing import Any
 
-from financial_analyst import config, faults
+from financial_analyst import config, faults, tracing
 from financial_analyst.api import admin, demo_probe, incidents, service, transcripts
 from financial_analyst.api.service import ApiDeps, ApiError
 from financial_analyst.ingest.runtime import Settings
@@ -457,10 +457,42 @@ def _bedrock_client(env: dict[str, str]) -> Any:
     )
 
 
+_ROUTE_PARAM_RE = re.compile(r"\(\?P<(\w+)>[^)]*\)")
+
+
+def route_template(path: str) -> str:
+    """Low-cardinality route of a request (``/companies/{ticker}``), never the raw path."""
+    if len(path) > 1:
+        path = path.rstrip("/")
+    for _route_method, pattern, _fn in ROUTES:
+        if pattern.match(path):
+            return _ROUTE_PARAM_RE.sub(r"{\1}", pattern.pattern).strip("^$")
+    return "unmatched"
+
+
+def _request_line(event: Any) -> tuple[str, str]:
+    event = event if isinstance(event, dict) else {}
+    http = (event.get("requestContext") or {}).get("http") or {}
+    method = str(http.get("method") or "GET").upper()
+    path = str(event.get("rawPath") or http.get("path") or "/")
+    return method, route_template(path)
+
+
 def handler(event: Any, context: Any) -> dict[str, Any]:  # Lambda entry point
-    try:
-        deps = build_api_deps()
-    except Exception:
-        log.exception("API configuration error")
-        return response(500, {"error": "internal error"})
-    return handle(event, deps)
+    method, route = _request_line(event)
+    # Server span per request (child of the Lambda segment); fault-injection and
+    # demo-probe exceptions still escape unchanged (recorded as span faults).
+    with tracing.invocation(
+        f"{method} {route}",
+        kind=tracing.SERVER,
+        attributes={"http.request.method": method, "http.route": route},
+    ) as span:
+        try:
+            deps = build_api_deps()
+        except Exception:
+            log.exception("API configuration error")
+            result = response(500, {"error": "internal error"})
+        else:
+            result = handle(event, deps)
+        span.set_http_status(result.get("statusCode"))
+        return result

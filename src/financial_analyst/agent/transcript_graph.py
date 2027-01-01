@@ -61,8 +61,8 @@ from financial_analyst.agent.graph import (
     RunTracker,
     StructuredOutputError,
     TokenBudgetExceededError,
-    _error_detail,
     _message_text,
+    run_node,
 )
 from financial_analyst.agent.graph_spec import (
     CHUNK_TRANSCRIPT,
@@ -1282,14 +1282,7 @@ def build_transcript_graph(
         effort = config.node_effort(node) if is_llm else None
 
         def run(state: TranscriptState) -> dict[str, Any]:
-            entry = tracker.begin(node, model_id, effort)
-            try:
-                out = fn(state)
-            except Exception as exc:
-                tracker.end(entry, "error", _error_detail(exc))
-                raise
-            tracker.end(entry, "ok")
-            return out
+            return run_node("transcript", node, tracker, fn, state, model_id, effort)
 
         return run
 

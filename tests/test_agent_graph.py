@@ -8,7 +8,9 @@ from datetime import UTC, datetime
 import pytest
 from botocore.exceptions import ClientError
 from langchain_core.messages import ToolMessage
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 
+from financial_analyst import tracing
 from financial_analyst.agent import catalog, email_report, graph, handler
 from financial_analyst.agent.graph import AgentDeps, RunTracker, parse_analysis_json
 from financial_analyst.agent.repository import AGENT_RUNS_PK, AgentRepository, analysis_sk
@@ -762,3 +764,42 @@ def test_settings_from_env():
     assert settings.max_tool_iterations == 4  # out of range -> default
     assert settings.enable_email_reports and settings.problems() == []
     assert EMAIL not in repr(settings)
+
+
+def test_node_and_tool_spans_stay_in_the_invocation_trace(store, aws, monkeypatch):
+    """LangGraph may run nodes on worker threads: spans must never become new traces."""
+    header = "Root=1-67a1b2c3-aaaabbbbccccddddeeeeffff;Parent=1111111111111111;Sampled=1"
+    exporter = InMemorySpanExporter()
+    tracing.reset()
+    monkeypatch.setenv(tracing.LAMBDA_TRACE_ENV, header)
+    try:
+        assert tracing.init(
+            env={"AWS_LAMBDA_FUNCTION_NAME": "agent", "OTEL_TRACE_SAMPLE_RATIO": "1"},
+            exporter=exporter,
+        )
+        model = FakeChatModel(_happy_script(), structured_result(sample_analysis(_llm_flags())))
+        deps = _deps(store, model)
+        tracker = RunTracker(model_id=deps.settings.model_id, effort=deps.settings.effort)
+        with tracing.invocation("agent run_analysis"):
+            graph.run_analysis(
+                deps,
+                tracker,
+                ticker="AAPL",
+                accession=None,
+                force=False,
+                run_id="run-trace",
+                started_at="2026-12-31T12:30:00Z",
+            )
+        spans = exporter.get_finished_spans()
+    finally:
+        tracing.reset()
+    names = {s.name for s in spans}
+    assert {f"analyst.{n}" for n in graph.NODES} <= names
+    assert {"tool.get_metrics", "tool.get_filing_section"} <= names
+    assert {f"{s.context.trace_id:032x}" for s in spans} == {"67a1b2c3aaaabbbbccccddddeeeeffff"}
+    by_id = {s.context.span_id: s for s in spans}
+    for span in spans:
+        if span.name.startswith("tool."):
+            assert by_id[span.parent.span_id].name == "analyst.llm_analysis"
+        elif span.name.startswith("analyst."):
+            assert by_id[span.parent.span_id].name == "agent run_analysis"

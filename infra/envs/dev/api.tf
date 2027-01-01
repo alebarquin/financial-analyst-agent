@@ -50,4 +50,7 @@ module "api" {
   transcripts_dlq_url   = module.ingestion.transcripts_dlq_url
   transcripts_dlq_arn   = module.ingestion.transcripts_dlq_arn
   av_daily_request_cap  = module.ingestion.av_daily_request_cap
+
+  # OpenTelemetry tracing (see ingestion.tf local.otel_environment).
+  tracing_environment = local.otel_environment
 }

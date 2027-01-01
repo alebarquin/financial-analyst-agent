@@ -17,6 +17,8 @@ on:
       - "src/**"
       - "Dockerfile.agent"
       - "requirements-agent.txt"
+      - "requirements-lambda.txt"
+      - "scripts/build_lambda_deps.py"
       - ".dockerignore"
       - ".github/workflows/cd.yml"
   workflow_dispatch:
@@ -200,6 +202,11 @@ jobs:
 
       - name: Install boto3
         run: python -m pip install "$(grep -E '^boto3==' requirements-dev.txt)"
+
+      # The zip Lambdas' OpenTelemetry packages (hash-pinned, pure Python), read
+      # by archive_file at apply time. The plan fails without them (precondition).
+      - name: Vendor Lambda dependencies (OpenTelemetry)
+        run: python scripts/build_lambda_deps.py
 
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3

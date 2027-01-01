@@ -40,6 +40,7 @@ from langchain_core.tools import BaseTool, tool
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
+from financial_analyst import tracing
 from financial_analyst.agent import graph_spec
 from financial_analyst.agent.filing_text import MDA, RISK_FACTORS, extract_sections
 from financial_analyst.agent.graph_spec import (
@@ -336,13 +337,17 @@ def make_tools(metrics: dict[str, Any], sections: dict[str, dict[str, Any]]) -> 
 
 
 def _run_tool(tools: dict[str, BaseTool], call: dict[str, Any]) -> str:
-    selected = tools.get(call.get("name", ""))
-    if selected is None:
-        return json.dumps({"error": f"unknown tool {call.get('name')!r}"})
-    try:
-        return str(selected.invoke(call.get("args") or {}))
-    except (ValidationError, ValueError, TypeError) as exc:
-        return json.dumps({"error": f"invalid arguments: {type(exc).__name__}"})
+    name = str(call.get("name", ""))
+    selected = tools.get(name)
+    with tracing.span(f"tool.{name}", attributes={"faa.tool": name}) as span:
+        if selected is None:
+            span.set_error("unknown tool")
+            return json.dumps({"error": f"unknown tool {call.get('name')!r}"})
+        try:
+            return str(selected.invoke(call.get("args") or {}))
+        except (ValidationError, ValueError, TypeError) as exc:
+            span.set_error(type(exc).__name__)
+            return json.dumps({"error": f"invalid arguments: {type(exc).__name__}"})
 
 
 # ---------------------------------------------------------------------------
@@ -464,6 +469,46 @@ def _analysis_request(state: AgentState) -> str:
 
 def _error_detail(exc: BaseException) -> str:
     return f"{type(exc).__name__}: {exc}"
+
+
+def run_node(
+    graph_name: str,
+    node: str,
+    tracker: RunTracker,
+    fn: Callable[[Any], dict[str, Any]],
+    state: Any,
+    model_id: str | None,
+    effort: str | None,
+) -> dict[str, Any]:
+    """Run one LangGraph node: run-trace entry + OpenTelemetry span.
+
+    The span (``<graph>.<node>``) carries the node's model, tokens and estimated
+    cost; its Bedrock calls and tool calls are child spans.
+    """
+    attributes = {"faa.graph": graph_name, "faa.node": node, "gen_ai.request.model": model_id}
+    with tracing.span(f"{graph_name}.{node}", attributes=attributes) as span:
+        entry = tracker.begin(node, model_id, effort)
+        try:
+            out = fn(state)
+        except Exception as exc:
+            tracker.end(entry, "error", _error_detail(exc))
+            _span_usage(span, entry)
+            raise
+        tracker.end(entry, "ok")
+        _span_usage(span, entry)
+        return out
+
+
+def _span_usage(span: tracing.SpanHandle, entry: dict[str, Any]) -> None:
+    span.set_attributes(
+        {
+            "gen_ai.usage.input_tokens": entry["input_tokens"],
+            "gen_ai.usage.output_tokens": entry["output_tokens"],
+            "faa.cost_usd": round_cost(entry["_cost"]),
+            "faa.tool_calls": len(entry["tool_calls"]),
+            "faa.status": entry["status"],
+        }
+    )
 
 
 def parse_review_decisions(text: str) -> dict[str, tuple[bool, str]]:
@@ -900,14 +945,7 @@ def build_graph(
         effort = config.node_effort(node) if is_llm else None
 
         def run(state: AgentState) -> dict[str, Any]:
-            entry = tracker.begin(node, model_id, effort)
-            try:
-                out = fn(state)
-            except Exception as exc:
-                tracker.end(entry, "error", _error_detail(exc))
-                raise
-            tracker.end(entry, "ok")
-            return out
+            return run_node("analyst", node, tracker, fn, state, model_id, effort)
 
         return run
 

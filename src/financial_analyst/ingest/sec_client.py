@@ -26,7 +26,7 @@ from datetime import UTC, datetime
 from http.client import HTTPException
 from typing import Any
 
-from financial_analyst import config
+from financial_analyst import config, tracing
 
 log = logging.getLogger(__name__)
 
@@ -170,23 +170,31 @@ class SecClient:
                     "Accept": "application/json, text/html, */*",
                 },
             )
-            try:
-                with self._urlopen(request, timeout=self.timeout) as resp:
-                    body = resp.read()
-                    return _decode_body(body, resp.headers.get("Content-Encoding"))
-            except urllib.error.HTTPError as exc:
-                status = exc.code
-                if status == 404:
-                    raise SecNotFoundError(url, status) from exc
-                if status not in RETRYABLE_STATUS:
-                    raise SecHttpError(url, status, "(not retryable)") from exc
-                retry_after = parse_retry_after(
-                    exc.headers.get("Retry-After") if exc.headers else None
-                )
-                last_error = SecHttpError(url, status)
-            except (HTTPException, OSError) as exc:
-                # OSError covers URLError, TimeoutError and connection resets.
-                last_error = exc
+            with tracing.span(
+                f"GET {parsed.hostname}",
+                kind=tracing.CLIENT,
+                attributes=tracing.http_attributes("GET", url, **{"faa.attempt": attempt + 1}),
+            ) as span:
+                try:
+                    with self._urlopen(request, timeout=self.timeout) as resp:
+                        span.set_http_status(getattr(resp, "status", None))
+                        body = resp.read()
+                        return _decode_body(body, resp.headers.get("Content-Encoding"))
+                except urllib.error.HTTPError as exc:
+                    status = exc.code
+                    span.set_http_status(status)
+                    if status == 404:
+                        raise SecNotFoundError(url, status) from exc
+                    if status not in RETRYABLE_STATUS:
+                        raise SecHttpError(url, status, "(not retryable)") from exc
+                    retry_after = parse_retry_after(
+                        exc.headers.get("Retry-After") if exc.headers else None
+                    )
+                    last_error = SecHttpError(url, status)
+                except (HTTPException, OSError) as exc:
+                    # OSError covers URLError, TimeoutError and connection resets.
+                    span.set_error(type(exc).__name__)
+                    last_error = exc
 
             if attempt + 1 < self.max_attempts:
                 delay = self._backoff(attempt, retry_after)

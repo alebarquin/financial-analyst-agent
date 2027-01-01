@@ -24,6 +24,7 @@ from collections.abc import Callable
 from http.client import HTTPException
 from typing import Any
 
+from financial_analyst import tracing
 from financial_analyst.ingest.transcripts import ParsedResponse, parse_response
 
 AV_URL = "https://www.alphavantage.co/query"
@@ -152,16 +153,22 @@ class AlphaVantageClient:
             headers={"Accept": "application/json", "User-Agent": "financial-analyst-agent"},
         )
         self.request_count += 1
-        try:
-            with self._urlopen(request, timeout=self.timeout) as resp:
-                body = resp.read(MAX_RESPONSE_BYTES + 1)
-        except urllib.error.HTTPError as exc:
-            # ``from None``: the chained exception carries the URL (and the key).
-            raise AlphaVantageError(f"HTTP {exc.code} from Alpha Vantage") from None
-        except (HTTPException, OSError) as exc:
-            raise AlphaVantageError(
-                redact_key(f"request failed: {type(exc).__name__}", key)
-            ) from None
+        # The span records scheme + host + path only: the query holds the API key.
+        with tracing.span(
+            f"GET {AV_HOST}", kind=tracing.CLIENT, attributes=tracing.http_attributes("GET", url)
+        ) as span:
+            try:
+                with self._urlopen(request, timeout=self.timeout) as resp:
+                    span.set_http_status(getattr(resp, "status", None))
+                    body = resp.read(MAX_RESPONSE_BYTES + 1)
+            except urllib.error.HTTPError as exc:
+                span.set_http_status(exc.code)
+                # ``from None``: the chained exception carries the URL (and the key).
+                raise AlphaVantageError(f"HTTP {exc.code} from Alpha Vantage") from None
+            except (HTTPException, OSError) as exc:
+                raise AlphaVantageError(
+                    redact_key(f"request failed: {type(exc).__name__}", key)
+                ) from None
         if len(body) > MAX_RESPONSE_BYTES:
             raise AlphaVantageError("response too large")
         try:

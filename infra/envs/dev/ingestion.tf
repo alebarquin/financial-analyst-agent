@@ -14,12 +14,41 @@ locals {
     "financial_analyst/agent/graph_spec.py",
     "financial_analyst/agent/runtime_config.py",
   ]
+
+  # Vendored OpenTelemetry packages (requirements-lambda.txt), built by
+  # scripts/build_lambda_deps.py into a git-ignored directory before plan/apply.
+  # The marker holds the SHA-256 of requirements-lambda.txt (see the
+  # precondition below: a missing or stale build fails the plan).
+  lambda_deps_dir          = "${path.root}/.build/lambda-deps"
+  lambda_deps_marker       = "${local.lambda_deps_dir}/.faa-lambda-deps"
+  lambda_requirements_path = "${path.root}/../../../requirements-lambda.txt"
+  lambda_deps_files = var.otel_enabled ? [
+    for f in fileset(local.lambda_deps_dir, "**") : f
+    if f != ".faa-lambda-deps" && !strcontains(f, "__pycache__")
+  ] : []
+
+  # zip path => file on disk. Source first, then the vendored packages (their
+  # top-level names never collide with financial_analyst/).
+  lambda_sources = merge(
+    {
+      for f in fileset(local.src_dir, "financial_analyst/**/*.py") : f => "${local.src_dir}/${f}"
+      if !startswith(f, "financial_analyst/agent/") || contains(local.shared_agent_modules, f)
+    },
+    { for f in local.lambda_deps_files : f => "${local.lambda_deps_dir}/${f}" },
+  )
+
+  # Tracing configuration of every Lambda (financial_analyst/tracing.py).
+  otel_environment = {
+    OTEL_ENABLED            = var.otel_enabled ? "true" : "false"
+    OTEL_TRACE_SAMPLE_RATIO = tostring(var.otel_trace_sample_ratio)
+  }
 }
 
-# Built at plan time from the checked-out source, so a clean checkout (and CI)
-# can plan without a separate build step. Only *.py files under the package
-# are included (no __pycache__, no tests); boto3 comes from the Lambda runtime.
-# The archive is reproducible: fixed file mode, and the provider zeroes mtimes.
+# Built at plan time from the checked-out source (+ the vendored OpenTelemetry
+# packages, see local.lambda_deps_dir). Only *.py files under the package are
+# included (no __pycache__, no tests); boto3 comes from the Lambda runtime.
+# The archive is reproducible: fixed file mode, the provider zeroes mtimes, and
+# the vendored files contain no install-time metadata.
 data "archive_file" "lambda" {
   type             = "zip"
   output_path      = local.package_path
@@ -30,14 +59,19 @@ data "archive_file" "lambda" {
     # third-party libraries and must not change the zip of the other Lambdas.
     # Exception: the standard-library modules shared with the API (model
     # allowlist, graph spec, runtime config), so both read one source of truth.
-    for_each = sort([
-      for f in fileset(local.src_dir, "financial_analyst/**/*.py") : f
-      if !startswith(f, "financial_analyst/agent/") || contains(local.shared_agent_modules, f)
-    ])
+    # Map keys iterate in lexical order: the file order is stable.
+    for_each = local.lambda_sources
 
     content {
-      filename = source.value
-      content  = file("${local.src_dir}/${source.value}")
+      filename = source.key
+      content  = file(source.value)
+    }
+  }
+
+  lifecycle {
+    precondition {
+      condition     = !var.otel_enabled || try(trimspace(file(local.lambda_deps_marker)), "") == filesha256(local.lambda_requirements_path)
+      error_message = "The vendored OpenTelemetry packages are missing or stale: run `python3 scripts/build_lambda_deps.py` before terraform plan/apply (or set otel_enabled = false)."
     }
   }
 }
@@ -92,6 +126,9 @@ module "ingestion" {
   transcripts_enabled          = var.transcripts_enabled
   av_daily_request_cap         = var.av_daily_request_cap
   transcript_backfill_quarters = var.transcript_backfill_quarters
+
+  # OpenTelemetry tracing (X-Ray Active on both functions).
+  tracing_environment = local.otel_environment
 }
 
 # Seed watchlist. CIKs are pinned (resolved with scripts/resolve_ciks.py from

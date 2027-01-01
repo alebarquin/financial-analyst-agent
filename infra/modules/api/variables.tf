@@ -260,3 +260,9 @@ variable "av_daily_request_cap" {
   type        = number
   default     = 20
 }
+
+variable "tracing_environment" {
+  description = "OpenTelemetry tracing settings (OTEL_ENABLED, OTEL_TRACE_SAMPLE_RATIO) merged into the Lambda environment."
+  type        = map(string)
+  default     = {}
+}

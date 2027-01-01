@@ -40,6 +40,15 @@ data "aws_iam_policy_document" "scheduler" {
     resources = ["${aws_cloudwatch_log_group.scheduler.arn}:*"]
   }
 
+  # Active tracing: the Lambda X-Ray daemon sends the function's segments and
+  # OpenTelemetry spans with this role. X-Ray has no resource-level permissions.
+  statement {
+    sid       = "XRay"
+    effect    = "Allow"
+    actions   = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"]
+    resources = ["*"]
+  }
+
   statement {
     sid       = "WatchlistPartition"
     effect    = "Allow"
@@ -115,6 +124,15 @@ data "aws_iam_policy_document" "ingest" {
     effect    = "Allow"
     actions   = ["logs:CreateLogStream", "logs:PutLogEvents"]
     resources = ["${aws_cloudwatch_log_group.ingest.arn}:*"]
+  }
+
+  # Active tracing: the Lambda X-Ray daemon sends the function's segments and
+  # OpenTelemetry spans with this role. X-Ray has no resource-level permissions.
+  statement {
+    sid       = "XRay"
+    effect    = "Allow"
+    actions   = ["xray:PutTraceSegments", "xray:PutTelemetryRecords"]
+    resources = ["*"]
   }
 
   statement {

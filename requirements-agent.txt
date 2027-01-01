@@ -10,3 +10,11 @@ lxml==6.2.1
 # The Lambda base image ships its own boto3; pinning installs a known version
 # into the task root (it shadows the runtime copy) that langchain-aws supports.
 boto3==1.45.11
+# OpenTelemetry tracing (financial_analyst/tracing.py + xray_exporter.py): SDK +
+# AWS X-Ray id generator / propagator only, pure Python, no exporter packages.
+# Keep in sync with requirements-lambda.txt (tests/test_packaging.py checks it).
+opentelemetry-api==1.46.2
+opentelemetry-sdk==1.46.2
+opentelemetry-semantic-conventions==0.67b2
+opentelemetry-sdk-extension-aws==2.1.0
+opentelemetry-propagator-aws-xray==1.0.2

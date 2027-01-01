@@ -155,3 +155,8 @@ output "alphavantage_secret_name" {
   description = "Set its value out-of-band: aws secretsmanager put-secret-value --secret-id <name> (README)."
   value       = module.ingestion.alphavantage_secret_name
 }
+
+output "observability_dashboard_name" {
+  description = "CloudWatch dashboard of the project (console URL built from the region only, never the account id)."
+  value       = module.observability.dashboard_name
+}
