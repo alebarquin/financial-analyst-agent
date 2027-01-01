@@ -547,6 +547,7 @@ function RunDetail({ run: initial, token }: { run: RemediationRun; token: () => 
             {trace.timed_out && <span className="pill pill-danger">timed out</span>}
             {trace.token_budget_exceeded && <span className="pill pill-warn">token budget exceeded</span>}
             {trace.budget_stopped && <span className="pill pill-warn">stopped by the runner</span>}
+            {trace.reached_max_turns && <span className="pill pill-warn">reached max turns</span>}
           </div>
           {tools.length > 0 && (
             <p className="muted" style={{ margin: "0 0 0.4rem", fontSize: "0.78rem" }}>

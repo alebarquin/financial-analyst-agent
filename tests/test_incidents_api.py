@@ -512,9 +512,9 @@ def test_admin_config_exposes_the_remediation_settings(api):
     assert code == 200
     config = body["config"]
     assert config["remediation_effort"] == "low"
-    assert config["remediation_max_turns"] == 15
+    assert config["remediation_max_turns"] == 25
     assert config["remediation_max_tokens"] == 120_000
-    assert body["bounds"]["remediation_max_turns"] == {"min": 5, "max": 40}
+    assert body["bounds"]["remediation_max_turns"] == {"min": 5, "max": 50}
     assert body["bounds"]["remediation_max_tokens"] == {"min": 20_000, "max": 400_000}
     assert body["remediation_efforts"] == ["low", "medium", "high"]
     assert body["remediation_thinking_budgets"] == {"low": 0, "medium": 4000, "high": 10000}
@@ -545,7 +545,7 @@ def test_remediation_runs_and_monthly_usage_for_admins(api):
         ],
         "default_model_id": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
         "effort": "low",
-        "max_turns": 15,
+        "max_turns": 25,
         "max_tokens": 120_000,
         "estimated_run_cost_usd": 0.05775,
     }

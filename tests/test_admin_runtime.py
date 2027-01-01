@@ -629,22 +629,22 @@ def test_remediation_effort_turns_and_tokens_are_validated():
 
     default = rc.RuntimeAIConfig()
     assert default.remediation_effort == "low"
-    assert default.remediation_max_turns == 15
+    assert default.remediation_max_turns == 25
     assert default.remediation_max_tokens == 120_000
-    assert rc.BOUNDS["remediation_max_turns"] == (5, 40)
+    assert rc.BOUNDS["remediation_max_turns"] == (5, 50)
     assert rc.BOUNDS["remediation_max_tokens"] == (20_000, 400_000)
     data = default.as_dict()
-    assert (data["remediation_effort"], data["remediation_max_turns"]) == ("low", 15)
+    assert (data["remediation_effort"], data["remediation_max_turns"]) == ("low", 25)
     assert data["remediation_max_tokens"] == 120_000
     ok = rc.parse_config(
         {
             "remediation_effort": "high",
-            "remediation_max_turns": 40,
+            "remediation_max_turns": 50,
             "remediation_max_tokens": 20_000,
         }
     )
     assert ok.remediation_effort == "high"
-    assert (ok.remediation_max_turns, ok.remediation_max_tokens) == (40, 20_000)
+    assert (ok.remediation_max_turns, ok.remediation_max_tokens) == (50, 20_000)
     for edge in ({"remediation_max_turns": 5}, {"remediation_max_tokens": 400_000}):
         rc.parse_config(edge)
     for bad in (
@@ -652,7 +652,7 @@ def test_remediation_effort_turns_and_tokens_are_validated():
         {"remediation_effort": None},
         {"remediation_effort": "LOW"},
         {"remediation_max_turns": 4},
-        {"remediation_max_turns": 41},
+        {"remediation_max_turns": 51},
         {"remediation_max_turns": 15.0},
         {"remediation_max_turns": "15"},
         {"remediation_max_tokens": 19_999},
@@ -679,7 +679,7 @@ def test_remediation_limits_are_versioned_and_audited(aws):
 
     config_store = RuntimeConfigStore(aws["table"])
     draft = parse_config(
-        {"remediation_effort": "medium", "remediation_max_turns": 25, "note": "more room"}
+        {"remediation_effort": "medium", "remediation_max_turns": 30, "note": "more room"}
     )
     v1, audit = config_store.save(draft, actor="admin@example.com", base=RuntimeAIConfig(), now=NOW)
     assert v1.version == 1
@@ -689,11 +689,11 @@ def test_remediation_limits_are_versioned_and_audited(aws):
     }
     current = config_store.current()
     assert current is not None
-    assert (current.remediation_effort, current.remediation_max_turns) == ("medium", 25)
+    assert (current.remediation_effort, current.remediation_max_turns) == ("medium", 30)
     assert current.remediation_max_tokens == 120_000
     # Versions saved before these fields existed inherit the ACTIVE limits on rollback.
     aws["table"].put_item(
         Item={"PK": rc.CONFIG_PK, "SK": rc.version_sk(7), "version": 7, "note": "old"}
     )
     rolled, _ = config_store.rollback(7, actor="admin@example.com", base=current, now=NOW)
-    assert (rolled.remediation_effort, rolled.remediation_max_turns) == ("medium", 25)
+    assert (rolled.remediation_effort, rolled.remediation_max_turns) == ("medium", 30)

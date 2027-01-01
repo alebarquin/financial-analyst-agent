@@ -26,7 +26,7 @@ The remediation agent (GitHub Actions, ``financial_analyst/remediation``) reads
 Claude Haiku 4.5; disabled catalog entries such as Claude Haiku 5.5 are
 rejected), ``max_remediations_per_month`` (1..50, default 5),
 ``remediation_effort`` (``low`` | ``medium`` | ``high`` -> ``MAX_THINKING_TOKENS``
-0 / 4,000 / 10,000), ``remediation_max_turns`` (5..40, default 15) and
+0 / 4,000 / 10,000), ``remediation_max_turns`` (5..50, default 25) and
 ``remediation_max_tokens`` (input + output tokens per run, 20,000..400,000,
 default 120,000).
 The retired daily caps ``max_analyses_per_day`` / ``max_analyses_per_company_per_day``
@@ -74,7 +74,7 @@ BOUNDS: dict[str, tuple[int, int]] = {
     # Remediation agent runs (code-fix PRs) per UTC calendar month.
     "max_remediations_per_month": (1, 50),
     # Claude Agent SDK ``max_turns`` and the input + output token budget of one run.
-    "remediation_max_turns": (5, 40),
+    "remediation_max_turns": (5, 50),
     "remediation_max_tokens": (20_000, 400_000),
 }
 DEFAULT_CAPS: dict[str, int] = {
@@ -84,7 +84,7 @@ DEFAULT_CAPS: dict[str, int] = {
     "daily_analysis_safety_limit": 200,
     "max_triage_runs_per_day": 10,
     "max_remediations_per_month": 5,
-    "remediation_max_turns": 15,
+    "remediation_max_turns": 25,
     "remediation_max_tokens": 120_000,
 }
 # Monthly AI spend thresholds in USD (UTC calendar month), cents precision.
