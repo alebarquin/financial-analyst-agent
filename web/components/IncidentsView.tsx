@@ -8,7 +8,9 @@ import {
   Clock,
   ExternalLink,
   FlaskConical,
+  GitBranch,
   GitCommitHorizontal,
+  GitPullRequest,
   Info,
   ListChecks,
   LoaderCircle,
@@ -17,7 +19,9 @@ import {
   ScrollText,
   ShieldAlert,
   SlidersHorizontal,
+  TriangleAlert,
   Workflow,
+  Wrench,
 } from "lucide-react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -26,16 +30,29 @@ import { adminApi, api, ApiRequestError } from "@/lib/api";
 import { formatCostUsd, formatCount, formatDateTime, formatRelative, friendlyModelName } from "@/lib/format";
 import { useAsync, useNow } from "@/lib/hooks";
 import {
+  canProposeFix,
   componentTitle,
   faultModeLabel,
   formatDuration,
   incidentKpis,
+  prLabel,
+  publicRemediationLabel,
+  remediationAdminHref,
+  remediationStatusHint,
+  remediationTone,
+  safePrUrl,
   severityTone,
   statusTone,
   TRIAGE_NODE_LABELS,
   triageTraceHref,
 } from "@/lib/incidents";
-import type { AdminIncident, AdminIncidentDetailResponse, PublicIncidentSummary, TraceEntry } from "@/lib/types";
+import type {
+  AdminIncident,
+  AdminIncidentDetailResponse,
+  PublicIncidentSummary,
+  RequestRemediationResponse,
+  TraceEntry,
+} from "@/lib/types";
 import { useAuth } from "./AuthProvider";
 import { ErrorState, Skeleton } from "./ui";
 
@@ -55,6 +72,8 @@ interface CardHead {
   duration_seconds: number | null;
   code_bug: boolean | null;
   fault_mode: string | null;
+  /** Public view only: the sanitized remediation mention ("Fix PR pending" / "Automated fix PR opened"). */
+  public_remediation: string | null;
 }
 
 function publicHead(i: PublicIncidentSummary): CardHead {
@@ -71,6 +90,7 @@ function publicHead(i: PublicIncidentSummary): CardHead {
     duration_seconds: i.duration_seconds,
     code_bug: null, // not part of the public allow-list
     fault_mode: null,
+    public_remediation: publicRemediationLabel(i.remediation_status),
   };
 }
 
@@ -88,6 +108,7 @@ function adminHead(i: AdminIncident): CardHead {
     duration_seconds: i.duration_seconds,
     code_bug: i.looks_like_code_bug,
     fault_mode: i.fault_mode && i.fault_mode !== "off" ? i.fault_mode : null,
+    public_remediation: null, // admins get the full RemediationBar instead
   };
 }
 
@@ -198,7 +219,13 @@ export function IncidentsView() {
           </p>
         </section>
       ) : mode === "admin" ? (
-        <AdminIncidentList incidents={adm.data?.incidents ?? []} deepId={deepId} token={token} now={now} />
+        <AdminIncidentList
+          incidents={adm.data?.incidents ?? []}
+          deepId={deepId}
+          token={token}
+          now={now}
+          onChanged={() => reload(true)}
+        />
       ) : (
         <div className="incident-list">
           {heads.map((h) => (
@@ -219,8 +246,8 @@ function AccessBanner({ admin }: { admin: boolean }) {
       <div className="notice notice-ok">
         <CircleCheck size={16} />
         <span>
-          Admin view: full root-cause analysis, evidence with AWS Console links, next steps and the per-node LangGraph trace
-          of every triage run. Click an incident to expand it.
+          Admin view: full root-cause analysis, evidence with AWS Console links, next steps, the per-node LangGraph trace
+          of every triage run and the remediation agent&apos;s fix PRs. Click an incident to expand it.
         </span>
       </div>
     );
@@ -283,8 +310,13 @@ function IncidentHeader({ head: h, now }: { head: CardHead; now: number }) {
           <span className={`pill ${statusTone(h.status)}`}>{h.status}</span>
           {h.severity && <span className={`pill ${severityTone(h.severity)}`}>{h.severity.toUpperCase()}</span>}
           {h.code_bug && (
-            <span className="pill pill-warn" title="Flagged for future automated remediation">
+            <span className="pill pill-warn" title="Candidate for automated remediation">
               <Bug size={12} /> Code bug
+            </span>
+          )}
+          {h.public_remediation && (
+            <span className="pill pill-ok" title="An automated fix is being prepared for human review">
+              <GitPullRequest size={12} /> {h.public_remediation}
             </span>
           )}
           {h.fault_mode && (
@@ -319,13 +351,16 @@ function AdminIncidentList({
   deepId,
   token,
   now,
+  onChanged,
 }: {
   incidents: AdminIncident[];
   deepId: string | null;
   token: () => Promise<string>;
   now: number;
+  onChanged: () => void;
 }) {
   const [open, setOpen] = useState<string | null>(deepId);
+  const [queued, setQueued] = useState<RequestRemediationResponse | null>(null);
   const deepMissing = deepId !== null && !incidents.some((i) => i.incident_id === deepId);
 
   useEffect(() => {
@@ -340,6 +375,25 @@ function AdminIncidentList({
 
   return (
     <div className="incident-list">
+      {queued && (
+        <div className="notice notice-ok" role="status">
+          <CircleCheck size={16} />
+          <span>
+            Remediation <code className="mono">{queued.remediation_id}</code> queued as <strong>PENDING</strong> for{" "}
+            <code className="mono">{queued.incident_id}</code> (branch <code className="mono">{queued.branch}</code>,{" "}
+            {friendlyModelName(queued.model_id)}
+            {queued.override_budget ? ", budget override" : ""}). The <code className="mono">remediate</code> GitHub Actions
+            workflow picks it up within 15 minutes; to start it now, run it with <code className="mono">workflow_dispatch</code>{" "}
+            and this incident id. The fix arrives as a pull request for human review.{" "}
+            <Link href={remediationAdminHref(queued.remediation_id)} className="link">
+              Track it in /admin
+            </Link>
+            <button type="button" className="btn btn-sm btn-ghost" style={{ marginLeft: "0.5rem" }} onClick={() => setQueued(null)}>
+              Dismiss
+            </button>
+          </span>
+        </div>
+      )}
       {deepMissing && deepId && (
         <article id={`incident-${deepId}`} className="card incident-card incident-open-detail">
           <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
@@ -368,6 +422,15 @@ function AdminIncidentList({
               </span>
               <IncidentHeader head={adminHead(i)} now={now} />
             </button>
+            <RemediationBar
+              incident={i}
+              token={token}
+              onQueued={(res) => {
+                setQueued(res);
+                onChanged();
+              }}
+              onConflict={onChanged}
+            />
             {expanded && (
               <div id={`incident-detail-${i.incident_id}`}>
                 <IncidentDetail incidentId={i.incident_id} token={token} now={now} initial={i} />
@@ -376,6 +439,98 @@ function AdminIncidentList({
           </article>
         );
       })}
+    </div>
+  );
+}
+
+/* ----------------------------------------------------------- remediation -- */
+/**
+ * Admin-only remediation row (outside the toggle button: links and buttons
+ * cannot nest in it). Shows the run status + PR link, or a "Propose fix" action
+ * (POST /admin/incidents/{id}/remediate) while the incident has none.
+ */
+function RemediationBar({
+  incident,
+  token,
+  onQueued,
+  onConflict,
+}: {
+  incident: AdminIncident;
+  token: () => Promise<string>;
+  onQueued: (res: RequestRemediationResponse) => void;
+  onConflict: () => void;
+}) {
+  const [override, setOverride] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const rem = incident.remediation ?? null;
+
+  const propose = async () => {
+    setBusy(true);
+    setError(null);
+    try {
+      const res = await adminApi.requestRemediation(incident.incident_id, override ? { override_budget: true } : {}, await token());
+      onQueued(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      if (err instanceof ApiRequestError && err.status === 409) onConflict();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (rem) {
+    const pr = safePrUrl(rem.pr_url);
+    return (
+      <div className="row wrap remediation-bar" style={{ gap: "0.45rem", fontSize: "0.8rem" }}>
+        <span className="muted">
+          <Wrench size={13} style={{ verticalAlign: "-2px" }} /> Remediation
+        </span>
+        <span className={`pill ${remediationTone(rem.status)}`} title={remediationStatusHint(rem.status)}>
+          {rem.status}
+        </span>
+        {pr && (
+          <a href={pr} target="_blank" rel="noopener noreferrer" className="btn btn-sm">
+            <GitPullRequest size={13} /> View {prLabel(rem.pr_number, pr)} <ExternalLink size={12} />
+          </a>
+        )}
+        {rem.branch && (
+          <span className="pill pill-mono" title="Fix branch">
+            <GitBranch size={11} /> {rem.branch}
+          </span>
+        )}
+        {rem.cost_usd !== null && rem.cost_usd !== undefined && (
+          <span className="pill pill-mono" title="Bedrock cost of the remediation run">
+            {formatCostUsd(rem.cost_usd)}
+          </span>
+        )}
+        <Link href={remediationAdminHref(rem.remediation_id)} className="link" style={{ fontSize: "0.78rem" }}>
+          Run details
+        </Link>
+      </div>
+    );
+  }
+
+  if (!canProposeFix(incident)) return null;
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: "0.35rem" }}>
+      <div className="row wrap remediation-bar" style={{ gap: "0.5rem", fontSize: "0.8rem" }}>
+        <button type="button" className="btn btn-sm" onClick={() => void propose()} disabled={busy}>
+          {busy ? <LoaderCircle size={13} className="spin" /> : <Wrench size={13} />} Propose fix
+        </button>
+        <label className="row muted" style={{ gap: "0.35rem", cursor: "pointer" }}>
+          <input type="checkbox" checked={override} disabled={busy} onChange={(e) => setOverride(e.target.checked)} />
+          Override monthly budget
+        </label>
+        <span className="muted" style={{ fontSize: "0.74rem" }}>
+          Queues a Claude Agent SDK run in GitHub Actions; it only ever opens a PR for human review.
+        </span>
+      </div>
+      {error && (
+        <p className="text-danger" role="alert" style={{ margin: 0, fontSize: "0.78rem" }}>
+          <TriangleAlert size={13} style={{ verticalAlign: "-2px" }} /> {error}
+        </p>
+      )}
     </div>
   );
 }
@@ -501,7 +656,7 @@ function IncidentDetail({
           </span>
           {incident.looks_like_code_bug && (
             <p className="text-warn" style={{ margin: "0.45rem 0 0", fontSize: "0.8rem" }}>
-              Flagged for future automated remediation.
+              Candidate for automated remediation (the triage agent queues a fix automatically).
             </p>
           )}
           {incident.code_bug_rationale && (

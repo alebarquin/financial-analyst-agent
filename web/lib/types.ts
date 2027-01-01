@@ -526,6 +526,16 @@ export interface EditableAIConfig {
   daily_analysis_safety_limit: number;
   /** Incident triage runs (kind triage) per UTC day: a separate counter (default 10). */
   max_triage_runs_per_day: number;
+  /** Remediation agent model: one of the ENABLED catalog.REMEDIATION_MODELS (default Claude Haiku 4.5). */
+  remediation_model_id: string;
+  /** Remediation runs per UTC month (1..50, default 5); the runner reserves one slot per run. */
+  max_remediations_per_month: number;
+  /** Extended-thinking budget of the remediation agent (low = off, medium = 4,000, high = 10,000 tokens). */
+  remediation_effort: RemediationEffort;
+  /** Claude Agent SDK max_turns per remediation run (5..40, default 15). */
+  remediation_max_turns: number;
+  /** Input + output tokens per remediation run (20,000..400,000, default 120,000). */
+  remediation_max_tokens: number;
   /** Optional nodes only (read_filing_text, red_flag_check). */
   enabled_nodes: Record<string, boolean>;
   /** LLM nodes only; empty overrides are omitted. */
@@ -548,7 +558,54 @@ export type CostFieldName =
   | "daily_analysis_safety_limit"
   | "max_triage_runs_per_day";
 
-export type ConfigBounds = Record<CapName | CostFieldName, { min: number; max: number }>;
+/** Integer guardrails of the remediation agent (runtime_config.BOUNDS). */
+export type RemediationCapName = "max_remediations_per_month" | "remediation_max_turns" | "remediation_max_tokens";
+
+export type ConfigBounds = Record<CapName | CostFieldName, { min: number; max: number }> &
+  Partial<Record<RemediationCapName, { min: number; max: number }>>;
+
+/* ------------------------------------------------------------------------ */
+/* Remediation agent catalog (catalog.REMEDIATION_MODELS, Claude Agent SDK)  */
+/* ------------------------------------------------------------------------ */
+
+export type RemediationEffort = "low" | "medium" | "high";
+
+/** catalog.RemediationModelInfo.as_dict */
+export interface RemediationModel {
+  model_id: string;
+  name: string;
+  foundation_model_id: string;
+  input_per_million_usd: number;
+  output_per_million_usd: number;
+  /** Disabled entries are listed (greyed out) but rejected everywhere. */
+  enabled: boolean;
+  /** E.g. "not enabled on this account" (null when enabled). */
+  disabled_reason: string | null;
+  /** The built-in default (Claude Haiku 4.5). */
+  default: boolean;
+  /** Pricier than the default model. */
+  budget_warning: boolean;
+  /** Cost of a typical remediation run per effort (catalog.REMEDIATION_TYPICAL_TOKENS). */
+  estimated_run_cost_usd_by_effort: Record<RemediationEffort, number>;
+}
+
+/** catalog.remediation_catalog_view */
+export interface RemediationCatalog {
+  default_model_id: string;
+  default_effort: RemediationEffort;
+  efforts: RemediationEffort[];
+  /** Effort -> MAX_THINKING_TOKENS (0 = extended thinking off). */
+  thinking_budgets: Record<RemediationEffort, number>;
+  typical_run_tokens_by_effort: Record<RemediationEffort, { input: number; output: number }>;
+  models: RemediationModel[];
+}
+
+/** catalog.catalog_remediation_options: top-level keys of /admin/ai/config and /admin/remediations. */
+export interface RemediationOptions {
+  remediation_models: RemediationModel[];
+  remediation_efforts: RemediationEffort[];
+  remediation_thinking_budgets: Record<RemediationEffort, number>;
+}
 
 export interface AdminLimits {
   prompt_max_chars: number;
@@ -647,12 +704,14 @@ export interface GraphStructure {
 }
 
 /** GET /admin/ai/config */
-export interface AdminConfigResponse {
+export interface AdminConfigResponse extends Partial<RemediationOptions> {
   config: RuntimeAIConfig;
   /** "dynamodb" (saved), "builtin" (never saved) or "fallback" (stored item invalid). */
   source: "dynamodb" | "builtin" | "fallback";
   builtin_default: RuntimeAIConfig;
   catalog: ModelCatalog;
+  /** The remediation agent's separate catalog (never part of the analyst allowlist). */
+  remediation_catalog?: RemediationCatalog;
   bounds: ConfigBounds;
   limits: AdminLimits;
   versions: ConfigVersion[];
@@ -1010,7 +1069,15 @@ export interface PublicIncidentSummary {
   opened_at: string | null;
   resolved_at: string | null;
   duration_seconds: number | null;
+  /**
+   * The ONLY remediation detail public visitors get (store.public_status):
+   * PENDING / RUNNING -> "pending", PR_OPENED -> "pr_opened", anything else null.
+   * Never the PR, branch, errors, cost or trace.
+   */
+  remediation_status?: PublicRemediationStatus | null;
 }
+
+export type PublicRemediationStatus = "pending" | "pr_opened";
 
 /** GET /incidents (newest first, `limit` 1..50, default 20). */
 export interface PublicIncidentsResponse {
@@ -1066,6 +1133,23 @@ export interface AdminIncident {
   output_tokens: number | null;
   cost_usd: number | null;
   tool_calls: string[];
+  /** The incident's remediation (newest run, else the compact map on the incident); null when none. */
+  remediation?: IncidentRemediation | null;
+}
+
+/** store.STATUSES */
+export type RemediationStatus = "PENDING" | "RUNNING" | "PR_OPENED" | "NO_FIX" | "FAILED" | "SKIPPED";
+export type RemediationTrigger = "auto" | "admin";
+
+/** incidents._admin_remediation_view (store.summary_view): pr_url only when https://github.com/... */
+export interface IncidentRemediation {
+  remediation_id: string;
+  status: RemediationStatus | string;
+  pr_number: number | null;
+  pr_url: string | null;
+  branch: string | null;
+  cost_usd: number | null;
+  updated_at: string | null;
 }
 
 /** incidents.triage_today: triage runs used today (UTC) vs. max_triage_runs_per_day. */
@@ -1108,7 +1192,120 @@ export interface TriggerTriageResponse {
   override_budget: boolean;
 }
 
-export type FaultMode = "off" | "api_error" | "api_latency" | "ingest_error";
+/* ------------------------------------------------------------------------ */
+/* Remediation agent (api/incidents.py, remediation/store.py)               */
+/* ------------------------------------------------------------------------ */
+
+/** POST /admin/incidents/{incident_id}/remediate body. */
+export interface RequestRemediationRequest {
+  /** Pass the monthly AI hard stop for this one run (the monthly remediation cap still applies). */
+  override_budget?: boolean;
+  /** An ENABLED remediation model; default: the runtime config's remediation_model_id. */
+  model_id?: string;
+}
+
+/** 202 Accepted: the queued PENDING run (409 when the incident already has one). */
+export interface RequestRemediationResponse {
+  remediation_id: string;
+  incident_id: string;
+  status: "PENDING";
+  trigger: RemediationTrigger;
+  model_id: string;
+  override_budget: boolean;
+  branch: string;
+}
+
+/** runner.AgentOutcome.trace_summary */
+export interface RemediationTraceSummary {
+  turns: number;
+  tools_used: Record<string, number>;
+  tool_calls: number;
+  final_summary: string;
+  is_error: boolean;
+  timed_out: boolean;
+  total_tokens: number;
+  token_budget_exceeded: boolean;
+  budget_stopped: boolean;
+}
+
+/** One deterministic safety-gate check (ruff / pytest). */
+export interface RemediationCheck {
+  name: string;
+  command: string;
+  passed: boolean;
+}
+
+/** incidents.remediation_run_view (store.run_view): the admin view of one run. */
+export interface RemediationRun {
+  remediation_id: string;
+  incident_id: string;
+  incident_sk?: string;
+  status: RemediationStatus | string;
+  trigger: RemediationTrigger | string;
+  requested_by: string | null;
+  override_budget: boolean;
+  model_id: string;
+  branch: string | null;
+  ci_dispatched: boolean;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  cost_usd: number;
+  created_at: string;
+  updated_at: string;
+  started_at?: string | null;
+  finished_at?: string | null;
+  pr_number?: number | null;
+  /** Only https://github.com/... links (else null). */
+  pr_url: string | null;
+  summary?: string | null;
+  trace_summary?: RemediationTraceSummary | null;
+  error?: string | null;
+  changed_files?: string[];
+  checks?: RemediationCheck[];
+  email_sent?: boolean;
+  /** Run limits enforced at run time (runtime config). */
+  effort?: RemediationEffort | string | null;
+  max_turns?: number | null;
+  max_tokens?: number | null;
+  token_budget_exceeded?: boolean;
+}
+
+/** incidents.remediation_usage: this month's runs vs the cap + the active run limits. */
+export interface RemediationUsage {
+  /** UTC month, "YYYY-MM". */
+  month: string;
+  count: number;
+  cap: number;
+  allowed_models: string[];
+  default_model_id: string;
+  effort: RemediationEffort;
+  max_turns: number;
+  max_tokens: number;
+  estimated_run_cost_usd: number;
+}
+
+/** GET /admin/remediations (newest first, `limit` 1..50, default 20). */
+export interface AdminRemediationsResponse extends RemediationOptions {
+  remediations: RemediationRun[];
+  usage: RemediationUsage;
+}
+
+/** GET /admin/remediations/{remediation_id} */
+export interface AdminRemediationResponse {
+  remediation: RemediationRun;
+}
+
+/** GET /demo/probe while code_bug_demo is off (while it is on, the real bug makes it fail with 500). */
+export type DemoProbeResponse =
+  | { status: "idle"; message: string }
+  | {
+      status: "evaluated";
+      snapshot: { ticker: string; revenue: number; operating_income: number; operating_margin: number };
+    };
+
+export type FaultMode = "off" | "api_error" | "api_latency" | "ingest_error" | "code_bug_demo";
 
 /** faults.fault_view: active only while mode != off and not expired. */
 export interface FaultState {

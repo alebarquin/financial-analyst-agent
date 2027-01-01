@@ -4,7 +4,13 @@
  * nothing here is a security boundary (the API does every check).
  */
 
-import type { FaultMode, IncidentSeverity, PublicIncidentSummary } from "./types";
+import type {
+  FaultMode,
+  IncidentSeverity,
+  PublicIncidentSummary,
+  PublicRemediationStatus,
+  RemediationStatus,
+} from "./types";
 
 /** config.PROJECT + "-": every project CloudWatch alarm starts with it. */
 export const PROJECT_ALARM_PREFIX = "financial-analyst-agent-";
@@ -52,9 +58,145 @@ export const FAULT_MODES: { mode: Exclude<FaultMode, "off">; label: string; effe
 export const FAULT_DURATIONS = [5, 10, 15, 30] as const;
 export const DEFAULT_FAULT_MINUTES = 10;
 
+/**
+ * The "inject code bug" demo (faults.CODE_BUG_DEMO): affects ONLY GET /demo/probe,
+ * where a zero-revenue snapshot hits a genuine unguarded division. Kept short on
+ * purpose (5..15 min) and, like every fault, auto-expiring server-side.
+ */
+export const CODE_BUG_DEMO = {
+  mode: "code_bug_demo" as const,
+  label: "Code bug demo (auto-remediation)",
+  effect:
+    "GET /demo/probe raises a real ZeroDivisionError (unguarded operating-margin division); /companies, /incidents, /admin and /health stay healthy.",
+  alarm: "api-errors",
+};
+export const CODE_BUG_DEMO_DURATIONS = [5, 10, 15] as const;
+export const DEFAULT_CODE_BUG_DEMO_MINUTES = 10;
+/** Probe calls fired right after activation (the api-errors alarm counts Lambda errors). */
+export const CODE_BUG_DEMO_PROBE_HITS = 2;
+
 export function faultModeLabel(mode: FaultMode | string | null | undefined): string {
   if (!mode || mode === "off") return "Off";
+  if (mode === CODE_BUG_DEMO.mode) return CODE_BUG_DEMO.label;
   return FAULT_MODES.find((m) => m.mode === mode)?.label ?? mode;
+}
+
+export interface ProbeTally {
+  /** 5xx answers: the real bug fired (expected while code_bug_demo is active). */
+  errors: number;
+  /** 200 {"status": "idle"}: the switch is off or expired. */
+  idle: number;
+  /** 200 {"status": "evaluated"}: the bug is fixed (no exception). */
+  evaluated: number;
+  /** Network errors or unexpected statuses. */
+  other: number;
+}
+
+/**
+ * Calls the probe `hits` times (sequentially) and tallies the outcomes.
+ * `probe` resolves with the JSON body or rejects with an error carrying `status`.
+ */
+export async function hitDemoProbe(
+  probe: () => Promise<{ status: string }>,
+  hits: number = CODE_BUG_DEMO_PROBE_HITS,
+): Promise<ProbeTally> {
+  const tally: ProbeTally = { errors: 0, idle: 0, evaluated: 0, other: 0 };
+  for (let i = 0; i < Math.max(0, Math.floor(hits)); i += 1) {
+    try {
+      const res = await probe();
+      if (res.status === "idle") tally.idle += 1;
+      else if (res.status === "evaluated") tally.evaluated += 1;
+      else tally.other += 1;
+    } catch (err) {
+      const status = (err as { status?: unknown } | null)?.status;
+      if (typeof status === "number" && status >= 500) tally.errors += 1;
+      else tally.other += 1;
+    }
+  }
+  return tally;
+}
+
+/** One-line summary of a probe tally for the admin panel. */
+export function probeTallyMessage(t: ProbeTally): string {
+  const total = t.errors + t.idle + t.evaluated + t.other;
+  const parts: string[] = [];
+  if (t.errors) parts.push(`${t.errors} × HTTP 500 (the real ZeroDivisionError fired)`);
+  if (t.idle) parts.push(`${t.idle} × idle (code_bug_demo not active)`);
+  if (t.evaluated) parts.push(`${t.evaluated} × evaluated (no exception: the bug looks fixed)`);
+  if (t.other) parts.push(`${t.other} × unexpected response`);
+  return `${total} probe call${total === 1 ? "" : "s"}: ${parts.length ? parts.join(", ") : "none sent"}.`;
+}
+
+/* --------------------------------------------------------- remediation -- */
+
+export const REMEDIATION_STATUSES: RemediationStatus[] = ["PENDING", "RUNNING", "PR_OPENED", "NO_FIX", "FAILED", "SKIPPED"];
+
+/** Pill class of a remediation status. */
+export function remediationTone(status: string | null | undefined): string {
+  switch (status) {
+    case "PENDING":
+      return "pill-info";
+    case "RUNNING":
+      return "pill-violet";
+    case "PR_OPENED":
+      return "pill-ok";
+    case "NO_FIX":
+    case "SKIPPED":
+      return "pill-warn";
+    case "FAILED":
+      return "pill-danger";
+    default:
+      return "";
+  }
+}
+
+/** Short explanation of a remediation status (admin tooltip). */
+export function remediationStatusHint(status: string | null | undefined): string {
+  switch (status) {
+    case "PENDING":
+      return "Queued: the remediate workflow picks it up within 15 minutes (or run it now with workflow_dispatch)";
+    case "RUNNING":
+      return "The Claude Agent SDK is working on a fix in GitHub Actions";
+    case "PR_OPENED":
+      return "A fix PR passed the safety gate and awaits human review";
+    case "NO_FIX":
+      return "The agent made no change";
+    case "FAILED":
+      return "The agent or the safety gate failed (no PR)";
+    case "SKIPPED":
+      return "Skipped by a guardrail (monthly cap or AI hard stop), no model call";
+    default:
+      return "";
+  }
+}
+
+/** The ONLY remediation mention public visitors see (never a PR link, cost or trace). */
+export function publicRemediationLabel(status: PublicRemediationStatus | string | null | undefined): string | null {
+  if (status === "pending") return "Fix PR pending";
+  if (status === "pr_opened") return "Automated fix PR opened";
+  return null;
+}
+
+/** Only GitHub links are ever rendered (mirrors incidents._admin_remediation_view). */
+export function safePrUrl(url: string | null | undefined): string | null {
+  return typeof url === "string" && url.startsWith("https://github.com/") ? url : null;
+}
+
+/** 42 -> "PR #42"; a GitHub pull URL without a number -> "PR #<n from the URL>"; else "View PR". */
+export function prLabel(prNumber: number | null | undefined, url?: string | null): string {
+  if (typeof prNumber === "number" && Number.isFinite(prNumber)) return `PR #${prNumber}`;
+  const match = typeof url === "string" ? /\/pull\/(\d+)/.exec(url) : null;
+  return match ? `PR #${match[1]}` : "View PR";
+}
+
+/** An admin may queue a fix only while the incident has no remediation (the API answers 409 otherwise). */
+export function canProposeFix(incident: { remediation?: unknown }): boolean {
+  return incident.remediation === null || incident.remediation === undefined;
+}
+
+/** Deep link to the remediation runs table in the admin panel. */
+export function remediationAdminHref(remediationId?: string): string {
+  return remediationId ? `/admin?remediation=${encodeURIComponent(remediationId)}#remediation` : "/admin#remediation";
 }
 
 const SEVERITY_ORDER: IncidentSeverity[] = ["critical", "high", "medium", "low"];

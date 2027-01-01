@@ -10,7 +10,12 @@ import type {
   AdminConfigResponse,
   AdminIncidentDetailResponse,
   AdminIncidentsResponse,
+  AdminRemediationResponse,
+  AdminRemediationsResponse,
   AdminRunResponse,
+  DemoProbeResponse,
+  RequestRemediationRequest,
+  RequestRemediationResponse,
   DlqClearResponse,
   DlqPoisonResponse,
   FaultStateResponse,
@@ -162,6 +167,12 @@ export const api = {
   /** Sanitized incident summaries (public), newest first. */
   incidents: (signal?: AbortSignal, limit?: number) =>
     request<PublicIncidentsResponse>(limit ? `/incidents?limit=${limit}` : "/incidents", { signal }),
+  /**
+   * The "inject code bug" demo route (anonymous). Idle (200) unless the admin
+   * switched code_bug_demo on; then a genuine ZeroDivisionError makes it fail
+   * with a 500 (ApiRequestError), which is what fires the api-errors alarm.
+   */
+  demoProbe: (signal?: AbortSignal) => request<DemoProbeResponse>("/demo/probe", { signal }),
 };
 
 /** Admin panel: every call needs an ID token of a Cognito "admin" group member. */
@@ -190,6 +201,17 @@ export const adminApi = {
     request<AdminIncidentDetailResponse>(`/admin/incidents/${enc(incidentId)}`, { token, signal }),
   triggerTriage: (body: TriggerTriageRequest, token: string) =>
     request<TriggerTriageResponse>("/admin/incidents/triage", { method: "POST", body, token }),
+
+  /* --- remediation agent (Claude Agent SDK in GitHub Actions, api/incidents.py) --- */
+  requestRemediation: (incidentId: string, body: RequestRemediationRequest, token: string) =>
+    request<RequestRemediationResponse>(`/admin/incidents/${enc(incidentId)}/remediate`, { method: "POST", body, token }),
+  remediations: (token: string, signal?: AbortSignal, limit?: number) =>
+    request<AdminRemediationsResponse>(limit ? `/admin/remediations?limit=${limit}` : "/admin/remediations", {
+      token,
+      signal,
+    }),
+  remediation: (remediationId: string, token: string, signal?: AbortSignal) =>
+    request<AdminRemediationResponse>(`/admin/remediations/${enc(remediationId)}`, { token, signal }),
 
   /* --- fault injection (time-boxed dev demo switch, faults.py) --- */
   faults: (token: string, signal?: AbortSignal) => request<FaultStateResponse>("/admin/faults", { token, signal }),

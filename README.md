@@ -22,7 +22,9 @@ GitHub Actions with OIDC, and LangGraph / LangChain.
 > (ingestion, AI review, dashboard; see [Earnings call transcripts](#earnings-call-transcripts))
 > and the **incident triage agent** (CloudWatch alarm → read-only LangGraph triage →
 > `/incidents`, auto-resolve on `OK`; see [Incident Triage Agent](#incident-triage-agent))
-> are implemented. Everything else is **planned**.
+> and the **remediation agent** (code-bug incidents → Claude Agent SDK in GitHub Actions →
+> safety-gated fix PR for human review; see
+> [Remediation Agent (Claude Agent SDK)](#remediation-agent-claude-agent-sdk)) are implemented. Everything else is **planned**.
 
 ## Architecture
 
@@ -100,7 +102,7 @@ flowchart LR
 | 4 | Quality and supply chain: wider pytest coverage, Trivy (IaC + dependencies), packaging of Lambda artifacts | **In progress**: Trivy gate on the agent container image |
 | 5 | Delivery: CodeDeploy canary / blue-green for Lambda aliases with CloudWatch-alarm rollback, gated apply from GitHub Actions | **Done** (see [CI/CD](#cicd-githubworkflows)) |
 | 6 | Observability and secrets: OpenTelemetry → CloudWatch / X-Ray, dashboards and alarms, Secrets Manager / SSM | Planned (Secrets Manager already holds the Alpha Vantage key) |
-| 7 | AI operations: on-call triage agent, plus a Claude Agent SDK remediation agent that opens PRs | **In progress**: [incident triage agent](#incident-triage-agent) done; remediation agent planned |
+| 7 | AI operations: on-call triage agent, plus a Claude Agent SDK remediation agent that opens PRs | **Done**: [incident triage agent](#incident-triage-agent) and [remediation agent](#remediation-agent-claude-agent-sdk) |
 
 ## Repository layout
 
@@ -1597,6 +1599,140 @@ the same alarms roll deployments back.
    and the incident auto-resolves.
 8. **Optional: manual triage.** **Run triage now** with *Auto-detect* (or a specific alarm,
    or the manual health check) shows the 202 run id and, when the run finishes, its trace.
+
+## Remediation Agent (Claude Agent SDK)
+
+The second half of the AI operations story: when the triage agent decides an incident
+**looks like a code bug**, a **remediation agent** (the Claude Agent SDK driving Claude Code
+on Amazon Bedrock) tries to fix it and opens a **pull request for human review**. It never
+merges, never deploys and never touches `main`. It runs only in **GitHub Actions**
+(`.github/workflows/remediate.yml` → `scripts/run_remediation.py` →
+`src/financial_analyst/remediation/runner.py`), never in a Lambda. Admins can also queue a
+fix by hand with **Propose fix** on `/incidents`.
+
+### Remediation architecture
+
+```mermaid
+flowchart LR
+    CW["CloudWatch alarm<br/>(e.g. api-errors)"]
+    TRI["Triage agent (LangGraph)<br/>looks_like_code_bug = true"]
+    ADM["/incidents (admin)<br/>Propose fix<br/>POST /admin/incidents/{id}/remediate"]
+    Q[("DynamoDB<br/>REMEDIATIONS queue (PENDING)<br/>+ REMEDIATION_INCIDENT# lock")]
+    GHA["GitHub Actions remediate.yml<br/>every 15 min or workflow_dispatch<br/>OIDC → financial-analyst-agent-github-remediate"]
+    SDK["Claude Agent SDK on Bedrock<br/>Haiku 4.5 (default) · Sonnet 4.6<br/>effort · max turns · max tokens"]
+    GATE{"Deterministic safety gate<br/>src/ + tests/ only · no secrets ·<br/>ruff + pytest"}
+    PR["remediation/&lt;incident_id&gt; PR<br/>+ ci.yml dispatch + SES e-mail"]
+    FAIL["NO_FIX / FAILED / SKIPPED<br/>(changes reverted, no PR)"]
+    HUM["Human review &amp; merge<br/>(normal CI/CD from here)"]
+    WEB["/incidents + /admin<br/>status · PR link · tokens · cost · trace"]
+
+    CW --> TRI -->|enqueue| Q
+    ADM -->|enqueue| Q
+    GHA -->|claim PENDING → RUNNING| Q
+    GHA --> SDK --> GATE
+    GATE -->|pass| PR --> HUM
+    GATE -->|fail| FAIL
+    PR -->|PR_OPENED| Q
+    FAIL --> Q
+    Q --> WEB
+```
+
+1. **Enqueue.** `persist_incident` of the triage graph writes a `PENDING` run
+   (`remediation/store.py`) in one DynamoDB transaction with a **per-incident lock**
+   (`REMEDIATION_INCIDENT#<incident_id>`), so an incident gets at most one remediation;
+   `POST /admin/incidents/{id}/remediate` does the same for admins (`409` if one exists).
+2. **Pick up.** `remediate.yml` runs every 15 minutes (a cheap AWS CLI `COUNT` query stops
+   idle runs before any `pip install`) or immediately via `workflow_dispatch` with an
+   `incident_id`. It assumes the least-privilege `financial-analyst-agent-github-remediate`
+   role with OIDC and claims the run conditionally (`PENDING → RUNNING`).
+3. **Guardrails before any model call.** The monthly AI hard stop (unless the admin ticked
+   *Override monthly budget*) and one slot of `max_remediations_per_month`; either failing
+   ends the run as `SKIPPED`.
+4. **Fix attempt.** A focused prompt (redacted incident summary, root cause, evidence and
+   the rules) through `claude_agent_sdk.query` on branch `remediation/<incident_id>`, with
+   the runtime config's model, effort, max turns and token budget.
+5. **Deterministic safety gate** (Python, outside the LLM): no change → `NO_FIX`; any path
+   outside `src/` or `tests/`, or added lines with account ids, e-mails, AWS keys,
+   execute-api hosts, Cognito pool ids or private keys → revert + `FAILED`; `ruff format`,
+   `ruff check` and `pytest` must pass.
+6. **Publish.** Commit, push, open the PR (body: incident, diff summary, checks, risk, cost,
+   limits), dispatch `ci.yml` on the branch (pushes made with the workflow token trigger no
+   workflows by themselves) and e-mail the admin via SES → `PR_OPENED`. Token usage is
+   charged to the monthly AI spend ledger.
+
+Statuses: `PENDING` → `RUNNING` → `PR_OPENED` | `NO_FIX` | `FAILED` | `SKIPPED`. The public
+`/incidents` page only ever shows *Fix PR pending* (`PENDING` / `RUNNING`) or *Automated fix
+PR opened* (`PR_OPENED`): never the PR link, branch, errors, cost or trace.
+
+### Why OIDC pull + `workflow_dispatch` instead of a GitHub PAT in AWS
+
+The obvious design, a Lambda that receives the incident and calls the GitHub API, needs a
+**long-lived GitHub credential stored in AWS** (a PAT or GitHub App private key in Secrets
+Manager) that can push code to the repository. Anyone who compromises that secret, or any
+role that can read it, can write to the repo.
+
+This project inverts the direction: **GitHub pulls from AWS**.
+
+| | PAT / App key in AWS (push) | OIDC pull + `workflow_dispatch` (chosen) |
+|---|---|---|
+| GitHub credential stored in AWS | Yes, long-lived, must be rotated | **None** |
+| AWS credential stored in GitHub | — | **None**: short-lived STS credentials via OIDC, trust limited to this repo's `main` branch and the `dev` environment |
+| Who can open PRs | Whoever holds the secret | Only the workflow, with its own short-lived `GITHUB_TOKEN` (expires when the job ends; `contents` / `pull-requests` / `actions: write` on this repo only) |
+| AWS permissions of the agent side | Lambda role + secret read | One small policy: the remediation DynamoDB partitions, `bedrock:InvokeModel` on exactly the enabled remediation models, SES send |
+| Latency | Immediate | ≤ 15 min, or immediate with `workflow_dispatch` |
+| Cost | Lambda + Secrets Manager | GitHub-hosted minutes (free for a public repo) + Bedrock tokens |
+
+The trade-off is latency (a poll every 15 minutes) for a much smaller blast radius:
+nothing in AWS can write to GitHub, and nothing in GitHub holds a long-lived AWS key.
+
+### Guardrails and cost controls
+
+| Control | How |
+|---|---|
+| **Allowed paths** | Only `src/` and `tests/` may change. Any other changed or untracked path (workflows, `infra/`, `web/`, scripts, docs) reverts the branch and fails the run (`policy_violation`). |
+| **Blocked tools and commands** | No `WebFetch` / `WebSearch`, no sub-agents; the agent's shell may not run `git push`, `git remote`, `gh`, `aws`, `curl` or `wget`. Only the runner pushes and opens the PR. |
+| **Secret stripping** | `GH_TOKEN`, `GITHUB_TOKEN`, `REPORT_EMAIL` and the Actions OIDC request tokens are removed from the environment before the agent starts and handed only to the `git push` / `gh` subprocesses. `actions/checkout` uses `persist-credentials: false`. |
+| **Sensitive-content scan** | Added lines with account ids, e-mail addresses, AWS keys, execute-api hosts, Cognito pool ids or private keys fail the run (public repository). |
+| **One remediation per incident** | `REMEDIATION_INCIDENT#<incident_id>` lock written in the same transaction as the run; a second request answers `409`. |
+| **Monthly cap** | `max_remediations_per_month` (1–50, default 5): an atomic counter per UTC month; a run over the cap is `SKIPPED` without a model call. Nothing overrides it. |
+| **Configurable model / effort / turns / tokens** | Versioned runtime config in `/admin` (*Remediation Agent* card, audited, rollback): `remediation_model_id` (Claude Haiku 4.5 default, Claude Sonnet 4.6; Claude Haiku 5.5 listed but **not enabled on this account**), `remediation_effort` (`low` = thinking off, `medium` = 4,000, `high` = 10,000 thinking tokens), `remediation_max_turns` (5–40, default 15), `remediation_max_tokens` (20,000–400,000, default 120,000; the runner stops the agent above it and never opens a PR). The card shows the estimated cost per run live (e.g. **~$0.058 / run** for Haiku 4.5 at `low`). |
+| **Model allowlist** | A separate remediation catalog (`catalog.REMEDIATION_MODELS`); the Terraform role allows `bedrock:InvokeModel` on exactly the enabled ones. No Opus. |
+| **Monthly AI spend guard** | Every run's tokens are charged to the same monthly AI ledger as the analyst and the triage agent; at the hard stop runs are `SKIPPED` unless an admin overrides it for one run. |
+| **Wall clock** | 480 s agent timeout inside a 30-minute job; one remediation at a time (`concurrency`, never cancelled mid-push). |
+| **Human-only merge** | The agent opens PRs on `remediation/*` branches; CI runs on them; merging (and therefore deploying) is always a human decision. |
+
+### Live interview demo script
+
+About 20–30 minutes on the `dev` stack. The demo uses the **`code_bug_demo`** switch: it
+affects **only** `GET /demo/probe`, which feeds a zero-revenue snapshot into a real helper
+with a genuine unguarded division (`api/demo_probe.py`). `/companies`, `/incidents`,
+`/admin`, `/status` and `/health` stay healthy, and the switch auto-expires.
+
+1. **Set the stage.** `/admin` → *Remediation Agent (Claude Agent SDK)*: show the model
+   cards (Haiku 5.5 greyed out: *not enabled on this account*), toggle the effort and watch
+   the estimated cost per run update, show the caps. *Remediation agent runs* shows this
+   month's usage (`count / cap`).
+2. **Inject the code bug.** *Incident triage & fault injection* → **Code bug demo
+   (auto-remediation)**, pick 10 min, click **Activate 10 min + hit probe**. The panel calls
+   `GET /demo/probe` twice and reports `2 × HTTP 500 (the real ZeroDivisionError fired)`.
+   Click **Hit /demo/probe** again if needed; open `/` to show the watchlist still works.
+3. **Alarm → triage.** Within ~1–5 minutes `api-errors` turns red; the triage agent runs,
+   finds the `ZeroDivisionError` traceback in the logs and, because this is real application
+   code (not a synthetic fault), reports **Looks like a code bug**. A `PENDING` remediation is
+   queued automatically; `/incidents` shows the `PENDING` badge (signed out: *Fix PR pending*).
+4. **Run the agent now.** GitHub → Actions → **remediate** → *Run workflow* with the
+   incident id (`workflow_dispatch`), or wait for the 15-minute schedule. Show the OIDC
+   step (masked account id), the idle check, the agent run and the safety-gate checks.
+5. **Review the PR.** The run ends `PR_OPENED`: `/incidents` shows **View PR #N**, the branch
+   and the cost; `/admin` → *Remediation agent runs* expands into the summary, agent trace
+   (turns, tools, tokens), changed files and checks. Open the PR: a guard for zero revenue +
+   a regression test, with CI dispatched on the branch.
+6. **Revert safely.** Click **Clear fault** (or let it expire): the probe is idle again, the
+   alarm returns to `OK` and the incident resolves. Merge or close the PR by hand; nothing
+   was deployed automatically.
+7. **Optional.** Show the guardrails: a second **Propose fix** on the same incident answers
+   `409`; lowering `max_remediations_per_month` below this month's count makes the next run
+   `SKIPPED` without a model call.
 
 ## Cost notes
 
