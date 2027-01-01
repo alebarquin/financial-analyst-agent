@@ -219,6 +219,10 @@ def test_no_new_alarms_or_always_on_resources_for_triage():
             "transcripts_dlq_not_empty",
             "lambda_errors",
             "agent_errors",
+            # The SLO alarms (modules/slo, 2 burn alarms via for_each + freshness):
+            # the only additions, budgeted in tests/test_slo.py.
+            "availability_burn",
+            "ingestion_freshness",
         ]
     )
     for path in infra.rglob("*.tf"):

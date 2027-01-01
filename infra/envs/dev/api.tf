@@ -53,4 +53,9 @@ module "api" {
 
   # OpenTelemetry tracing (see ingestion.tf local.otel_environment).
   tracing_environment = local.otel_environment
+
+  # GET /status/slo (see observability.tf): freshness SLI + dashboard link.
+  scheduler_function_name      = module.ingestion.scheduler_function_name
+  scheduler_alias_name         = module.ingestion.scheduler_alias_name
+  observability_dashboard_name = local.observability_dashboard_name
 }

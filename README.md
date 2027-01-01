@@ -101,7 +101,7 @@ flowchart LR
 | 3 | Agent: Step Functions + LangGraph on Bedrock: ratios, period comparison, red flags, MD&A / risk factors, SES report | **Done** (see [Phase 4: AI Analyst Agent](#phase-4-ai-analyst-agent)) |
 | 4 | Quality and supply chain: wider pytest coverage, Trivy (IaC + dependencies), packaging of Lambda artifacts | **In progress**: Trivy gate on the agent container image |
 | 5 | Delivery: CodeDeploy canary / blue-green for Lambda aliases with CloudWatch-alarm rollback, gated apply from GitHub Actions | **Done** (see [CI/CD](#cicd-githubworkflows)) |
-| 6 | Observability and secrets: OpenTelemetry → CloudWatch / X-Ray, dashboards and alarms, Secrets Manager / SSM | **In progress**: [OpenTelemetry tracing on every Lambda + CloudWatch dashboard](#observability-opentelemetry-tracing-and-the-cloudwatch-dashboard); Secrets Manager already holds the Alpha Vantage key |
+| 6 | Observability and secrets: OpenTelemetry → CloudWatch / X-Ray, dashboards and alarms, Secrets Manager / SSM | **Done**: [OpenTelemetry tracing on every Lambda + CloudWatch dashboard](#observability-opentelemetry-tracing-and-the-cloudwatch-dashboard), [SLOs, error budgets and burn-rate alarms](#slos-error-budgets-and-burn-rate-alarms); Secrets Manager holds the Alpha Vantage key |
 | 7 | AI operations: on-call triage agent, plus a Claude Agent SDK remediation agent that opens PRs | **Done**: [incident triage agent](#incident-triage-agent) and [remediation agent](#remediation-agent-claude-agent-sdk) |
 
 ## Repository layout
@@ -640,6 +640,7 @@ uses e-mail usernames and a 12+ character password policy. Users can opt in to T
 | `GET /companies/{ticker}` | public | Company + state, deduplicated `annual` / `quarterly` series with ratios and YoY, filings with SEC links, `ai_analysis` (latest completed analysis, or `null`) |
 | `GET /search/tickers?q=` | public | Up to 15 matches from SEC `company_tickers.json`: exact ticker, then ticker prefix, then name substring (from 2 characters) |
 | `GET /status` | public | Watchlist counts, filings, last check, queue / DLQ depth, project alarms, month-to-date cost, `transcripts` (requests used today / cap, rate-limited flag, last plan / fetch, counts per status, analyzed calls, transcripts queue / DLQ depth) |
+| `GET /status/slo` | public | The 3 SLOs: target, SLI, error budget remaining / consumed, burn rates (5m, 30m, 1h, 6h), state (`ok` / `burning` / `exhausted` / `no_data`), alarms, plus region-only dashboard and X-Ray links. One `GetMetricData` call, cached 5 min in DynamoDB (see [SLOs](#slos-error-budgets-and-burn-rate-alarms)) |
 | `GET /deployments` | public | Up to 15 most recent CodeDeploy deployments of the `api` / `ingest` / `scheduler` / `agent` groups, newest first: `id`, `service`, `status`, `version`, `previous_version`, `started_at`, `ended_at`, `rolled_back`, `rollback_reason` (redacted), `is_rollback`, plus `available`. Cached 30 s in memory; no ARNs, account ids or URLs |
 | `POST /companies` `{"ticker", "sector"?}` | JWT | `202`: resolves the ticker, calls `add_company` (re-enables a disabled entry) and returns the number of filings enqueued |
 | `DELETE /companies/{ticker}` | JWT | Deletes the watchlist entry; Terraform-seeded entries are only disabled. Company data is kept, so re-adding enqueues nothing new |
@@ -1024,8 +1025,8 @@ project bus only).
 * CloudWatch EMF metrics in `FinancialAnalystAgent/AI` (`InputTokens`, `OutputTokens`,
   `EstimatedCostUsd`, `AnalysisSuccess`, `AnalysisFailure`; one `Service` dimension).
 * Alarm `financial-analyst-agent-agent-errors` (Lambda `Errors` on the `live` alias, ≥ 1 in
-  5 minutes → SNS); it is also the agent's CodeDeploy rollback alarm. 7 of the 10 free
-  alarms are used (incl. the transcripts DLQ alarm).
+  5 minutes → SNS); it is also the agent's CodeDeploy rollback alarm. It is one of the 7
+  service alarms (plus 3 SLO alarms, see [SLOs](#slos-error-budgets-and-burn-rate-alarms)).
 * Logs are JSON and redacted (account ids, ARNs, e-mails, API hosts); responses never
   contain table or bucket names, ARNs or addresses.
 * OpenTelemetry spans per LangGraph node, Bedrock call (model, tokens, `faa.cost_usd`) and
@@ -1467,8 +1468,8 @@ quarter that is already stored.
 
 ## Incident Triage Agent
 
-An on-call **SRE triage agent** for the project itself. When one of the project's seven
-CloudWatch alarms enters `ALARM`, a read-only LangGraph agent on Amazon Bedrock investigates
+An on-call **SRE triage agent** for the project itself. When one of the project's ten
+CloudWatch alarms (7 service + 3 SLO alarms) enters `ALARM`, a read-only LangGraph agent on Amazon Bedrock investigates
 logs, metrics, traces, queues, executions and recent deploys, writes an **incident report**
 (severity, probable root cause, evidence with AWS Console links, next steps, code-bug flag,
 deploy correlation) and lists it on the public **`/incidents`** page. When the alarm returns
@@ -1892,12 +1893,13 @@ DynamoDB (status, tokens, cost, PR link) and in the workflow log, and runs are r
 | Queues | Visible messages and oldest-message age of both queues and both DLQs (`AWS/SQS`) |
 | Step Functions and agent | Executions started / succeeded / failed / timed out / aborted (`AWS/States`); `AnalysisSuccess` / `AnalysisFailure` (EMF) and agent Lambda errors |
 | AI | Input / output tokens; **cumulative AI spend estimate vs the default $3 warning / $5 hard stop** (`RUNNING_SUM` over `EstimatedCostUsd`, EMF) |
-| Incidents | Alarm status of the 7 existing alarms; Logs Insights: triage starts, remediation requests, DLQ demos (API logs); AI runs by kind with cost (agent EMF records) |
+| SLOs (top) | Availability / latency SLI and error budget remaining over 30 days (single values, metric math), successful scheduler runs, availability and latency burn rates (1h, 6h) with the 14.4x / 6x lines, SLO alarm states, error-budget policy (see [SLOs](#slos-error-budgets-and-burn-rate-alarms)) |
+| Incidents | Alarm status of the 7 service alarms; Logs Insights: triage starts, remediation requests, DLQ demos (API logs); AI runs by kind with cost (agent EMF records) |
 | Deployments | Pre-traffic hook invocations / errors (one run per deployment; an error blocks it) + how canary / rollback works |
 
-* **Cost:** 1 dashboard (3 free, 36 metrics of the 50 allowed per free dashboard). Metrics
-  are free AWS metrics or the 5 existing EMF metrics. **No new custom metric, alarm or
-  metric filter.** The two Logs Insights widgets are billed per GB scanned ($0.005) only when
+* **Cost:** 1 dashboard (3 free). Metrics are free AWS metrics (`AWS/Lambda`, `AWS/SQS`,
+  `AWS/States`, `AWS/ApiGateway`) or the 5 existing EMF metrics. **No custom metric or
+  metric filter**; the SLO alarms live in `modules/slo`. The two Logs Insights widgets are billed per GB scanned ($0.005) only when
   the dashboard is opened, over log groups of a few MB.
 * The spend widget is an estimate over the selected time range, with lines at the
   **default** thresholds. The authoritative month-to-date ledger and the thresholds
@@ -1905,8 +1907,164 @@ DynamoDB (status, tokens, cost, PR link) and in the workflow log, and runs are r
   thresholds is left for PR 2.
 * CodeDeploy publishes no CloudWatch metrics, so the deployment row uses the hook Lambda's
   free metrics plus a text widget.
-* Output: `observability_dashboard_name`. The console link is built at runtime from the
-  region only (PR 2): no account id in the repo or the UI.
+* Output: `observability_dashboard_name`. `GET /status/slo` builds the console link at
+  runtime from the region only: no account id in the repo or the UI.
+
+### How to read a trace
+
+1. Open **X-Ray traces** (link on `/status`, `/admin` and the dashboard header; region-only
+   console URL) and filter, e.g. `annotation.http_route = "/companies"` for the API,
+   `annotation.faa_graph = "triage"` for an incident triage run, or `responsetime > 3`.
+2. Open a trace. The timeline reads top-down: the **Lambda function segment** (`Initialization`
+   on a cold start, `Invocation`), under it the OpenTelemetry server span
+   `GET /companies` with `http.route` and `http.response.status_code`, and under that one
+   client span per AWS call (`DynamoDB.Query`, `SQS.SendMessage`, ...). A gap with no child
+   span is time spent in Python itself (for example the `api_latency` demo's 3.5 s sleep).
+3. Agent runs: the trace starts at the API (or EventBridge), continues through Step Functions
+   and shows `analyst.<node>` / `triage.<node>` spans with `tool.<name>` children. A
+   `Bedrock Runtime.Converse` span carries `gen_ai.request.model`,
+   `gen_ai.usage.input_tokens` / `output_tokens` and `faa.cost_usd` under
+   `metadata.otel`: this is where the money and most of the latency go.
+4. Errors: a red span has `http.response.status_code >= 500` or an exception (type and
+   redacted message, no stack trace); the same request shows up in the API log group.
+
+### SLOs, error budgets and burn-rate alarms
+
+```mermaid
+flowchart LR
+    subgraph INS["Instrumentation (every Lambda)"]
+        OT["OpenTelemetry SDK<br/>tracing.py + xray_exporter.py"]
+    end
+    OT -- "UDP segment documents" --> DMN["Lambda X-Ray daemon"] --> XR["AWS X-Ray<br/>traces + trace map"]
+    subgraph MET["Free AWS metrics"]
+        M1["AWS/ApiGateway 5xx, Count"]
+        M2["AWS/Lambda Duration, Invocations, Errors"]
+        M3["AWS/SQS, AWS/States, agent EMF"]
+    end
+    MET --> DASH["Dashboard<br/>financial-analyst-agent-observability"]
+    MET -- "metric math: burn rates" --> ALR["SLO alarms<br/>slo-api-availability-fast-burn<br/>slo-api-availability-slow-burn<br/>slo-ingestion-freshness"]
+    ALR -- "ALARM / OK state change" --> EB["EventBridge rule<br/>alarm-state-change (prefix)"] --> TRI["Step Functions<br/>incident triage"]
+    ALR --> SNS["SNS alerts topic"]
+    MET -- "GetMetricData (cached 5 min)" --> API["GET /status/slo"] --> UI["/status + /admin<br/>SLO cards"]
+    ALR -. "state" .-> DASH
+```
+
+**SLOs** (rolling 30 days; the numbers live in `api/slo.py`, `modules/slo` and the dashboard,
+and `tests/test_slo.py` keeps them in sync):
+
+| SLO | SLI | Target | Error budget (30 days) |
+|---|---|---|---|
+| API availability | non-5xx HTTP API requests / all requests (`AWS/ApiGateway` `5xx`, `Count`, dimension `ApiId`) | **99.5 %** | 0.5 % of requests (about 3.6 h of full outage) |
+| API latency | API requests at or under 3,000 ms / all requests (`AWS/Lambda` `Duration` with the percentile-rank statistic `PR(:3000)` × `Invocations`, `live` alias). The request-based form of **p95 < 3,000 ms**, the same threshold as the `api-latency-p95` alarm | **95 %** | 5 % of requests may be slower |
+| Ingestion freshness | hours of the window with a successful scheduled run (scheduler `live` alias `Invocations` − `Errors`) in the preceding **26 h** (daily schedule + 2 h slack) | **95 %** of the time | about 36 h: one missed daily run (~22 stale hours) fits, two do not |
+
+Why the HTTP API metrics for availability: the API handler turns most exceptions into a
+handled `500`, which Lambda `Errors` never counts; API Gateway's `5xx` counts every 5xx the
+client actually saw (handled 500s, unhandled errors, integration timeouts). Both metrics are
+free vended metrics of HTTP APIs.
+
+**Burn rate** over a window = (bad / total in the window) / (1 − target). 1 spends the budget
+in exactly 30 days. Thresholds follow the Google SRE workbook's multiwindow, multi-burn-rate
+recipe:
+
+| Alarm | Long window | Short window | Burn rate | Meaning |
+|---|---|---|---|---|
+| `financial-analyst-agent-slo-api-availability-fast-burn` | 1 h | 5 m | **14.4** | 2 % of the monthly budget gone in one hour: page |
+| `financial-analyst-agent-slo-api-availability-slow-burn` | 6 h | 30 m | **6** | 5 % gone in six hours: look today |
+| `financial-analyst-agent-slo-ingestion-freshness` | 26 × 1 h | — | — | no successful scheduler run in 26 hours (missed schedule, disabled rule or every run failing) |
+
+Each burn alarm is **one metric-math alarm**, no composite alarm: one query per window of the
+`5xx` metric with the `Average` statistic (every request adds a 0 or a 1, so the average is
+the 5xx ratio of the window), `burn_long = FILL(ratio_long, REPEAT) / 0.005`,
+`burn_short = ratio_short / 0.005`, and the alarm watches
+`IF(burn_long > T AND burn_short > T, 1, 0) >= 1`, i.e. `min(long, short) > T`. The long
+window makes the alert significant; the short one resets it within minutes once errors
+stop. No requests in the short window means no datapoint, treated as not breaching. The
+freshness alarm sums `Invocations − Errors` per hour and fires only when all 26 hourly
+points are below 1; missing data is breaching on purpose (a deleted schedule must alarm).
+
+Why the third alarm is freshness, not latency: latency already has a fast, page-level alarm
+(`api-latency-p95`, 2 minutes, also the CodeDeploy rollback alarm), and its SLO burn is
+shown on `/status`, `/admin` and the dashboard. Freshness had **no** alarm at all:
+`scheduler-errors` catches a crashing run, not a run that never happened.
+
+**Routing.** The alarm names start with `financial-analyst-agent-`, so the existing
+EventBridge rule `financial-analyst-agent-alarm-state-change` (name prefix, `ALARM` and `OK`)
+starts incident triage and the resolve flow; `alarm_actions` and `ok_actions` go to the alerts
+topic like every other alarm, and the topic policy already allows the prefix. The triage agent
+maps `slo-api-availability-*` to the `api` component and `slo-ingestion-freshness` to
+`scheduler`, and it gets a compact summary of the alarm's metric-math queries as context.
+The SLO alarms are **not** CodeDeploy rollback alarms (only the alias-scoped service alarms
+are passed to `modules/codedeploy`): a 1–6 h budget trend says nothing about a 10-minute
+canary.
+
+**`GET /status/slo`** (public, sanitized) returns, per SLO: target, current SLI, error budget
+remaining (clamped 0–100) and consumed, burn rates over 5m / 30m / 1h / 6h, the state
+(`ok`, `burning` when an alarm condition holds or freshness is stale, `exhausted`, `no_data`)
+and the alarms that page on it, plus region-only links to the dashboard and to X-Ray traces.
+One `GetMetricData` call with 6 metrics over the last 30 days (5-minute buckets; hourly for
+freshness), cached 5 minutes in the `SYSTEM` / `SLO_STATUS` DynamoDB item like the Cost
+Explorer cache; on an error it serves the last cached value. The response never includes the
+API id, ARNs or account ids. The API role got `cloudwatch:GetMetricData` (no resource-level
+scoping exists); the workload permissions boundary already allowed it for the triage agent.
+
+**Error-budget policy**
+
+* Budget left and no burn alarm: ship as usual.
+* A burn alarm fires: triage runs automatically; fix forward or roll back.
+* Budget **exhausted** (state `exhausted`): freeze non-essential changes (features,
+  refactors, dependency bumps without a security reason) until the 30-day SLI is back above
+  target; only reliability fixes and security patches ship, and the post-incident review
+  names the budget consumer.
+
+**Why not CloudWatch Application Signals.** Application Signals has built-in SLOs and
+burn-rate alarms, but it is billed per signal (every request and span it ingests) and needs
+its own instrumentation agent (ADOT / CloudWatch agent) in each function, a second tracing
+path next to the OpenTelemetry → X-Ray setup above. For a portfolio stack that must stay
+under $5/month, metric math over free vended metrics gets the same SLO numbers for a few
+cents.
+
+**Cost**
+
+| Item | Before | After | Monthly cost |
+|---|---|---|---|
+| Standard alarms | 7 | **10** (+3) | CloudWatch bills per **alarm metric**: 7 existing × 1 metric + 3 new × 2 metrics = 13 of the 10 free → **about $0.30** |
+| Composite alarms | 0 | 0 | $0 |
+| Custom metrics | 5 EMF (free tier) | 5 | $0 (no new metric) |
+| Dashboards | 1 (36 metrics) | 1 (SLO section added: 44 of the 50 metrics a free dashboard may use) | $0 (3 free) |
+| X-Ray | traces already recorded | unchanged | $0 (100,000 traces free) |
+| `GetMetricData` (`GET /status/slo`) | — | 6 metrics per refresh, at most one refresh per 5 minutes | $0.01 per 1,000 metrics: at most ~$0.52 if the page were polled 24/7, a few cents in practice |
+
+### Interview demo: SLO burn, trace and triage
+
+1. Open `/status`: the **Service level objectives** cards show all three SLOs within budget,
+   with burn rates near 0x. Click **Open CloudWatch dashboard** (SLO section at the top).
+2. **Latency.** In `/admin` → *Incident triage & fault injection*, pick **10 min** and click
+   **API latency (+3.5 s)** (`api_latency`). Load the watchlist (`/`) repeatedly for about
+   2 minutes (every `GET /companies` now takes 3.5 s).
+3. Watch p95 cross 3,000 ms on the dashboard's API latency widget and the **latency burn
+   rate** climb (the `/status` card turns red once the 1h and 5m burns exceed 14.4x; the
+   API caches for 5 minutes). `api-latency-p95` goes to `ALARM` and triage starts.
+4. **Trace.** Click **Open X-Ray traces**, filter `responsetime > 3`, and open one
+   `GET /companies` trace: the server span lasts ~3.5 s while its DynamoDB child spans take
+   milliseconds, so the time went into the handler itself (the injected sleep).
+5. **Triage.** A new **OPEN** incident appears on `/incidents` (component `api`, *Not a code
+   bug*: the agent sees the active fault).
+6. **Availability burn (optional).** Switch the fault to **API 500 errors** (`api_error`)
+   and keep loading `/`. The fast-burn alarm needs the 5xx ratio above 7.2 % (14.4 × 0.5 %)
+   over the last hour **and** the last 5 minutes, which a few failing page loads at demo
+   traffic produce within ~5 minutes: `slo-api-availability-fast-burn` fires next to
+   `api-errors`, and the availability card shows the error budget draining.
+7. **Resolve.** Click **Clear fault**. The short window empties within 5 minutes, so the
+   fast-burn alarm returns to `OK` (the short window's job), `api-latency-p95` / `api-errors`
+   follow after their next clean period, and the resolve flow closes the incidents. The
+   30-day budget keeps the spent share: that is the error budget working as intended.
+
+**After `terraform apply`, check once** (dev profile): the two burn alarms must report `OK`
+(not `INSUFFICIENT_DATA`) within a few minutes of API traffic, and their history must show
+evaluated datapoints. Each alarm queries its windows with different periods; if CloudWatch
+ever rejects or misaligns that in an account, set both windows' queries to the short period
+and raise `evaluation_periods` to the long/short ratio (12) as the documented fallback.
 
 ## Cost notes
 
@@ -1918,9 +2076,11 @@ DynamoDB (status, tokens, cost, PR link) and in the workflow log, and runs are r
   log groups with 14-day retention, and an S3 bucket of a few hundred MB. That is well under
   $1/month, mostly within the free tier. There are no NAT gateways, VPCs, provisioned
   capacity or KMS keys.
-* CloudWatch alarms: **7 in total** (filings DLQ, transcripts DLQ, four alias-scoped error
-  alarms incl. the agent, API p95 latency), inside the 10 free alarms. The error alarms double as CodeDeploy rollback alarms instead of
-  being duplicated.
+* CloudWatch alarms: **10 in total**: 7 service alarms (filings DLQ, transcripts DLQ, four
+  alias-scoped error alarms incl. the agent, API p95 latency) and 3 SLO alarms (2 burn-rate,
+  1 freshness). Alarms are billed per alarm metric: 13 alarm metrics against the 10 free, so
+  about **$0.30/month**. The error alarms double as CodeDeploy rollback alarms instead of
+  being duplicated; the SLO alarms are incident triggers only.
 * CD is free on AWS: CodeDeploy for Lambda has no charge, Lambda versions only use code
   storage (about 0.5 MB each for the zip Lambdas with the vendored OpenTelemetry packages; not billed, 75 GB quota) and the pre-traffic hook runs a few
   seconds per deployment.
@@ -1949,7 +2109,8 @@ DynamoDB (status, tokens, cost, PR link) and in the workflow log, and runs are r
   inside the 10 free custom metrics (otherwise $0.30 each).
 * Observability: OpenTelemetry spans go into traces X-Ray already records (no extra traces,
   100,000 free per month), and the single CloudWatch dashboard is free (3 dashboards free).
-  No new custom metric or alarm. See
+  No new custom metric. The SLO alarms add about $0.30/month and `GET /status/slo` a few
+  cents of `GetMetricData` (cached 5 minutes). See
   [Observability](#observability-opentelemetry-tracing-and-the-cloudwatch-dashboard).
 
 ## Local development

@@ -69,6 +69,9 @@ ALARM_TITLES = {
     "agent-errors": "AI analyst errors",
     "filings-dlq-not-empty": "Failed filing ingestions",
     "transcripts-dlq-not-empty": "Failed transcript ingestions",
+    "slo-api-availability-fast-burn": "API availability SLO: fast error-budget burn",
+    "slo-api-availability-slow-burn": "API availability SLO: slow error-budget burn",
+    "slo-ingestion-freshness": "Ingestion freshness SLO: no successful run in 26 h",
     MANUAL_ALARM: "Manual health check",
 }
 COMPONENT_TITLES = {

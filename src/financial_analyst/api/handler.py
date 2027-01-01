@@ -3,7 +3,8 @@
 Routes (see infra/modules/api):
 
 * public:        GET /health, /companies, /companies/{ticker}, /search/tickers, /status,
-                 /deployments, /companies/{ticker}/analyses, /agent/runs,
+                 /status/slo (SLIs, error budgets, burn rates; ``slo.py``), /deployments,
+                 /companies/{ticker}/analyses, /agent/runs,
                  /companies/{ticker}/transcripts, /companies/{ticker}/transcripts/{quarter},
                  /companies/{ticker}/guidance, /incidents (sanitized incident summaries),
                  /demo/probe (the "inject code bug" demo, idle unless code_bug_demo)
@@ -47,7 +48,7 @@ from functools import lru_cache
 from typing import Any
 
 from financial_analyst import config, faults, tracing
-from financial_analyst.api import admin, demo_probe, incidents, service, transcripts
+from financial_analyst.api import admin, demo_probe, incidents, service, slo, transcripts
 from financial_analyst.api.service import ApiDeps, ApiError
 from financial_analyst.ingest.runtime import Settings
 from financial_analyst.ingest.store import Store, json_default
@@ -119,6 +120,10 @@ def _search(deps, event, params):
 
 def _status(deps, event, params):
     return 200, service.get_status(deps)
+
+
+def _status_slo(deps, event, params):
+    return 200, slo.slo_status(deps.store, deps.cloudwatch, deps.slo, service._now())
 
 
 def _deployments(deps, event, params):
@@ -283,6 +288,7 @@ ROUTES: list[tuple[str, re.Pattern[str], Handler]] = [
     ("GET", re.compile(r"^/agent/runs$"), _agent_runs),
     ("GET", re.compile(r"^/search/tickers$"), _search),
     ("GET", re.compile(r"^/status$"), _status),
+    ("GET", re.compile(r"^/status/slo$"), _status_slo),
     ("GET", re.compile(r"^/deployments$"), _deployments),
     ("GET", re.compile(r"^/admin/ai/config$"), _admin_get_config),
     ("PUT", re.compile(r"^/admin/ai/config$"), _admin_put_config),
@@ -442,6 +448,7 @@ def build_api_deps() -> ApiDeps:
         transcripts_queue_url=env.get("TRANSCRIPTS_QUEUE_URL", ""),
         transcripts_dlq_url=env.get("TRANSCRIPTS_DLQ_URL", ""),
         av_daily_cap=int(_env_number(env, "AV_DAILY_REQUEST_CAP", 20, 0, 20)),
+        slo=slo.SloSettings.from_env(env),
     )
 
 

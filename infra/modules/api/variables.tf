@@ -266,3 +266,21 @@ variable "tracing_environment" {
   type        = map(string)
   default     = {}
 }
+
+variable "scheduler_function_name" {
+  description = "Daily scheduler Lambda (GET /status/slo: ingestion freshness SLI). Empty = freshness unavailable."
+  type        = string
+  default     = ""
+}
+
+variable "scheduler_alias_name" {
+  description = "Alias the schedule invokes (metrics scoped to Resource = <function>:<alias>)."
+  type        = string
+  default     = "live"
+}
+
+variable "observability_dashboard_name" {
+  description = "CloudWatch dashboard linked from GET /status/slo (console URL built at runtime from the region)."
+  type        = string
+  default     = ""
+}

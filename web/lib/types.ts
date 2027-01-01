@@ -396,6 +396,52 @@ export interface TranscriptIngestionStatus {
   queue: QueueDepth;
 }
 
+/* --- GET /status/slo (api/slo.py) --- */
+
+export type SloId = "api-availability" | "api-latency" | "ingestion-freshness";
+export type SloState = "ok" | "burning" | "exhausted" | "no_data";
+export type BurnWindow = "5m" | "30m" | "1h" | "6h";
+
+/** One SLO over the rolling window (percentages are 0..100; null without data). */
+export interface SloView {
+  id: SloId;
+  title: string;
+  objective: string;
+  target_pct: number;
+  sli_pct: number | null;
+  /** Clamped to 0..100. */
+  error_budget_remaining_pct: number | null;
+  /** Unclamped: above 100 once the budget is overspent. */
+  error_budget_consumed_pct: number | null;
+  /** (bad / total over the window) / (1 - target); null without data in that window. */
+  burn_rates: Record<BurnWindow, number | null>;
+  state: SloState;
+  /** CloudWatch alarms that page on this SLO. */
+  alarms: string[];
+  unit: "requests" | "hours";
+  good: number;
+  total: number;
+  /** Freshness only. */
+  last_success_at?: string | null;
+  fresh?: boolean;
+}
+
+export interface SloStatusResponse {
+  window_days: number;
+  available: boolean;
+  source: "live" | "cache" | "unavailable";
+  cached_at: string | null;
+  thresholds: {
+    fast_burn_rate: number;
+    fast_windows: BurnWindow[];
+    slow_burn_rate: number;
+    slow_windows: BurnWindow[];
+  };
+  /** Region-only console links (never an account id); null when the region is unknown. */
+  links: { dashboard: string | null; xray_traces: string | null };
+  slos: SloView[];
+}
+
 /** GET /status */
 export interface StatusResponse {
   watchlist_count: number;

@@ -5,7 +5,9 @@
 # free (AWS/Lambda, AWS/SQS, AWS/States) or already exist (the agent's EMF
 # metrics in FinancialAnalystAgent/AI), plus two Logs Insights widgets over
 # small log groups (billed per GB scanned only when the dashboard is viewed;
-# the project's logs are a few MB). No new custom metric, no new alarm.
+# the project's logs are a few MB). No custom metric and no alarm in this
+# module: the SLO section charts free AWS/ApiGateway and AWS/Lambda metrics
+# with metric math and shows the state of the SLO alarms (modules/slo).
 ###############################################################################
 locals {
   queue_names = { for label, url in var.queue_urls : label => basename(url) }
@@ -22,7 +24,176 @@ locals {
 
   lambda_ingestion = [var.ingest_function_name, var.scheduler_function_name]
 
-  widgets = [
+  # --- SLO math (same targets as src/financial_analyst/api/slo.py) -------------
+  availability_budget = format("%.4f", 1 - var.slo_availability_target)    # 0.0050
+  latency_budget_pct  = format("%.1f", 100 * (1 - var.slo_latency_target)) # 5.0 (% of requests)
+  latency_stat        = "PR(:${var.slo_latency_threshold_ms})"             # % of requests <= threshold
+  api_alias_resource  = "${var.api_function_name}:${var.api_alias_name}"
+  scheduler_resource  = "${var.scheduler_function_name}:${var.scheduler_alias_name}"
+  slo_section_height  = 16
+
+  alarm_arn = "arn:aws:cloudwatch:${var.region}:${var.account_id}:alarm:"
+
+  slo_widgets = [
+    {
+      type   = "text"
+      x      = 0
+      y      = 3
+      width  = 24
+      height = 2
+      properties = {
+        markdown = join("\n", [
+          "## SLOs (rolling 30 days) and error budgets",
+          "**Availability** >= ${var.slo_availability_target * 100} % non-5xx HTTP API requests | **Latency** >= ${var.slo_latency_target * 100} % of API requests <= ${var.slo_latency_threshold_ms} ms (p95 < ${var.slo_latency_threshold_ms} ms) | **Freshness** a successful scheduled ingestion within the last 26 h. Burn rate 1 = the whole budget in 30 days; alarms page at 14.4x (1h AND 5m) and 6x (6h AND 30m). Budget exhausted = freeze non-essential changes (README).",
+        ])
+      }
+    },
+    {
+      type   = "metric"
+      x      = 0
+      y      = 5
+      width  = 8
+      height = 4
+      properties = {
+        title                = "API availability (30 days): SLI and error budget remaining (%)"
+        region               = var.region
+        view                 = "singleValue"
+        start                = "-P30D"
+        setPeriodToTimeRange = true
+        period               = 2592000
+        metrics = [
+          # Average of the 0/1 "5xx" metric = 5xx ratio over the whole range.
+          ["AWS/ApiGateway", "5xx", "ApiId", var.api_id, { id = "ratio", stat = "Average", visible = false }],
+          [{ expression = "100 * (1 - ratio)", label = "SLI (% non-5xx)", id = "sli" }],
+          [{ expression = "100 * (1 - ratio / ${local.availability_budget})", label = "Error budget remaining (%)", id = "budget" }],
+        ]
+      }
+    },
+    {
+      type   = "metric"
+      x      = 8
+      y      = 5
+      width  = 8
+      height = 4
+      properties = {
+        title                = "API latency (30 days): % of requests <= ${var.slo_latency_threshold_ms} ms and error budget remaining (%)"
+        region               = var.region
+        view                 = "singleValue"
+        start                = "-P30D"
+        setPeriodToTimeRange = true
+        period               = 2592000
+        metrics = [
+          ["AWS/Lambda", "Duration", "FunctionName", var.api_function_name, "Resource", local.api_alias_resource, { id = "fast", stat = local.latency_stat, visible = false }],
+          [{ expression = "fast", label = "SLI (% <= ${var.slo_latency_threshold_ms} ms)", id = "sli" }],
+          [{ expression = "100 * (1 - (100 - fast) / ${local.latency_budget_pct})", label = "Error budget remaining (%)", id = "budget" }],
+        ]
+      }
+    },
+    {
+      type   = "metric"
+      x      = 16
+      y      = 5
+      width  = 8
+      height = 4
+      properties = {
+        title                = "Ingestion freshness (30 days): scheduler runs (one per day expected)"
+        region               = var.region
+        view                 = "singleValue"
+        start                = "-P30D"
+        setPeriodToTimeRange = true
+        period               = 2592000
+        metrics = [
+          ["AWS/Lambda", "Invocations", "FunctionName", var.scheduler_function_name, "Resource", local.scheduler_resource, { id = "runs", stat = "Sum", visible = false }],
+          [".", "Errors", ".", ".", ".", ".", { id = "failed", stat = "Sum", label = "Failed runs" }],
+          [{ expression = "FILL(runs, 0) - FILL(failed, 0)", label = "Successful runs", id = "succeeded" }],
+        ]
+      }
+    },
+    {
+      type   = "metric"
+      x      = 0
+      y      = 9
+      width  = 12
+      height = 6
+      properties = {
+        title  = "API availability: error-budget burn rate (1h, 6h)"
+        region = var.region
+        view   = "timeSeries"
+        metrics = [
+          ["AWS/ApiGateway", "5xx", "ApiId", var.api_id, { id = "ratio1h", stat = "Average", period = 3600, visible = false }],
+          ["AWS/ApiGateway", "5xx", "ApiId", var.api_id, { id = "ratio6h", stat = "Average", period = 21600, visible = false }],
+          [{ expression = "ratio1h / ${local.availability_budget}", label = "Burn rate, 1h window", id = "burn1h", color = "#d62728" }],
+          [{ expression = "ratio6h / ${local.availability_budget}", label = "Burn rate, 6h window", id = "burn6h", color = "#ff7f0e" }],
+        ]
+        annotations = {
+          horizontal = [
+            { label = "Fast burn (${var.slo_fast_burn_rate}x)", value = var.slo_fast_burn_rate, color = "#d62728" },
+            { label = "Slow burn (${var.slo_slow_burn_rate}x)", value = var.slo_slow_burn_rate, color = "#ff7f0e" },
+          ]
+        }
+        yAxis = { left = { min = 0 } }
+      }
+    },
+    {
+      type   = "metric"
+      x      = 12
+      y      = 9
+      width  = 12
+      height = 6
+      properties = {
+        title  = "API latency: error-budget burn rate (1h, 6h) of requests slower than ${var.slo_latency_threshold_ms} ms"
+        region = var.region
+        view   = "timeSeries"
+        metrics = [
+          ["AWS/Lambda", "Duration", "FunctionName", var.api_function_name, "Resource", local.api_alias_resource, { id = "fast1h", stat = local.latency_stat, period = 3600, visible = false }],
+          ["AWS/Lambda", "Duration", "FunctionName", var.api_function_name, "Resource", local.api_alias_resource, { id = "fast6h", stat = local.latency_stat, period = 21600, visible = false }],
+          [{ expression = "(100 - fast1h) / ${local.latency_budget_pct}", label = "Burn rate, 1h window", id = "burn1h", color = "#d62728" }],
+          [{ expression = "(100 - fast6h) / ${local.latency_budget_pct}", label = "Burn rate, 6h window", id = "burn6h", color = "#ff7f0e" }],
+        ]
+        annotations = {
+          horizontal = [
+            { label = "Fast burn (${var.slo_fast_burn_rate}x)", value = var.slo_fast_burn_rate, color = "#d62728" },
+            { label = "Slow burn (${var.slo_slow_burn_rate}x)", value = var.slo_slow_burn_rate, color = "#ff7f0e" },
+          ]
+        }
+        yAxis = { left = { min = 0 } }
+      }
+    },
+    {
+      type   = "alarm"
+      x      = 0
+      y      = 15
+      width  = 12
+      height = 4
+      properties = {
+        title  = "SLO alarms (burn rate + freshness; incident triggers, not rollback alarms)"
+        alarms = [for name in var.slo_alarm_names : "${local.alarm_arn}${name}"]
+        sortBy = "stateUpdatedTimestamp"
+      }
+    },
+    {
+      type   = "text"
+      x      = 12
+      y      = 15
+      width  = 12
+      height = 4
+      properties = {
+        markdown = join("\n", [
+          "### Error-budget policy",
+          "* **Budget left, no burn alarm**: ship as usual.",
+          "* **Burn alarm firing**: incident triage runs automatically (EventBridge -> Step Functions); fix forward or roll back.",
+          "* **Budget exhausted**: freeze non-essential changes (features, refactors) until the 30-day SLI recovers; only reliability fixes and security patches ship.",
+          "* Live numbers: `GET /status/slo` (the /status and /admin pages), cached 5 minutes.",
+        ])
+      }
+    },
+  ]
+
+  widgets = concat(local.header_widgets, local.slo_widgets, [
+    for w in local.service_widgets : merge(w, { y = w.y + local.slo_section_height })
+  ])
+
+  header_widgets = [
     # --- header -----------------------------------------------------------------
     {
       type   = "text"
@@ -38,7 +209,9 @@ locals {
         ])
       }
     },
+  ]
 
+  service_widgets = [
     # --- API health -------------------------------------------------------------
     {
       type   = "metric"
@@ -93,12 +266,16 @@ locals {
         stacked = false
         period  = 300
         stat    = "Sum"
-        metrics = flatten([
+        # concat([...]...) joins the per-function row lists exactly one level
+        # deep. Never the recursive flatten function here: it would splat every
+        # metric row into loose strings, which PutDashboard rejects ("metrics"
+        # has to be an array of arrays).
+        metrics = concat([
           for fn in local.lambda_ingestion : [
             ["AWS/Lambda", "Invocations", "FunctionName", fn, { label = "${fn} invocations" }],
             ["AWS/Lambda", "Errors", "FunctionName", fn, { label = "${fn} errors" }],
           ]
-        ])
+        ]...)
       }
     },
     {
@@ -112,12 +289,12 @@ locals {
         region = var.region
         view   = "timeSeries"
         period = 300
-        metrics = flatten([
+        metrics = concat([
           for fn in local.lambda_ingestion : [
             ["AWS/Lambda", "Duration", "FunctionName", fn, { stat = "Average", label = "${fn} avg" }],
             ["AWS/Lambda", "Duration", "FunctionName", fn, { stat = "Maximum", label = "${fn} max" }],
           ]
-        ])
+        ]...)
       }
     },
 
@@ -256,8 +433,8 @@ locals {
       width  = 8
       height = 6
       properties = {
-        title  = "Alarms (incident triggers, CodeDeploy rollback alarms)"
-        alarms = [for name in sort(var.alarm_names) : "arn:aws:cloudwatch:${var.region}:${var.account_id}:alarm:${name}"]
+        title  = "Service alarms (incident triggers, CodeDeploy rollback alarms)"
+        alarms = [for name in sort(var.alarm_names) : "${local.alarm_arn}${name}"]
         sortBy = "stateUpdatedTimestamp"
       }
     },

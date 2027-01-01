@@ -56,6 +56,7 @@ import type {
 } from "@/lib/types";
 import { useAuth } from "./AuthProvider";
 import { RemediationAdminSection, RemediationConfigCard } from "./RemediationAdminSection";
+import { SloSection } from "./SloSection";
 import { TriageAdminSection } from "./TriageAdminSection";
 import { LangGraphViewer, type TraceSelection, type TraceSource } from "./LangGraphViewer";
 import { ErrorState, Skeleton } from "./ui";
@@ -548,6 +549,8 @@ function AdminWorkspace({ data: raw, tests, runTest, token, reload }: WorkspaceP
           )}
         </div>
       </section>
+
+      <SloSection compact />
 
       <TriageAdminSection token={token} spendState={data.spend.state} onRunFinished={onTriageRunFinished} />
 
