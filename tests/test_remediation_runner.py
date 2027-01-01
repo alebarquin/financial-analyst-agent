@@ -92,6 +92,8 @@ class Recorder:
             return runner.CommandResult(0, self.pr_stdout)
         if args[:3] == ["gh", "workflow", "run"]:
             return runner.CommandResult(1 if "ci" in self.fail else 0)
+        if args[1:5] == ["-m", "ruff", "check", "--fix"] and "ruff-fix" in self.fail:
+            return runner.CommandResult(1, "", "E501 too long (not auto-fixable)")
         if args[1:3] == ["-m", "ruff"]:
             return runner.CommandResult(1 if "ruff" in self.fail else 0, "", "E501 too long")
         if args[1:3] == ["-m", "pytest"]:
@@ -529,6 +531,7 @@ def test_prompt_is_focused_redacted_and_carries_the_rules(aws, queued):
         "Do not list or explore unrelated directories",
         "NEVER run the full test suite",
         "STOP calling tools",
+        "Pass BOTH the changed src/ AND tests/ files to `ruff check`",
     ):
         assert rule in rules, rule
     assert "ruff check <changed files> && python -m pytest -q <that test file>" in prompt
@@ -653,10 +656,19 @@ def test_happy_path_opens_a_pr_for_human_review(aws, repo, queued):
     (dispatch,) = rec.commands(["gh", "workflow", "run"])
     assert dispatch[:4] == ["gh", "workflow", "run", "ci.yml"]
     assert dispatch[dispatch.index("--ref") + 1] == branch
-    # ruff on the changed Python files, pytest on the changed tests.
-    (fmt,) = rec.commands(["python", "-m", "ruff", "format"])
-    assert sorted(fmt[4:]) == ["src/pkg/mod.py", "tests/test_zero.py"]
-    assert rec.commands(["python", "-m", "ruff", "check"])
+    # ruff on the changed Python files, pytest on the changed tests: safe auto-fix
+    # first, then format, then the strict check (the gate) without --fix.
+    (autofix, fmt, strict) = rec.commands(["python", "-m", "ruff"])
+    assert autofix[3:5] == ["check", "--fix"] and "--unsafe-fixes" not in autofix
+    assert sorted(autofix[5:]) == ["src/pkg/mod.py", "tests/test_zero.py"]
+    assert fmt[3] == "format" and sorted(fmt[4:]) == ["src/pkg/mod.py", "tests/test_zero.py"]
+    assert strict[3] == "check" and "--fix" not in strict
+    assert sorted(strict[4:]) == ["src/pkg/mod.py", "tests/test_zero.py"]
+    assert [c["name"] for c in stored(aws, queued)["checks"]] == [
+        "ruff format",
+        "ruff check",
+        "pytest",
+    ]
     # DynamoDB: the run, the lock and the incident summary.
     item = stored(aws, queued)
     cost = catalog.estimate_remediation_cost_usd(HAIKU, 50_000, 4_000, 100_000, 20_000)
@@ -741,6 +753,17 @@ def test_failing_checks_never_open_a_pr(aws, repo, queued, check):
     assert rec.commands(["git", "push"]) == [] and rec.commands(["gh"]) == []
     failed = [c for c in stored(aws, queued)["checks"] if not c["passed"]]
     assert failed and failed[0]["output"]
+
+
+def test_ruff_autofix_is_best_effort_and_the_strict_check_is_the_gate(aws, repo, queued):
+    rec = Recorder()
+    rec.fail.add("ruff-fix")  # unfixable leftovers: --fix exits 1, strict check passes
+    deps = make_deps(aws, repo, FakeAgent(edit=fix_bug), run=rec)
+    assert runner.run_remediation(deps)["status"] == "PR_OPENED"
+    assert rec.commands(["python", "-m", "ruff", "check", "--fix"])
+    checks = stored(aws, queued)["checks"]
+    assert [c["name"] for c in checks] == ["ruff format", "ruff check", "pytest"]
+    assert all(c["passed"] for c in checks)
 
 
 def test_no_changed_test_file_runs_the_whole_suite(aws, repo, queued):
