@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import traceback
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -56,12 +55,14 @@ def test_operating_margin_of_a_normal_snapshot():
     }
 
 
-def test_zero_revenue_raises_a_real_zero_division_error():
-    with pytest.raises(ZeroDivisionError, match=r"^division by zero$") as info:
-        demo_probe.evaluate_demo_snapshot(dict(demo_probe.DEMO_SNAPSHOT))
-    frames = traceback.extract_tb(info.value.__traceback__)
-    assert frames[-1].filename.endswith("financial_analyst/api/demo_probe.py")
-    assert frames[-1].name == "evaluate_demo_snapshot"
+def test_zero_revenue_returns_none_operating_margin():
+    out = demo_probe.evaluate_demo_snapshot(dict(demo_probe.DEMO_SNAPSHOT))
+    assert out == {
+        "ticker": "DEMO",
+        "revenue": 0,
+        "operating_income": 120,
+        "operating_margin": None,
+    }
     assert demo_probe.DEMO_SNAPSHOT == {"ticker": "DEMO", "revenue": 0, "operating_income": 120}
 
 
@@ -83,19 +84,25 @@ def test_other_fault_modes_leave_the_probe_idle(api, mode):
     assert call(api, "GET", "/demo/probe") == (200, demo_probe.idle_view())
 
 
-def test_code_bug_demo_escapes_as_an_unhandled_lambda_error(api):
+def test_code_bug_demo_returns_evaluated_snapshot(api):
     enable(api)
-    with pytest.raises(ZeroDivisionError, match="division by zero") as info:
-        api_handler.handle(event("GET", "/demo/probe"), api)
-    frames = traceback.extract_tb(info.value.__traceback__)
-    assert frames[-1].filename.endswith("demo_probe.py")
-    # The Lambda entry point does not swallow it either (api-errors counts it).
+    resp = api_handler.handle(event("GET", "/demo/probe"), api)
+    assert resp["statusCode"] == 200
+    body = json.loads(resp["body"])
+    assert body["status"] == "evaluated"
+    assert body["snapshot"]["ticker"] == "DEMO"
+    assert body["snapshot"]["revenue"] == 0
+    assert body["snapshot"]["operating_income"] == 120
+    assert body["snapshot"]["operating_margin"] is None
+    # The Lambda entry point also returns a successful response.
     api_handler.build_api_deps.cache_clear()
     try:
         original = api_handler.build_api_deps
         api_handler.build_api_deps = lambda: api  # type: ignore[assignment]
-        with pytest.raises(ZeroDivisionError):
-            api_handler.handler(event("GET", "/demo/probe"), None)
+        resp = api_handler.handler(event("GET", "/demo/probe"), None)
+        assert resp["statusCode"] == 200
+        body = json.loads(resp["body"])
+        assert body["status"] == "evaluated"
     finally:
         api_handler.build_api_deps = original  # type: ignore[assignment]
 

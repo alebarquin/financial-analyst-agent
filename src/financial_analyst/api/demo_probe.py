@@ -37,12 +37,12 @@ def evaluate_demo_snapshot(payload: dict[str, Any]) -> dict[str, Any]:
     ticker = str(payload.get("ticker") or "DEMO")
     revenue = payload.get("revenue", 0)
     operating_income = payload.get("operating_income", 0)
-    operating_margin = operating_income / revenue
+    operating_margin = None if revenue == 0 else round(operating_income / revenue, 4)
     return {
         "ticker": ticker,
         "revenue": revenue,
         "operating_income": operating_income,
-        "operating_margin": round(operating_margin, 4),
+        "operating_margin": operating_margin,
     }
 
 
