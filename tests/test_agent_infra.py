@@ -315,3 +315,153 @@ def test_workload_boundary_allows_the_unscoped_triage_reads_and_stays_small():
         assert by_sid[f"Project{service.title()}"]["Action"] == f"{service}:*"
     size = len(json.dumps(policy, separators=(",", ":")))
     assert size < BOUNDARY_LIMIT - 250, size  # headroom for the rendered JSON
+
+
+# --- remediation agent OIDC role ------------------------------------------------
+def _remediate_policy() -> str:
+    return _policy_doc((OIDC / "policies.tf").read_text(), "ci_remediate")
+
+
+def test_remediation_role_trusts_main_and_dev_environment_only():
+    main = (OIDC / "main.tf").read_text()
+    trust = main[main.index('data "aws_iam_policy_document" "trust_remediate"') :]
+    trust = trust[: trust.index("\n}\n")]
+    assert '"sts:AssumeRoleWithWebIdentity"' in trust
+    assert "values   = var.deploy_subjects" in trust  # never plan_subjects (pull requests)
+    assert "plan_subjects" not in trust and "pull_request" not in trust
+    assert 'values   = ["sts.amazonaws.com"]' in trust
+    role = main[main.index('resource "aws_iam_role" "remediate"') :]
+    role = role[: role.index("\n}\n")]
+    assert "name                 = local.remediate_role_name" in role
+    assert "assume_role_policy   = data.aws_iam_policy_document.trust_remediate.json" in role
+    locals_tf = (OIDC / "locals.tf").read_text()
+    assert 'remediate_role_name = "${local.p}-github-remediate"' in locals_tf
+    attach = main[main.index('resource "aws_iam_role_policy_attachment" "remediate"') :]
+    attach = attach[: attach.index("\n}\n")]
+    assert "policy_arn = aws_iam_policy.ci_remediate.arn" in attach
+    # Exactly one policy is attached to the remediation role.
+    assert main.count("role       = aws_iam_role.remediate.name") == 1
+    policy = main[main.index('resource "aws_iam_policy" "ci_remediate"') :]
+    assert 'name        = "${local.ci_policy_prefix}remediate"' in policy
+    # The dev stack wires the same deploy subjects (main + environment:dev).
+    dev_main = (DEV / "main.tf").read_text()
+    assert '["${p}:ref:refs/heads/main", "${p}:environment:dev"]' in dev_main
+
+
+def test_remediation_policy_is_least_privilege():
+    doc = _remediate_policy()
+    actions = {
+        a
+        for block in re.findall(r"actions\s+=\s+\[(.*?)\]", doc, re.DOTALL)
+        for a in re.findall(r'"([^"]+)"', block)
+    }
+    assert actions == {
+        "dynamodb:GetItem",
+        "dynamodb:Query",
+        "dynamodb:PutItem",
+        "dynamodb:UpdateItem",
+        "bedrock:InvokeModel",
+        "bedrock:InvokeModelWithResponseStream",
+        "ses:SendEmail",
+    }
+    for forbidden in ("s3:", "lambda:", "iam:", "secretsmanager:", "cloudwatch:", "logs:"):
+        assert forbidden not in doc, forbidden
+    assert "state_bucket" not in doc and "DeleteItem" not in doc
+    read = _statement(doc, "RemediationTableRead")
+    assert "resources = local.project_arns.dynamodb" in read and "condition" not in read
+    write = _statement(doc, "RemediationTableWrite")
+    assert 'actions   = ["dynamodb:PutItem", "dynamodb:UpdateItem"]' in write
+    assert 'test     = "ForAllValues:StringLike"' in write
+    assert 'variable = "dynamodb:LeadingKeys"' in write
+    assert "values   = local.remediation_leading_keys" in write
+    locals_tf = (OIDC / "locals.tf").read_text()
+    keys = re.search(r"remediation_leading_keys = \[(.*?)\]", locals_tf).group(1)
+    assert re.findall(r'"([^"]+)"', keys) == [
+        "REMEDIATIONS",
+        "REMEDIATION_INCIDENT#*",
+        "INCIDENTS",
+        "SPEND#AI#*",
+        "GUARDRAIL#REMEDIATION#*",
+    ]
+    bedrock = _statement(doc, "BedrockRemediationModels")
+    assert "resources = local.remediation_bedrock_arns" in bedrock
+    ses = _statement(doc, "NotifyAdmin")
+    assert '"arn:aws:ses:${local.r}:${local.a}:identity/*"' in ses
+
+
+def test_remediation_bedrock_arns_are_exact():
+    locals_tf = (OIDC / "locals.tf").read_text()
+    block = locals_tf[locals_tf.index("remediation_bedrock_arns = concat(") :]
+    block = block[: block.index("\n  )\n")]
+    assert '"arn:aws:bedrock:${local.r}:${local.a}:inference-profile/${m}"' in block
+    assert '"arn:aws:bedrock:*::foundation-model/${trimprefix(m, "us.")}"' in block
+    models = re.findall(
+        r'"([^"]+)"', re.search(r"remediation_models = \[(.*?)\]", locals_tf, re.S).group(1)
+    )
+    rendered = [f"arn:aws:bedrock:us-east-1:123456789012:inference-profile/{m}" for m in models] + [
+        f"arn:aws:bedrock:*::foundation-model/{m.removeprefix('us.')}" for m in models
+    ]
+    assert rendered == [
+        "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "arn:aws:bedrock:us-east-1:123456789012:inference-profile/us.anthropic.claude-sonnet-4-6",
+        "arn:aws:bedrock:*::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0",
+        "arn:aws:bedrock:*::foundation-model/anthropic.claude-sonnet-4-6",
+    ]
+
+
+def test_ci_cannot_modify_the_remediation_role_or_policy():
+    guard = _statement((OIDC / "policies.tf").read_text(), "DenyChangingCiRolesPoliciesAndBoundary")
+    assert 'effect      = "Deny"' in guard
+    assert "local.remediate_role_arn," in guard and "local.remediate_pol_arn," in guard
+    locals_tf = (OIDC / "locals.tf").read_text()
+    assert (
+        'remediate_role_arn = "arn:aws:iam::${local.a}:role/${local.remediate_role_name}"'
+        in locals_tf
+    )
+    assert (
+        'remediate_pol_arn  = "arn:aws:iam::${local.a}:policy/${local.ci_policy_prefix}remediate"'
+        in locals_tf
+    )
+
+
+def test_remediation_role_arn_is_exported():
+    outputs = (OIDC / "outputs.tf").read_text()
+    assert 'output "remediate_role_arn"' in outputs
+    assert "value       = aws_iam_role.remediate.arn" in outputs
+    dev = (DEV / "outputs.tf").read_text()
+    assert "value       = module.github_oidc_roles.remediate_role_arn" in dev
+
+
+def test_remediation_workflow_is_oidc_only_and_serialized():
+    workflow = (ROOT / ".github" / "workflows" / "remediate.yml").read_text()
+    for snippet in (
+        '- cron: "*/15 * * * *"',
+        "workflow_dispatch:",
+        "incident_id:",
+        "group: remediation-agent",
+        "cancel-in-progress: false",
+        "id-token: write",
+        "contents: write",
+        "pull-requests: write",
+        "actions: write",
+        "ref: main",
+        "persist-credentials: false",
+        "role-to-assume: arn:aws:iam::${{ secrets.AWS_ACCOUNT_ID }}:role/"
+        "financial-analyst-agent-github-remediate",
+        'python-version: "3.13"',
+        "-r requirements-dev.txt -r requirements-remediation.txt",
+        "python scripts/run_remediation.py",
+        "REPORT_EMAIL: ${{ secrets.ALERT_EMAIL }}",
+        "TABLE_NAME: financial-analyst-agent-data",
+        "GH_TOKEN: ${{ github.token }}",
+    ):
+        assert snippet in workflow, snippet
+    # No long-lived credentials and no untrusted triggers.
+    for forbidden in ("aws-access-key-id", "AWS_SECRET_ACCESS_KEY", "pull_request", "secrets.PAT"):
+        assert forbidden not in workflow, forbidden
+    # Untrusted input never lands inline in a shell script.
+    assert "${{ inputs.incident_id }}" not in workflow.split("run: |", 1)[1]
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    on_block = ci[ci.index("\non:\n") : ci.index("\npermissions:")]
+    assert "workflow_dispatch:" in on_block
+    assert "pull_request_target:" not in on_block

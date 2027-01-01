@@ -14,11 +14,18 @@ Topology (``graph_spec.TRIAGE_*``, verified against the compiled graph by the te
   output -> tool-call args -> raw text -> plain-JSON template -> one repair
   retry), then deterministic post-processing: redaction, public-safe summary,
   console links without account ids, the deploy correlation computed from
-  CodeDeploy, and ``looks_like_code_bug = false`` while a demo fault is active.
+  CodeDeploy, and ``looks_like_code_bug = false`` while a SYNTHETIC demo fault
+  (``api_error`` / ``api_latency`` / ``ingest_error``) is active. The
+  ``code_bug_demo`` switch is different: it routes a demo payload into real
+  application code with a genuine bug, so a Python exception in our code
+  (e.g. ``ZeroDivisionError`` in ``demo_probe.py``) IS a code bug.
   If every parse path fails, a deterministic fallback report is stored
   (``report_source = fallback``) instead of failing the incident.
 * ``persist_incident`` (persistence): incident + dedupe lock (``triage_store``)
-  and the run log (``AGENT_RUNS``, ``kind = triage``) with this trace.
+  and the run log (``AGENT_RUNS``, ``kind = triage``) with this trace. When the
+  report says ``looks_like_code_bug``, a ``PENDING`` remediation is enqueued
+  (``remediation/store.py``, one per incident) for the GitHub Actions
+  remediation agent, and its compact summary is stored on the incident.
 
 Token usage and cost are tracked by the shared ``RunTracker``; the handler
 charges them to the monthly AI spend ledger.
@@ -67,6 +74,7 @@ from financial_analyst.agent.triage_store import (
     new_incident_id,
 )
 from financial_analyst.redact import redact
+from financial_analyst.remediation import store as remediation_store
 
 NODES = graph_spec.TRIAGE_NODE_IDS
 
@@ -142,6 +150,15 @@ TRACE_LIKE_RE = re.compile(
     re.IGNORECASE,
 )
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+# A real Python exception raised by our own code (not an injected RuntimeError).
+CODE_EXCEPTION_RE = re.compile(
+    r"\b(ZeroDivisionError|TypeError|KeyError|AttributeError|IndexError|NameError|"
+    r"UnboundLocalError|ValueError|decimal\.InvalidOperation)\b"
+)
+CODE_BUG_DEMO_RATIONALE = (
+    "The code_bug_demo switch only routes a demo payload into real application code; the "
+    "logs show a genuine Python exception raised by our code, so this is a code defect."
+)
 CONSOLE_PREFIX_RE = re.compile(r"^https://[a-z0-9-]+\.console\.aws\.amazon\.com/[^\s\"'<>]*$")
 
 
@@ -446,6 +463,35 @@ def validate_report(value: Any) -> IncidentReport:
         raise StructuredOutputError(f"report does not match the schema ({fields})") from exc
 
 
+def code_exception_in(tool_results: list[dict[str, Any]] | None) -> bool:
+    """True when the tool outputs show a real Python exception of our code."""
+    for result in tool_results or []:
+        output = str(result.get("output") or "")
+        if "Injected fault" in output:
+            continue
+        if CODE_EXCEPTION_RE.search(output):
+            return True
+    return False
+
+
+def _code_bug_verdict(
+    model_bug: bool,
+    model_rationale: str,
+    fault: dict[str, Any],
+    tool_results: list[dict[str, Any]] | None,
+) -> tuple[bool, str]:
+    """Deterministic ``looks_like_code_bug`` override by fault mode."""
+    mode = fault.get("mode") if fault.get("active") else None
+    if mode in faults.SYNTHETIC_MODES:
+        return False, (
+            f"An admin fault-injection switch ({mode}) was active: the failure "
+            "was injected deliberately, not caused by a code defect."
+        )
+    if mode == faults.CODE_BUG_DEMO and code_exception_in(tool_results):
+        return True, model_rationale if model_bug and model_rationale else CODE_BUG_DEMO_RATIONALE
+    return model_bug, model_rationale
+
+
 def _safe_url(url: str) -> bool:
     return bool(CONSOLE_PREFIX_RE.match(url)) and redact(url) == url and "arn:" not in url
 
@@ -457,6 +503,7 @@ def finalize_report(
     component: str,
     fault: dict[str, Any],
     deploy_correlation: str,
+    tool_results: list[dict[str, Any]] | None = None,
 ) -> IncidentReport:
     """Deterministic post-processing: redaction, grounded fields, safe links."""
     evidence = []
@@ -471,13 +518,9 @@ def finalize_report(
                 aws_console_url=given if given and _safe_url(given) else url,
             )
         )
-    bug, rationale = report.looks_like_code_bug, report.code_bug_rationale
-    if fault.get("active"):
-        bug = False
-        rationale = (
-            f"An admin fault-injection switch ({fault.get('mode')}) was active: the failure "
-            "was injected deliberately, not caused by a code defect."
-        )
+    bug, rationale = _code_bug_verdict(
+        report.looks_like_code_bug, report.code_bug_rationale, fault, tool_results
+    )
     return IncidentReport(
         summary=public_summary(report.summary) or "Automated triage completed.",
         severity=report.severity,
@@ -527,7 +570,10 @@ def fallback_report(
                 aws_console_url=url,
             )
         )
-    injected = bool(fault.get("active"))
+    injected = bool(fault.get("active")) and fault.get("mode") in faults.SYNTHETIC_MODES
+    bug, rationale = _code_bug_verdict(
+        False, "Not assessed (the model output could not be validated).", fault, tool_results
+    )
     return IncidentReport(
         summary=(
             f"The {label} alarm fired for the {component} component; automated triage "
@@ -545,8 +591,8 @@ def fallback_report(
             "Review the linked logs and metrics of the affected component.",
             "Check the recent deploys and roll back if the alarm started after one.",
         ],
-        looks_like_code_bug=False,
-        code_bug_rationale="Not assessed (the model output could not be validated).",
+        looks_like_code_bug=bug,
+        code_bug_rationale=rationale,
         deploy_correlation=deploy_correlation,
     )
 
@@ -874,7 +920,12 @@ def build_triage_graph(
             )
         else:
             report = finalize_report(
-                accepted, ctx, component=component, fault=fault, deploy_correlation=deploy_text
+                accepted,
+                ctx,
+                component=component,
+                fault=fault,
+                deploy_correlation=deploy_text,
+                tool_results=state.get("tool_results") or [],
             )
         tracker.note(
             f"{path or 'fallback report'}; severity {report.severity}; "
@@ -917,6 +968,17 @@ def build_triage_graph(
         }
         item = TriageStore(deps.table).save_incident(incident, current)
         incident["incident_sk"] = item["SK"]
+        if report.looks_like_code_bug:
+            incident["remediation"] = _enqueue_remediation(incident, current)
+            queued = incident["remediation"]
+            tracker.note(
+                "incident + dedupe lock + run log; "
+                + (
+                    f"remediation {queued['remediation_id']} queued (PENDING)"
+                    if queued
+                    else "remediation not queued"
+                )
+            )
         deps.agent.repo.put_run(
             state["started_at"],
             state["run_id"],
@@ -948,6 +1010,34 @@ def build_triage_graph(
             model_id=tracker.model_id,
         )
         return {"incident": incident}
+
+    def _enqueue_remediation(incident: dict[str, Any], current: datetime) -> dict[str, Any] | None:
+        """Queue a PENDING code-fix run (never fails the incident)."""
+        try:
+            queued = remediation_store.enqueue_remediation(
+                deps.table,
+                incident,
+                trigger="auto",
+                requested_by="triage-agent",
+                model_id=config.remediation_model_id,
+                now=current,
+            )
+        except remediation_store.RemediationExistsError:
+            return None
+        except Exception as exc:  # the incident is stored either way
+            log_event(
+                "remediation enqueue failed",
+                level="WARNING",
+                incident_id=incident["incident_id"],
+                error=type(exc).__name__,
+            )
+            return None
+        log_event(
+            "remediation queued",
+            incident_id=incident["incident_id"],
+            remediation_id=queued["remediation_id"],
+        )
+        return {"remediation_id": queued["remediation_id"], "status": queued["status"]}
 
     impl: dict[str, Callable[[TriageState], dict[str, Any]]] = {
         LOAD_ALARM_CONTEXT: load_alarm_context,

@@ -82,6 +82,9 @@ def test_every_admin_route_is_deployed_with_the_jwt_authorizer():
         "PUT /admin/faults",
         "POST /admin/faults/dlq-poison",
         "POST /admin/faults/dlq-clear",
+        "POST /admin/incidents/{incident_id}/remediate",
+        "GET /admin/remediations",
+        "GET /admin/remediations/{remediation_id}",
     }
     assert admin_routes - triage_routes == {
         "GET /admin/ai/config",
@@ -96,8 +99,9 @@ def test_every_admin_route_is_deployed_with_the_jwt_authorizer():
     assert triage_routes <= admin_routes
     for route in admin_routes:
         assert deployed.get(route) == "true", route
-    # The public incident list needs no JWT.
+    # The public incident list and the demo probe need no JWT.
     assert deployed.get("GET /incidents") == "false"
+    assert deployed.get("GET /demo/probe") == "false"
     # Every handler route is deployed, and nothing else.
     assert set(deployed) == {_route_key(m, p) for m, p, _ in handler.ROUTES}
     assert '"PUT"' in main  # CORS preflight allows the config save
@@ -131,7 +135,7 @@ def test_agent_writes_dry_run_items_but_never_the_config():
     iam = _read(AGENT / "iam.tf")
     assert (
         'values   = ["COMPANY#*", "AGENT_RUNS", "GUARDRAIL#*", "SPEND#AI#*", "DRY_RUN", '
-        '"INCIDENTS", "INCIDENT_OPEN#*"]'
+        '"INCIDENTS", "INCIDENT_OPEN#*", "REMEDIATIONS", "REMEDIATION_INCIDENT#*"]'
     ) in iam
     assert 'CONFIG#AI"' not in iam and 'CONFIG#FAULT"' not in iam
 
@@ -163,3 +167,41 @@ def test_ingest_reads_the_fault_switch_read_only():
     block = block[: block.index("\n  }")]
     assert 'actions   = ["dynamodb:GetItem"]' in block
     assert 'values   = ["CONFIG#FAULT"]' in block
+
+
+# ---------------------------------------------------------------------------
+# Remediation agent
+# ---------------------------------------------------------------------------
+OIDC = ROOT / "infra" / "modules" / "github-oidc-roles"
+
+
+def test_remediation_models_are_a_separate_two_model_allowlist():
+    assert catalog.DEFAULT_REMEDIATION_MODEL_ID == "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+    assert catalog.REMEDIATION_MODEL_IDS == (
+        "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "us.anthropic.claude-sonnet-4-6",
+    )
+    for model in catalog.REMEDIATION_MODEL_IDS:
+        # No Opus and no Claude 5.x (e.g. claude-haiku-5-5 / claude-sonnet-5-5).
+        assert "opus" not in model and not re.search(r"claude-[a-z]+-5-", model), model
+    # The analyst / triage allowlist is untouched (six models, Sonnet 4.6 not in it).
+    assert len(catalog.MODEL_IDS) == 6
+    assert "us.anthropic.claude-sonnet-4-6" not in catalog.MODEL_IDS
+    # Terraform: the remediation role allows exactly these two profiles + models.
+    locals_tf = _read(OIDC / "locals.tf")
+    block = re.search(r"remediation_models = \[(.*?)\]", locals_tf, re.DOTALL)
+    assert block and re.findall(r'"([^"]+)"', block.group(1)) == list(catalog.REMEDIATION_MODEL_IDS)
+    assert "inference-profile/${m}" in locals_tf
+    assert 'foundation-model/${trimprefix(m, "us.")}' in locals_tf
+    assert "foundation-model/*" not in locals_tf and "inference-profile/*" not in locals_tf
+
+
+def test_api_can_only_queue_remediations():
+    iam = _read(API / "iam.tf")
+    block = iam[iam.index('sid       = "AdminConfigWrites"') :]
+    block = block[: block.index("\n  }")]
+    assert 'actions   = ["dynamodb:PutItem"]' in block
+    assert '"REMEDIATIONS", "REMEDIATION_INCIDENT#*"' in block
+    assert 'test     = "ForAllValues:StringLike"' in block
+    # The API never sends e-mail or invokes the remediation models.
+    assert "ses:" not in iam and "claude-sonnet-4-6" not in iam

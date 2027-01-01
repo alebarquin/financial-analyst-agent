@@ -76,7 +76,10 @@ data "aws_iam_policy_document" "agent" {
   # counter is GUARDRAIL#TRIAGE#<day>). The runtime config (CONFIG#AI) and the
   # fault switch (CONFIG#FAULT) are read-only here: only the API Lambda writes
   # them. DeleteItem removes stale GUIDANCE#<quarter>#<nn> items when a
-  # re-analysis yields fewer guidance items, and the lock on resolve.
+  # re-analysis yields fewer guidance items, and the lock on resolve. A triage
+  # report with looks_like_code_bug = true queues a PENDING remediation
+  # (REMEDIATIONS + the REMEDIATION_INCIDENT#<id> one-per-incident lock) for
+  # the GitHub Actions remediation agent.
   statement {
     sid       = "WriteAgentItems"
     effect    = "Allow"
@@ -86,7 +89,7 @@ data "aws_iam_policy_document" "agent" {
     condition {
       test     = "ForAllValues:StringLike"
       variable = "dynamodb:LeadingKeys"
-      values   = ["COMPANY#*", "AGENT_RUNS", "GUARDRAIL#*", "SPEND#AI#*", "DRY_RUN", "INCIDENTS", "INCIDENT_OPEN#*"]
+      values   = ["COMPANY#*", "AGENT_RUNS", "GUARDRAIL#*", "SPEND#AI#*", "DRY_RUN", "INCIDENTS", "INCIDENT_OPEN#*", "REMEDIATIONS", "REMEDIATION_INCIDENT#*"]
     }
   }
 

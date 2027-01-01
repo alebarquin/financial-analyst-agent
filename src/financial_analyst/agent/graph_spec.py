@@ -510,7 +510,8 @@ Investigate with the READ-ONLY tools (at most {TRIAGE_MAX_TOOL_ROUNDS} rounds; c
 tools per round when useful). Start with the affected component: query its logs and metrics,
 then check recent deploys and, when relevant, the dead-letter queues, the Step Functions
 executions and X-Ray traces. get_spend_guard_state tells you whether an admin fault-injection
-switch is active (a deliberate demo fault explains the alarm). Then write a short draft:
+switch is active (a deliberate demo fault explains the alarm, except code_bug_demo, which
+exercises real code: look for the Python exception in the logs). Then write a short draft:
 what happened, the probable root cause, the evidence (quote short log lines or numbers
 exactly as returned), the deploy correlation and the next steps. Never invent data."""
 
@@ -521,8 +522,11 @@ no ARNs). severity: critical (user-facing outage or data loss), high (user-facin
 a failing pipeline), medium (degraded latency, backlog or a single failed job), low
 (informational, self-healed or a deliberate demo fault). evidence: at most 6 items with a
 short verbatim quote. looks_like_code_bug: true only when the evidence points to an
-application defect (exception in our code after a deploy), false for injected faults,
-throttling, quotas or upstream outages."""
+application defect (an exception raised by our code, e.g. after a deploy), false for injected
+faults (fault modes api_error, api_latency, ingest_error), throttling, quotas or upstream
+outages. The code_bug_demo mode is NOT an injected failure: it sends a demo payload through
+real application code, so a Python exception in our code (e.g. ZeroDivisionError) is a code
+bug."""
 
 TRIAGE_DEFAULT_PROMPTS: dict[str, str] = {
     TRIAGE_INVESTIGATE: TRIAGE_INVESTIGATE_PROMPT,

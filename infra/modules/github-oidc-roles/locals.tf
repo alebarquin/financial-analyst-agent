@@ -3,22 +3,44 @@ locals {
   a = var.account_id
   r = var.region
 
-  deploy_role_name = "${local.p}-github-deploy"
-  plan_role_name   = "${local.p}-github-plan"
-  boundary_name    = "${local.p}-workload-boundary"
+  deploy_role_name    = "${local.p}-github-deploy"
+  plan_role_name      = "${local.p}-github-plan"
+  remediate_role_name = "${local.p}-github-remediate"
+  boundary_name       = "${local.p}-workload-boundary"
 
   # Customer-managed policies attached to the CI roles all share this prefix,
   # so a single guardrail pattern protects them from modification.
   ci_policy_prefix = "${local.p}-ci-"
 
-  deploy_role_arn  = "arn:aws:iam::${local.a}:role/${local.deploy_role_name}"
-  plan_role_arn    = "arn:aws:iam::${local.a}:role/${local.plan_role_name}"
-  boundary_arn     = "arn:aws:iam::${local.a}:policy/${local.boundary_name}"
-  ci_policies_arn  = "arn:aws:iam::${local.a}:policy/${local.ci_policy_prefix}*"
-  project_role_arn = "arn:aws:iam::${local.a}:role/${local.p}-*"
-  project_pol_arn  = "arn:aws:iam::${local.a}:policy/${local.p}-*"
+  deploy_role_arn    = "arn:aws:iam::${local.a}:role/${local.deploy_role_name}"
+  plan_role_arn      = "arn:aws:iam::${local.a}:role/${local.plan_role_name}"
+  remediate_role_arn = "arn:aws:iam::${local.a}:role/${local.remediate_role_name}"
+  remediate_pol_arn  = "arn:aws:iam::${local.a}:policy/${local.ci_policy_prefix}remediate"
+  boundary_arn       = "arn:aws:iam::${local.a}:policy/${local.boundary_name}"
+  ci_policies_arn    = "arn:aws:iam::${local.a}:policy/${local.ci_policy_prefix}*"
+  project_role_arn   = "arn:aws:iam::${local.a}:role/${local.p}-*"
+  project_pol_arn    = "arn:aws:iam::${local.a}:policy/${local.p}-*"
 
   state_bucket_arn = "arn:aws:s3:::${var.state_bucket_name}"
+
+  # Remediation agent (Claude Agent SDK in GitHub Actions): ONLY these two
+  # Claude models (src/financial_analyst/agent/catalog.py REMEDIATION_MODEL_IDS,
+  # kept in sync by tests/test_admin_infra.py). No Claude 5.x, no Opus. The
+  # "us." inference profile lives in this region; it routes to the foundation
+  # model in several US regions, so only the foundation-model region is "*".
+  remediation_models = [
+    "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+    "us.anthropic.claude-sonnet-4-6",
+  ]
+  remediation_bedrock_arns = concat(
+    [for m in local.remediation_models : "arn:aws:bedrock:${local.r}:${local.a}:inference-profile/${m}"],
+    [for m in local.remediation_models : "arn:aws:bedrock:*::foundation-model/${trimprefix(m, "us.")}"],
+  )
+
+  # DynamoDB partitions the remediation runner writes: runs, the per-incident
+  # lock, the incident's compact remediation map, the AI spend ledger and the
+  # monthly remediation cap counter.
+  remediation_leading_keys = ["REMEDIATIONS", "REMEDIATION_INCIDENT#*", "INCIDENTS", "SPEND#AI#*", "GUARDRAIL#REMEDIATION#*"]
 
   # Project-prefixed resource ARNs, grouped per service. Shared by the deploy
   # role (to create/manage) and by the workload permissions boundary (to cap

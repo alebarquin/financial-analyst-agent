@@ -423,7 +423,9 @@ data "aws_iam_policy_document" "ci_guardrails" {
     resources = [
       local.deploy_role_arn,
       local.plan_role_arn,
+      local.remediate_role_arn,
       local.ci_policies_arn,
+      local.remediate_pol_arn,
       local.boundary_arn,
     ]
   }
@@ -466,6 +468,52 @@ data "aws_iam_policy_document" "ci_guardrails" {
     effect    = "Deny"
     actions   = ["s3:PutObject", "s3:DeleteObject"]
     resources = ["${local.state_bucket_arn}/${var.protected_state_key_prefix}*"]
+  }
+}
+
+###############################################################################
+# Remediation agent role (GitHub Actions, Claude Agent SDK). Least privilege:
+# its own DynamoDB partitions, two Claude models, SES. Nothing else: no S3, no
+# Lambda, no IAM, no Secrets Manager, no CloudWatch, no Terraform state.
+###############################################################################
+data "aws_iam_policy_document" "ci_remediate" {
+  # Runs, locks, incidents, the runtime config (CONFIG#AI) and the AI spend
+  # seed (Query of AGENT_RUNS). Reads only, on the project table.
+  statement {
+    sid       = "RemediationTableRead"
+    effect    = "Allow"
+    actions   = ["dynamodb:GetItem", "dynamodb:Query"]
+    resources = local.project_arns.dynamodb
+  }
+
+  # Writes only to the partitions the runner owns. The AI spend charge is a
+  # TransactWriteItems of a Put + an Update, authorized per item.
+  statement {
+    sid       = "RemediationTableWrite"
+    effect    = "Allow"
+    actions   = ["dynamodb:PutItem", "dynamodb:UpdateItem"]
+    resources = local.project_arns.dynamodb
+
+    condition {
+      test     = "ForAllValues:StringLike"
+      variable = "dynamodb:LeadingKeys"
+      values   = local.remediation_leading_keys
+    }
+  }
+
+  statement {
+    sid       = "BedrockRemediationModels"
+    effect    = "Allow"
+    actions   = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+    resources = local.remediation_bedrock_arns
+  }
+
+  # "PR opened" notification to the verified report address.
+  statement {
+    sid       = "NotifyAdmin"
+    effect    = "Allow"
+    actions   = ["ses:SendEmail"]
+    resources = ["arn:aws:ses:${local.r}:${local.a}:identity/*"]
   }
 }
 

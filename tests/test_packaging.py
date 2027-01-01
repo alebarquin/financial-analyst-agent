@@ -5,6 +5,9 @@
   the shared standard-library modules (allowlist, graph spec, runtime config).
 * Agent (container image): may also use the libraries of requirements-agent.txt,
   and nothing outside ``agent/`` may import it except those shared modules.
+* Remediation runner (GitHub Actions only): ``remediation/runner.py`` may import
+  ``claude_agent_sdk`` (requirements-remediation.txt), but only lazily inside
+  functions, so importing the package never needs it.
 """
 
 import ast
@@ -37,6 +40,8 @@ SHARED_IMPORTS = {f"financial_analyst.agent.{m}" for m in SHARED_AGENT_MODULES[1
     "financial_analyst.agent"
 }
 SHARED_PATHS = [AGENT / f"{m}.py" for m in SHARED_AGENT_MODULES]
+REMEDIATION_RUNNER = PACKAGE / "remediation" / "runner.py"
+RUNNER_ONLY_THIRD_PARTY = {"claude_agent_sdk"}
 ZIP_MODULES = sorted([p for p in PACKAGE.rglob("*.py") if AGENT not in p.parents] + SHARED_PATHS)
 AGENT_MODULES = sorted(AGENT.rglob("*.py"))
 
@@ -63,10 +68,11 @@ def _full_imports(path: Path) -> set[str]:
 
 @pytest.mark.parametrize("path", ZIP_MODULES, ids=lambda p: p.name)
 def test_lambda_code_uses_only_stdlib_and_boto3(path):
+    allowed = ALLOWED_THIRD_PARTY | (
+        RUNNER_ONLY_THIRD_PARTY if path == REMEDIATION_RUNNER else set()
+    )
     unexpected = {
-        n
-        for n in _imports(path)
-        if n not in sys.stdlib_module_names and n not in ALLOWED_THIRD_PARTY
+        n for n in _imports(path) if n not in sys.stdlib_module_names and n not in allowed
     }
     assert not unexpected, f"{path.name} imports {unexpected}"
     agent_imports = {n for n in _full_imports(path) if n.startswith("financial_analyst.agent")}
@@ -194,3 +200,51 @@ def test_latest_by_period_prefers_latest_filing():
     assert [r["period_end"] for r in latest] == ["2024-09-28", "2023-09-30"]
     assert latest[1]["revenue"] == Decimal(2)  # restated value from the newer filing
     assert latest[0]["revenue"] is None
+
+
+def _module_level_imports(path: Path) -> set[str]:
+    names = set()
+    for node in ast.parse(path.read_text()).body:
+        if isinstance(node, ast.Import):
+            names.update(a.name.split(".")[0] for a in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+            names.add(node.module.split(".")[0])
+    return names
+
+
+def test_claude_agent_sdk_is_lazy_and_never_packaged():
+    # Imported inside functions only, and only by the runner.
+    assert "claude_agent_sdk" in _imports(REMEDIATION_RUNNER)
+    assert "claude_agent_sdk" not in _module_level_imports(REMEDIATION_RUNNER)
+    for path in ZIP_MODULES + AGENT_MODULES:
+        if path != REMEDIATION_RUNNER:
+            assert "claude_agent_sdk" not in _imports(path), path.name
+    # Only the remediation workflow installs it (never the Lambda image or zip).
+    remediation = (ROOT / "requirements-remediation.txt").read_text()
+    assert "claude-agent-sdk>=0.2.0,<1.0.0" in remediation
+    assert "boto3>=1.40.0" in remediation
+    for name in ("requirements-agent.txt", "requirements-dev.txt", "Dockerfile.agent"):
+        text = (ROOT / name).read_text()
+        assert "claude-agent-sdk" not in text and "requirements-remediation" not in text, name
+
+
+def test_remediation_package_imports_without_the_sdk():
+    code = (
+        "import sys\n"
+        "class Block:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name.split('.')[0] == 'claude_agent_sdk':\n"
+        "            raise ImportError(name)\n"
+        "sys.meta_path.insert(0, Block())\n"
+        "from financial_analyst.remediation import runner, store\n"
+        "assert runner.AGENT_TIMEOUT_SECONDS == 480 and store.PENDING == 'PENDING'\n"
+    )
+    result = subprocess.run(  # noqa: S603 - fixed interpreter and code
+        [sys.executable, "-c", code],
+        cwd=ROOT,
+        env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr

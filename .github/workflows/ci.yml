@@ -8,6 +8,11 @@ on:
   pull_request:
   push:
     branches: [main]
+  # The remediation agent (remediate.yml) dispatches CI on its remediation/*
+  # branches: pushes and PRs made with the workflow token trigger no workflow,
+  # and a PAT is never stored. No secrets-bearing job runs for a dispatch
+  # (terraform-plan only runs for push / same-repository PRs).
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -65,12 +70,16 @@ jobs:
         run: |
           set -euo pipefail
           all=false
-          if [ "${EVENT_NAME}" = "pull_request" ]; then
+          files=""
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            echo "::notice::Manual / remediation dispatch; running every job."
+            all=true
+          elif [ "${EVENT_NAME}" = "pull_request" ]; then
             range="${PR_BASE}...${PR_HEAD}"
           else
             range="${PUSH_BEFORE}..${PUSH_AFTER}"
           fi
-          if ! files="$(git diff --name-only "${range}" 2>/dev/null)"; then
+          if [ "${all}" = false ] && ! files="$(git diff --name-only "${range}" 2>/dev/null)"; then
             echo "::notice::Could not diff ${range}; running every job."
             all=true
           fi
@@ -79,7 +88,7 @@ jobs:
           }
           {
             # web/scripts + web/vercel.json: tests/test_vercel_ignore.py covers them.
-            echo "python=$(match '^(src/|tests/|scripts/|web/scripts/|web/vercel\.json$|pyproject\.toml$|requirements-(dev|agent)\.txt$|Dockerfile\.agent$|\.dockerignore$|\.github/workflows/ci\.yml$)')"
+            echo "python=$(match '^(src/|tests/|scripts/|web/scripts/|web/vercel\.json$|pyproject\.toml$|requirements-(dev|agent|remediation)\.txt$|Dockerfile\.agent$|\.dockerignore$|\.github/workflows/ci\.yml$)')"
             echo "web=$(match '^(web/|\.github/workflows/ci\.yml$)')"
             echo "infra=$(match '^(infra/|src/|\.github/workflows/ci\.yml$)')"
             echo "agent_image=$(match '^(Dockerfile\.agent$|requirements-agent\.txt$|\.dockerignore$|src/financial_analyst/|\.github/workflows/ci\.yml$)')"

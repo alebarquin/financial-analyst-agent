@@ -8,6 +8,11 @@ output "plan_role_arn" {
   value       = module.github_oidc_roles.plan_role_arn
 }
 
+output "remediate_role_arn" {
+  description = "Remediation agent role (.github/workflows/remediate.yml)."
+  value       = module.github_oidc_roles.remediate_role_arn
+}
+
 output "workload_boundary_arn" {
   description = "Permissions boundary for workload roles created in later phases."
   value       = module.github_oidc_roles.workload_boundary_arn
