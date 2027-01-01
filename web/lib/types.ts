@@ -416,7 +416,7 @@ export interface SloView {
   /** (bad / total over the window) / (1 - target); null without data in that window. */
   burn_rates: Record<BurnWindow, number | null>;
   state: SloState;
-  /** CloudWatch alarms that page on this SLO. */
+  /** CloudWatch alarms that page on this SLO (empty for ingestion freshness). */
   alarms: string[];
   unit: "requests" | "hours";
   good: number;
@@ -436,6 +436,9 @@ export interface SloStatusResponse {
     fast_windows: BurnWindow[];
     slow_burn_rate: number;
     slow_windows: BurnWindow[];
+    /** Latency burn alarm: above this rate in every minute for latency_alarm_minutes. */
+    latency_burn_rate?: number;
+    latency_alarm_minutes?: number;
   };
   /** Region-only console links (never an account id); null when the region is unknown. */
   links: { dashboard: string | null; xray_traces: string | null };

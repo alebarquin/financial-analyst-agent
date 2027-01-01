@@ -8,6 +8,7 @@ import { useAsync, useNow } from "@/lib/hooks";
 import {
   budgetBarClass,
   budgetBarWidth,
+  burnAlarmText,
   burnHot,
   formatBurn,
   formatPct,
@@ -94,8 +95,7 @@ function SloLinks({ data }: { data: SloStatusResponse }) {
         </a>
       )}
       <span className="muted" style={{ fontSize: "0.75rem" }}>
-        AWS console (sign-in required). Alarms page at {data.thresholds.fast_burn_rate}x ({data.thresholds.fast_windows.join(" + ")}) and{" "}
-        {data.thresholds.slow_burn_rate}x ({data.thresholds.slow_windows.join(" + ")}).
+        AWS console (sign-in required). {burnAlarmText(data.thresholds)}
       </span>
     </div>
   );
@@ -159,7 +159,7 @@ function SloCard({ slo: s, data, now }: { slo: SloView; data: SloStatusResponse;
         </span>
       )}
       <span className="muted" style={{ fontSize: "0.72rem" }}>
-        Alarms: {s.alarms.map((a) => friendlyAlarmName(a)).join(", ")}
+        {s.alarms.length > 0 ? `Alarms: ${s.alarms.map((a) => friendlyAlarmName(a)).join(", ")}` : "No alarm (tracked here and on the dashboard)"}
       </span>
     </div>
   );

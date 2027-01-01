@@ -98,7 +98,7 @@ def test_exactly_one_new_alarm_and_it_notifies_the_alerts_topic():
             "agent_errors",
             "transcripts_dlq_not_empty",
             "availability_burn",
-            "ingestion_freshness",
+            "latency_burn",
         ]
     )
     main = _read(INGESTION / "main.tf")

@@ -123,13 +123,31 @@ variable "slo_latency_threshold_ms" {
 }
 
 variable "slo_fast_burn_rate" {
-  description = "Fast-burn threshold drawn on the burn-rate widgets."
+  description = "Availability fast-burn threshold drawn on the availability burn widget."
   type        = number
   default     = 14.4
 }
 
 variable "slo_slow_burn_rate" {
-  description = "Slow-burn threshold drawn on the burn-rate widgets."
+  description = "Availability slow-burn threshold drawn on the availability burn widget."
   type        = number
   default     = 6
+}
+
+variable "slo_latency_burn_rate" {
+  description = "Latency burn alarm threshold (modules/slo latency_burn_rate) drawn on the latency burn widget."
+  type        = number
+  default     = 6
+}
+
+variable "slo_latency_period_seconds" {
+  description = "Latency burn alarm window (modules/slo latency_period_seconds)."
+  type        = number
+  default     = 60
+}
+
+variable "slo_latency_windows" {
+  description = "Consecutive latency windows the alarm needs (modules/slo latency_windows)."
+  type        = number
+  default     = 5
 }

@@ -98,7 +98,7 @@ ALARM_COMPONENTS = {
     # SLO alarms (infra/modules/slo): incident triggers only, never rollback alarms.
     "slo-api-availability-fast-burn": "api",
     "slo-api-availability-slow-burn": "api",
-    "slo-ingestion-freshness": "scheduler",
+    "slo-api-latency-burn": "api",
 }
 # Deterministic baseline evidence when the model calls no tool: (tool, args).
 BASELINE_TOOLS: dict[str, tuple[tuple[str, dict[str, Any]], ...]] = {

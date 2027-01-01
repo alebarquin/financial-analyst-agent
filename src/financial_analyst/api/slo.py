@@ -14,10 +14,17 @@ and the dashboard; ``tests/test_slo.py`` keeps them in sync):
   the budget tolerates one miss per 30 days, not two.
 
 Burn rate over a window = (bad / total in the window) / (1 - target): 1 spends
-the whole budget in exactly 30 days. ``state`` is ``burning`` when the alarm
-conditions hold (min(1h, 5m) > 14.4 or min(6h, 30m) > 6; freshness: stale
-now), ``exhausted`` when the 30-day budget is spent, ``no_data`` without
-traffic, else ``ok``.
+the whole budget in exactly 30 days. ``state`` is ``burning`` when a burn
+condition holds (min(1h, 5m) > 14.4 or min(6h, 30m) > 6, the textbook
+multi-window conditions; latency also when the last 5 minutes burn faster than
+6x, the latency burn alarm; freshness: stale now), ``exhausted`` when the
+30-day budget is spent, ``no_data`` without traffic, else ``ok``.
+
+The CloudWatch alarms (``infra/modules/slo``) can only use one period each, so
+they approximate the long-and-short AND as "every short window inside the long
+window burns" (12 x 5 min > 14.4x, 12 x 30 min > 6x, 5 x 1 min > 6x for
+latency). That is stricter than the textbook condition: the state here may
+show ``burning`` before an alarm fires. Freshness has no alarm.
 
 Cost: one ``GetMetricData`` call with 6 metrics ($0.01 per 1,000 metrics) per
 refresh; the result is cached 5 minutes in the ``SYSTEM`` / ``SLO_STATUS`` item
@@ -51,6 +58,12 @@ FRESHNESS_MAX_AGE_HOURS = 26
 
 FAST_BURN_RATE = 14.4  # 1h AND 5m: 2 % of the 30-day budget per hour
 SLOW_BURN_RATE = 6.0  # 6h AND 30m: 5 % of the 30-day budget per 6 hours
+# Latency burn alarm (demo-tuned, infra/modules/slo): > 6x, i.e. more than 30 %
+# of the requests slower than 3,000 ms, in 5 consecutive 1-minute windows.
+LATENCY_BURN_RATE = 6.0
+LATENCY_ALARM_PERIOD = 60
+LATENCY_ALARM_WINDOWS = 5
+LATENCY_WINDOW = "5m"  # closest 5-minute-bucket view of the 5 x 1 min alarm
 BURN_WINDOWS = {"5m": 300, "30m": 1800, "1h": 3600, "6h": 21600}
 FAST_WINDOWS = ("1h", "5m")
 SLOW_WINDOWS = ("6h", "30m")
@@ -67,8 +80,9 @@ ALARMS = {
         f"{ALARM_PREFIX}api-availability-fast-burn",
         f"{ALARM_PREFIX}api-availability-slow-burn",
     ],
-    "api-latency": [f"{config.PROJECT}-api-latency-p95"],
-    "ingestion-freshness": [f"{ALARM_PREFIX}ingestion-freshness"],
+    "api-latency": [f"{ALARM_PREFIX}api-latency-burn", f"{config.PROJECT}-api-latency-p95"],
+    # No alarm: computed here and on the dashboard only (README "SLOs").
+    "ingestion-freshness": [],
 }
 DEFAULT_DASHBOARD = f"{config.PROJECT}-observability"
 
@@ -136,14 +150,20 @@ def _above(rates: dict[str, float | None], windows: Iterable[str], threshold: fl
 
 
 def slo_state(
-    remaining_pct: float | None, rates: dict[str, float | None], *, stale: bool = False
+    remaining_pct: float | None,
+    rates: dict[str, float | None],
+    *,
+    stale: bool = False,
+    extra_burn: tuple[Iterable[str], float] | None = None,
 ) -> str:
+    """``extra_burn`` = (windows, threshold): an SLO-specific burn condition."""
     if remaining_pct is None:
         return "no_data"
     if (
         stale
         or _above(rates, FAST_WINDOWS, FAST_BURN_RATE)
         or _above(rates, SLOW_WINDOWS, SLOW_BURN_RATE)
+        or (extra_burn is not None and _above(rates, *extra_burn))
     ):
         return "burning"
     if remaining_pct <= 0:
@@ -164,6 +184,8 @@ def request_slo(
     bad: dict[int, float],
     total: dict[int, float],
     end_epoch: int,
+    *,
+    extra_burn: tuple[Iterable[str], float] | None = None,
 ) -> dict[str, Any]:
     """A request-based SLO from per-bucket bad / total counts (bucket start epoch -> value)."""
     bad_30d = _window_sum(bad, end_epoch, int(WINDOW.total_seconds()))
@@ -182,7 +204,7 @@ def request_slo(
         sli=sli,
         remaining=remaining,
         rates=rates,
-        state=slo_state(remaining, rates),
+        state=slo_state(remaining, rates, extra_burn=extra_burn),
         extra={"unit": "requests", "good": round(total_30d - bad_30d), "total": round(total_30d)},
     )
 
@@ -392,6 +414,7 @@ def compute(series: dict[str, dict[int, float]], settings: SloSettings, end: dat
                 slow,
                 {t: n for t, n in totals.items() if t in fast_pct},
                 end_epoch,
+                extra_burn=((LATENCY_WINDOW,), LATENCY_BURN_RATE),
             )
         )
     if settings.scheduler_function_name:
@@ -414,6 +437,8 @@ def _base(settings: SloSettings) -> dict[str, Any]:
             "fast_windows": list(FAST_WINDOWS),
             "slow_burn_rate": SLOW_BURN_RATE,
             "slow_windows": list(SLOW_WINDOWS),
+            "latency_burn_rate": LATENCY_BURN_RATE,
+            "latency_alarm_minutes": LATENCY_ALARM_PERIOD * LATENCY_ALARM_WINDOWS // 60,
         },
         "links": links(settings.region, settings.dashboard_name),
     }
