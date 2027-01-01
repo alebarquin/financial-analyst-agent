@@ -1,6 +1,6 @@
 "use client";
 
-import { Activity, LayoutGrid, Lock, LogOut, Network, Plus, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import { Activity, LayoutGrid, Lock, LogOut, Network, Plus, ShieldAlert, ShieldCheck, SlidersHorizontal } from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { REPO_URL } from "@/lib/config";
@@ -11,6 +11,7 @@ import { useUi } from "./UiProvider";
 const NAV = [
   { href: "/", label: "Watchlist", icon: LayoutGrid },
   { href: "/status", label: "System", icon: Activity },
+  { href: "/incidents", label: "Incidents", icon: ShieldAlert },
   { href: "/about", label: "Architecture", icon: Network },
 ];
 

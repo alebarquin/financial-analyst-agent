@@ -397,7 +397,11 @@ function AgentRunCard({ run: r, now }: { run: AgentRun; now: number }) {
           ) : (
             <strong style={{ fontSize: "0.9rem" }}>—</strong>
           )}
-          {r.kind === "transcript" ? (
+          {r.kind === "triage" ? (
+            <Link href="/incidents" className="pill pill-info" title="Incident triage run">
+              Incident triage
+            </Link>
+          ) : r.kind === "transcript" ? (
             <span className="pill pill-violet" title="Earnings call review">
               Call {r.quarter ?? ""}
             </span>

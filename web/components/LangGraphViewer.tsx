@@ -177,7 +177,7 @@ export function LangGraphViewer(props: Props) {
               {runs.map((r) => (
                 <option key={r.run_id} value={`run:${r.run_id}`}>
                   {r.dry_run ? "Dry run · " : ""}
-                  {r.ticker ?? "—"} · {r.status ?? "?"} · {r.started_at?.replace("T", " ").slice(0, 16) ?? ""}
+                  {r.kind === "triage" ? "Triage" : (r.ticker ?? "—")} · {r.status ?? "?"} · {r.started_at?.replace("T", " ").slice(0, 16) ?? ""}
                 </option>
               ))}
             </select>
@@ -189,7 +189,9 @@ export function LangGraphViewer(props: Props) {
           <svg
             viewBox={`0 0 ${W} ${height}`}
             role="group"
-            aria-label={graph.kind === "transcript" ? "Earnings call LangGraph" : "Analyst LangGraph"}
+            aria-label={
+              graph.kind === "transcript" ? "Earnings call LangGraph" : graph.kind === "triage" ? "Incident triage LangGraph" : "Analyst LangGraph"
+            }
           >
             <defs>
               <marker id="lg-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
@@ -325,7 +327,11 @@ function ToolLoop({
         tools
       </text>
       <text x={x - 50} y={b.y + b.h / 2 + 10} textAnchor="end" className="lg-edge-label">
-        {calls !== null ? `${calls} call${calls === 1 ? "" : "s"}` : `≤ ${draft.max_tool_iterations} rounds`}
+        {calls !== null
+          ? `${calls} call${calls === 1 ? "" : "s"}`
+          : graph.kind === "triage"
+            ? `${loop.tools.length} read-only`
+            : `≤ ${draft.max_tool_iterations} rounds`}
       </text>
     </g>
   );
@@ -417,6 +423,8 @@ function NodeInspector({
   const enabled = nodeEnabled(draft, graph, node.id);
   const resolvedModel = nodeModel(draft, node.id);
   const isLlm = graph.llm_nodes.includes(node.id);
+  // Triage nodes use built-in prompts and the default model: shown read-only.
+  const editable = isLlm && node.editable_prompt;
   const promptChanged = (override.system_prompt ?? null) !== (overrideOf(active, node.id).system_prompt ?? null);
 
   const setPromptText = (text: string) => {
@@ -483,8 +491,8 @@ function NodeInspector({
 
       {graph.tool_loop && node.id === graph.tool_loop.node && (
         <p className="muted" style={{ fontSize: "0.8rem", margin: "0 0 0.8rem" }}>
-          <Hammer size={13} style={{ verticalAlign: "-2px" }} /> Tools: {graph.tool_loop.tools.join(", ")} · at most{" "}
-          {draft.max_tool_iterations} rounds.
+          <Hammer size={13} style={{ verticalAlign: "-2px" }} /> Tools: {graph.tool_loop.tools.join(", ")} ·{" "}
+          {graph.kind === "triage" ? graph.tool_loop.label : `at most ${draft.max_tool_iterations} rounds`}.
         </p>
       )}
 
@@ -511,7 +519,22 @@ function NodeInspector({
           </p>
         )}
 
-        {isLlm && (
+        {isLlm && !editable && (
+          <>
+            <p className="muted" style={{ fontSize: "0.8rem", margin: 0 }}>
+              Runs on the default model ({friendlyModelName(draft.default_model_id)}) within the global token caps. Its
+              prompt is built in (changes go through Git, CI and the CodeDeploy canary).
+            </p>
+            <label className="field">
+              <span className="field-label">
+                Built-in system prompt <span className="pill">read-only</span>
+              </span>
+              <textarea className="textarea" value={node.default_prompt} rows={10} readOnly spellCheck={false} />
+            </label>
+          </>
+        )}
+
+        {editable && (
           <>
             <div className="grid-2" style={{ gap: "0.6rem" }}>
               <label className="field">

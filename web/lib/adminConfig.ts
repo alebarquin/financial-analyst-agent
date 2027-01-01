@@ -46,6 +46,12 @@ export const COST_FIELDS: { name: CostFieldName; label: string; hint: string; us
     hint: "Anti-runaway cap on analyses per UTC day; nothing overrides it",
     usd: false,
   },
+  {
+    name: "max_triage_runs_per_day",
+    label: "Max triage runs per day",
+    hint: "Incident triage runs per UTC day (separate counter); nothing overrides it",
+    usd: false,
+  },
 ];
 
 /** Client-side mirror of the server validation (the server re-validates). */
@@ -83,6 +89,7 @@ export function editableOf(config: RuntimeAIConfig | EditableAIConfig): Editable
     monthly_ai_warning_usd: config.monthly_ai_warning_usd,
     monthly_ai_hard_stop_usd: config.monthly_ai_hard_stop_usd,
     daily_analysis_safety_limit: config.daily_analysis_safety_limit,
+    max_triage_runs_per_day: config.max_triage_runs_per_day,
     enabled_nodes: { ...config.enabled_nodes },
     node_overrides: Object.fromEntries(
       Object.entries(config.node_overrides).map(([node, o]) => [node, { ...EMPTY_OVERRIDE, ...o }]),
@@ -146,6 +153,7 @@ export function flatten(config: EditableAIConfig, graph: GraphStructure): Flat {
     monthly_ai_warning_usd: config.monthly_ai_warning_usd,
     monthly_ai_hard_stop_usd: config.monthly_ai_hard_stop_usd,
     daily_analysis_safety_limit: config.daily_analysis_safety_limit,
+    max_triage_runs_per_day: config.max_triage_runs_per_day,
   };
   for (const node of graph.optional_nodes) flat[`enabled_nodes.${node}`] = nodeEnabled(config, graph, node);
   for (const node of graph.llm_nodes) {

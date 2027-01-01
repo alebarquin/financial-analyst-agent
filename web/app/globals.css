@@ -2664,3 +2664,145 @@ h3 {
     display: none;
   }
 }
+
+/* ---------- Incidents (/incidents) and the triage demo (/admin) ---------- */
+.incident-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin-top: 1rem;
+}
+
+.incident-card {
+  padding: 0.9rem 1rem;
+  border-left: 3px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.incident-card.incident-open {
+  border-left-color: var(--danger);
+}
+
+.incident-card.incident-resolved {
+  border-left-color: var(--ok);
+}
+
+.incident-card.expanded {
+  border-color: var(--border-strong);
+}
+
+.incident-toggle {
+  all: unset;
+  box-sizing: border-box;
+  display: flex;
+  gap: 0.5rem;
+  align-items: flex-start;
+  width: 100%;
+  cursor: pointer;
+  border-radius: 8px;
+}
+
+.incident-toggle:focus-visible {
+  outline: 2px solid var(--cyan);
+  outline-offset: 4px;
+}
+
+.incident-chevron {
+  color: var(--muted);
+  padding-top: 0.15rem;
+  flex-shrink: 0;
+}
+
+.incident-head {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  flex: 1;
+  min-width: 0;
+}
+
+.incident-title {
+  font-size: 0.98rem;
+}
+
+.incident-summary {
+  display: block;
+  font-size: 0.88rem;
+  line-height: 1.5;
+  color: var(--text);
+}
+
+.incident-times {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 1rem;
+  font-size: 0.76rem;
+}
+
+.incident-times svg {
+  vertical-align: -2px;
+  margin-right: 0.2rem;
+}
+
+.incident-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+}
+
+.incident-detail .memo-sections {
+  margin-top: 0;
+}
+
+.evidence-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.incident-run-grid {
+  margin: 0;
+}
+
+.fault-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 0.6rem;
+}
+
+.fault-option {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  align-items: flex-start;
+  padding: 0.75rem 0.85rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.fault-active {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem 0.9rem;
+  border-radius: 12px;
+  border: 1px solid rgba(251, 113, 133, 0.4);
+  background: rgba(251, 113, 133, 0.07);
+}
+
+.fault-countdown {
+  font-family: var(--font-mono), monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 1.35rem;
+  font-weight: 600;
+  color: var(--danger);
+}

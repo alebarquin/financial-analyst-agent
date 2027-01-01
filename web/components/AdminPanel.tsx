@@ -17,6 +17,7 @@ import {
   Save,
   ScrollText,
   ShieldAlert,
+  Siren,
   SlidersHorizontal,
   TriangleAlert,
   Workflow,
@@ -52,6 +53,7 @@ import type {
   TestModelResponse,
 } from "@/lib/types";
 import { useAuth } from "./AuthProvider";
+import { TriageAdminSection } from "./TriageAdminSection";
 import { LangGraphViewer, type TraceSelection, type TraceSource } from "./LangGraphViewer";
 import { ErrorState, Skeleton } from "./ui";
 
@@ -323,8 +325,14 @@ function AdminWorkspace({ data: raw, tests, runTest, token, reload }: WorkspaceP
   const [draft, setDraft] = useState<EditableAIConfig>(active);
   const changes = useMemo(() => diffConfigs(active, draft, data.graph), [active, draft, data.graph]);
 
+  const triageGraph = raw.triage_graph ?? raw.graphs?.find((g) => g.kind === "triage");
   const [graphKind, setGraphKind] = useState<AnalysisKind>("filing");
-  const shownGraph = graphKind === "transcript" && raw.transcript_graph ? raw.transcript_graph : raw.graph;
+  const shownGraph =
+    graphKind === "transcript" && raw.transcript_graph
+      ? raw.transcript_graph
+      : graphKind === "triage" && triageGraph
+        ? triageGraph
+        : raw.graph;
   const shownRuns = useMemo(
     () => data.recent_runs.filter((r) => (r.kind ?? "filing") === graphKind),
     [data.recent_runs, graphKind],
@@ -340,14 +348,42 @@ function AdminWorkspace({ data: raw, tests, runTest, token, reload }: WorkspaceP
       if (!value.startsWith("run:")) return;
       const runId = value.slice(4);
       const known = data.recent_runs.find((r) => r.run_id === runId);
-      if (known) setGraphKind(known.kind === "transcript" ? "transcript" : "filing");
-      // Recent runs already carry their trace; refetch for the latest state.
+      if (known) setGraphKind(known.kind ?? "filing");
+      // Recent runs already carry their trace; refetch for the latest state
+      // (and to learn the kind of a deep-linked run that is not in the list).
       void token()
         .then((t) => adminApi.run(runId, t))
-        .then((res) => setRunCache((c) => ({ ...c, [runId]: res.run })))
+        .then((res) => {
+          setRunCache((c) => ({ ...c, [runId]: res.run }));
+          if (!known) setGraphKind(res.run.kind ?? "filing");
+        })
         .catch(() => undefined);
     },
     [token, data.recent_runs],
+  );
+
+  // Deep links: /admin?run=<run_id> (e.g. from /incidents) highlights that
+  // run's trace on its graph; #graph / #triage scroll once the data is loaded.
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const runId = params.get("run");
+    if (runId) selectTrace(`run:${runId}`);
+    const target = window.location.hash.slice(1) || (params.get("tab") === "triage" ? (runId ? "graph" : "triage") : "");
+    if (target) {
+      const id = window.setTimeout(() => document.getElementById(target)?.scrollIntoView({ behavior: "smooth", block: "start" }), 80);
+      return () => window.clearTimeout(id);
+    }
+    // Once per mount: later selections come from the UI.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const onTriageRunFinished = useCallback(
+    (runId: string) => {
+      reload();
+      setGraphKind("triage");
+      selectTrace(`run:${runId}`);
+    },
+    [reload, selectTrace],
   );
 
   const onTranscriptRunFinished = useCallback(
@@ -372,7 +408,7 @@ function AdminWorkspace({ data: raw, tests, runTest, token, reload }: WorkspaceP
       const run = runCache[id] ?? data.recent_runs.find((r) => r.run_id === id);
       if (!run) return null;
       return {
-        label: `${run.dry_run ? "dry run" : "run"} ${run.ticker ?? ""} · ${run.status ?? ""} · ${formatDateTime(run.started_at)}`,
+        label: `${run.dry_run ? "dry run" : run.kind === "triage" ? "triage run" : "run"} ${run.ticker ?? ""} · ${run.status ?? ""} · ${formatDateTime(run.started_at)}`,
         trace: run.trace ?? [],
         dryRun: run.dry_run,
       };
@@ -414,12 +450,22 @@ function AdminWorkspace({ data: raw, tests, runTest, token, reload }: WorkspaceP
               >
                 Earnings calls
               </button>
+              <button type="button" aria-pressed={graphKind === "triage"} disabled={!triageGraph} onClick={() => switchGraph("triage")}>
+                Incident triage
+              </button>
             </div>
             <span className="muted" style={{ fontSize: "0.8rem" }}>
               {shownGraph.nodes.length} nodes · {shownGraph.edges.length} edges · topology from graph_spec.py (read-only)
             </span>
           </div>
         </div>
+        {graphKind === "triage" && (
+          <p className="muted" style={{ fontSize: "0.8rem", margin: "0 0 0.6rem" }}>
+            CloudWatch alarm → incident report with seven read-only diagnostic tools. It uses the default model and the
+            global token caps; its prompts are built in. Daily cap: {data.config.max_triage_runs_per_day} triage runs (cost
+            controls above). Pick a triage run in the trace selector to overlay its per-node trace.
+          </p>
+        )}
         {graphKind === "transcript" && (
           <p className="muted" style={{ fontSize: "0.8rem", margin: "0 0 0.6rem" }}>
             Same runtime config as the filing analyst (default model, caps); the two LLM nodes below take their own
@@ -454,7 +500,23 @@ function AdminWorkspace({ data: raw, tests, runTest, token, reload }: WorkspaceP
             token={token}
             reload={reload}
           />
-          {graphKind === "transcript" ? (
+          {graphKind === "triage" ? (
+            <div className="card panel" style={{ background: "rgba(5,6,12,0.35)" }}>
+              <div className="panel-head">
+                <h3 className="panel-title" style={{ fontSize: "0.95rem" }}>
+                  <Siren size={15} /> Incident triage runs
+                </h3>
+              </div>
+              <p className="muted" style={{ fontSize: "0.82rem", margin: 0 }}>
+                Triage runs start automatically when a project alarm enters ALARM (EventBridge → Step Functions). Start one
+                manually or inject a demo fault in <a href="#triage" className="link">Incident triage &amp; fault injection</a>{" "}
+                below; finished runs appear in the trace selector.
+              </p>
+              <Link href="/incidents" className="btn btn-sm" style={{ marginTop: "0.7rem" }}>
+                <Siren size={13} /> Open /incidents
+              </Link>
+            </div>
+          ) : graphKind === "transcript" ? (
             <TranscriptAnalyzePanel
               available={raw.transcript_analysis_available}
               token={token}
@@ -481,6 +543,8 @@ function AdminWorkspace({ data: raw, tests, runTest, token, reload }: WorkspaceP
           )}
         </div>
       </section>
+
+      <TriageAdminSection token={token} spendState={data.spend.state} onRunFinished={onTriageRunFinished} />
 
       <VersionsSection data={data} active={active} token={token} reload={reload} />
     </>
@@ -866,7 +930,7 @@ function RecentRunsTable({ runs, now, onPick }: { runs: AdminRun[]; now: number;
                 <tr key={r.run_id}>
                   <td className="left text">
                     <span className="row" style={{ gap: "0.35rem" }}>
-                      <strong>{r.ticker ?? "—"}</strong>
+                      <strong>{r.kind === "triage" ? "Triage" : (r.ticker ?? "—")}</strong>
                       {runPill(r.status)}
                       {r.kind === "transcript" && (
                         <span className="pill pill-violet" title="Earnings call review">
