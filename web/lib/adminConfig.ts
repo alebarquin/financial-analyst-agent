@@ -98,7 +98,7 @@ export const REMEDIATION_DEFAULTS: {
   remediation_model_id: DEFAULT_REMEDIATION_MODEL_ID,
   remediation_effort: "low",
   max_remediations_per_month: 5,
-  remediation_max_turns: 15,
+  remediation_max_turns: 25,
   remediation_max_tokens: 120_000,
 };
 
@@ -108,7 +108,7 @@ export const REMEDIATION_THINKING_BUDGETS: Record<RemediationEffort, number> = {
 /** runtime_config.BOUNDS (fallback when an older API omits them from `bounds`). */
 export const REMEDIATION_BOUNDS: Record<RemediationCapName, { min: number; max: number }> = {
   max_remediations_per_month: { min: 1, max: 50 },
-  remediation_max_turns: { min: 5, max: 40 },
+  remediation_max_turns: { min: 5, max: 50 },
   remediation_max_tokens: { min: 20_000, max: 400_000 },
 };
 

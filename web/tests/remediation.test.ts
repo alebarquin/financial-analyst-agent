@@ -7,6 +7,7 @@ import {
   estimatedRunCost,
   fieldLabel,
   formatRunEstimate,
+  REMEDIATION_BOUNDS,
   REMEDIATION_DEFAULTS,
   remediationErrors,
   thinkingLabel,
@@ -95,7 +96,7 @@ const BOUNDS: ConfigBounds = {
   daily_analysis_safety_limit: { min: 1, max: 1000 },
   max_triage_runs_per_day: { min: 1, max: 100 },
   max_remediations_per_month: { min: 1, max: 50 },
-  remediation_max_turns: { min: 5, max: 40 },
+  remediation_max_turns: { min: 5, max: 50 },
   remediation_max_tokens: { min: 20_000, max: 400_000 },
 };
 
@@ -251,7 +252,7 @@ describe("runtime config: remediation fields", () => {
     assert.equal(draft.remediation_model_id, HAIKU_45);
     assert.equal(draft.remediation_effort, "low");
     assert.equal(draft.max_remediations_per_month, 5);
-    assert.equal(draft.remediation_max_turns, 15);
+    assert.equal(draft.remediation_max_turns, 25);
     assert.equal(draft.remediation_max_tokens, 120_000);
     assert.deepEqual(
       { ...REMEDIATION_DEFAULTS },
@@ -259,7 +260,7 @@ describe("runtime config: remediation fields", () => {
         remediation_model_id: HAIKU_45,
         remediation_effort: "low",
         max_remediations_per_month: 5,
-        remediation_max_turns: 15,
+        remediation_max_turns: 25,
         remediation_max_tokens: 120_000,
       },
     );
@@ -271,7 +272,7 @@ describe("runtime config: remediation fields", () => {
       { field: "remediation_model_id", old: HAIKU_45, new: SONNET_46 },
       { field: "max_remediations_per_month", old: 5, new: 12 },
       { field: "remediation_effort", old: "low", new: "high" },
-      { field: "remediation_max_turns", old: 15, new: 30 },
+      { field: "remediation_max_turns", old: 25, new: 30 },
       { field: "remediation_max_tokens", old: 120_000, new: 250_000 },
     ]);
     assert.equal(fieldLabel("remediation_model_id", GRAPH), "remediation model");
@@ -286,6 +287,9 @@ describe("runtime config: remediation fields", () => {
     assert.equal(remediationErrors({ ...CUSTOM, remediation_model_id: "us.anthropic.claude-opus-x" }, BOUNDS, MODELS).length, 1);
     assert.equal(remediationErrors({ ...CUSTOM, max_remediations_per_month: 51 }, BOUNDS, MODELS).length, 1);
     assert.equal(remediationErrors({ ...CUSTOM, remediation_max_turns: 4 }, BOUNDS, MODELS).length, 1);
+    assert.equal(remediationErrors({ ...CUSTOM, remediation_max_turns: 51 }, BOUNDS, MODELS).length, 1);
+    assert.deepEqual(remediationErrors({ ...CUSTOM, remediation_max_turns: 50 }, BOUNDS, MODELS), []);
+    assert.deepEqual(REMEDIATION_BOUNDS.remediation_max_turns, { min: 5, max: 50 });
     assert.equal(remediationErrors({ ...CUSTOM, remediation_max_tokens: 19_999 }, BOUNDS, MODELS).length, 1);
     assert.equal(remediationErrors({ ...CUSTOM, remediation_max_tokens: Number.NaN }, BOUNDS, MODELS).length, 1);
     assert.equal(remediationErrors({ ...CUSTOM, remediation_max_turns: 10.5 }, BOUNDS, MODELS).length, 1);

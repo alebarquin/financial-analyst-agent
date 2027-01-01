@@ -532,7 +532,7 @@ export interface EditableAIConfig {
   max_remediations_per_month: number;
   /** Extended-thinking budget of the remediation agent (low = off, medium = 4,000, high = 10,000 tokens). */
   remediation_effort: RemediationEffort;
-  /** Claude Agent SDK max_turns per remediation run (5..40, default 15). */
+  /** Claude Agent SDK max_turns per remediation run (5..50, default 25). */
   remediation_max_turns: number;
   /** Input + output tokens per remediation run (20,000..400,000, default 120,000). */
   remediation_max_tokens: number;
@@ -1226,6 +1226,8 @@ export interface RemediationTraceSummary {
   total_tokens: number;
   token_budget_exceeded: boolean;
   budget_stopped: boolean;
+  /** The SDK hit max_turns (the usage is still recorded; a passing change may still open a PR). */
+  reached_max_turns?: boolean;
 }
 
 /** One deterministic safety-gate check (ruff / pytest). */

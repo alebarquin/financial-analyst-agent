@@ -215,7 +215,7 @@ def test_agent_options_pin_tools_models_and_bedrock(tmp_path):
     assert {"WebFetch", "WebSearch", "Agent", "Task"} <= set(options["disallowed_tools"])
     assert "Bash(git push:*)" in options["disallowed_tools"]
     assert options["permission_mode"] == "acceptEdits"
-    assert options["max_turns"] == 15 and options["model"] == HAIKU
+    assert options["max_turns"] == 25 and options["model"] == HAIKU
     assert options["cwd"] == str(tmp_path)
     assert {
         "CLAUDE_CODE_USE_BEDROCK": "1",
@@ -267,6 +267,7 @@ class ResultMessage:
     num_turns: int
     result: str | None = None
     is_error: bool = False
+    subtype: str = "success"
 
 
 def sdk_messages() -> list[Any]:
@@ -309,7 +310,13 @@ def test_usage_falls_back_to_per_message_usage_without_a_result():
     assert outcome.timed_out and outcome.final_summary == "partial"
 
 
-def _fake_sdk(monkeypatch, messages: list[Any], delay: float = 0.0) -> dict[str, Any]:
+class ResultError(Exception):
+    """Stand-in for ``claude_agent_sdk`` raising at the end of a failed run."""
+
+
+def _fake_sdk(
+    monkeypatch, messages: list[Any], delay: float = 0.0, raise_exc: Exception | None = None
+) -> dict[str, Any]:
     seen: dict[str, Any] = {}
 
     class ClaudeAgentOptions:
@@ -321,6 +328,8 @@ def _fake_sdk(monkeypatch, messages: list[Any], delay: float = 0.0) -> dict[str,
         for message in messages:
             yield message
         await asyncio.sleep(delay)
+        if raise_exc is not None:
+            raise raise_exc
 
     module = types.ModuleType("claude_agent_sdk")
     module.ClaudeAgentOptions = ClaudeAgentOptions  # type: ignore[attr-defined]
@@ -332,7 +341,7 @@ def _fake_sdk(monkeypatch, messages: list[Any], delay: float = 0.0) -> dict[str,
 def test_run_agent_sdk_uses_query_with_the_options(monkeypatch, tmp_path):
     seen = _fake_sdk(monkeypatch, sdk_messages())
     outcome = runner.run_agent_sdk(runner.AgentRequest("fix it", HAIKU, "us-east-1", tmp_path))
-    assert seen["prompt"] == "fix it" and seen["options"]["max_turns"] == 15
+    assert seen["prompt"] == "fix it" and seen["options"]["max_turns"] == 25
     assert outcome.input_tokens == 12_000 and not outcome.timed_out
 
 
@@ -347,6 +356,79 @@ def test_run_agent_sdk_enforces_the_wall_clock_timeout(monkeypatch, tmp_path):
         "Bash": 1,
     }
     assert runner.AGENT_TIMEOUT_SECONDS == 480
+
+
+def _usage_assistant(blocks: list[Any], tokens: tuple[int, int], message_id: str) -> Any:
+    message = AssistantMessage(blocks)
+    message.usage = {"input_tokens": tokens[0], "output_tokens": tokens[1]}  # type: ignore[attr-defined]
+    message.message_id = message_id  # type: ignore[attr-defined]
+    return message
+
+
+MAX_TURNS_ERROR = ResultError("Reached maximum number of turns (25) (exit code: 1)")
+
+
+def test_sdk_result_error_keeps_the_usage_and_trace(monkeypatch, tmp_path):
+    messages = [
+        _usage_assistant([ToolUseBlock("Grep"), ToolUseBlock("Read")], (20_000, 800), "m1"),
+        _usage_assistant([ToolUseBlock("Edit"), ToolUseBlock("Bash")], (22_000, 900), "m2"),
+        _usage_assistant([TextBlock("Tests pass.")], (23_000, 300), "m3"),
+    ]
+    _fake_sdk(monkeypatch, messages, raise_exc=MAX_TURNS_ERROR)
+    outcome = runner.run_agent_sdk(runner.AgentRequest("p", HAIKU, "us-east-1", tmp_path))
+    # Not raised away: the usage received before the error is all there.
+    assert (outcome.input_tokens, outcome.output_tokens) == (65_000, 2_000)
+    assert outcome.turns == 3
+    assert outcome.tools_used == {"Grep": 1, "Read": 1, "Edit": 1, "Bash": 1}
+    assert outcome.is_error is True and outcome.reached_max_turns is True
+    assert outcome.error.startswith("ResultError: Reached maximum number of turns (25)")
+    assert outcome.cost_usd(HAIKU) > 0 and outcome.final_summary == "Tests pass."
+    trace = outcome.trace_summary()
+    assert trace["reached_max_turns"] is True and trace["tool_calls"] == 4
+    assert trace["is_error"] is True and "maximum number of turns" in trace["error"]
+
+
+def test_sdk_result_message_usage_wins_when_the_error_follows_it(monkeypatch, tmp_path):
+    result = ResultMessage(
+        usage={"input_tokens": 90_000, "output_tokens": 3_000, "cache_read_input_tokens": 7},
+        num_turns=25,
+        is_error=True,
+        subtype="error_max_turns",
+    )
+    messages = [_usage_assistant([ToolUseBlock("Read")], (10, 1), "m1"), result]
+    _fake_sdk(monkeypatch, messages, raise_exc=MAX_TURNS_ERROR)
+    outcome = runner.run_agent_sdk(runner.AgentRequest("p", HAIKU, "us-east-1", tmp_path))
+    assert (outcome.input_tokens, outcome.output_tokens, outcome.turns) == (90_000, 3_000, 25)
+    assert outcome.cache_read_tokens == 7 and outcome.reached_max_turns is True
+    # The error_max_turns subtype alone (no exception) is detected too.
+    alone = runner.summarize_messages([result])
+    assert alone.reached_max_turns is True and alone.is_error is True and alone.error == ""
+
+
+def test_sdk_process_error_keeps_the_usage_but_is_not_max_turns(monkeypatch, tmp_path):
+    class ProcessError(Exception):
+        pass
+
+    messages = [_usage_assistant([ToolUseBlock("Read")], (5_000, 200), "m1")]
+    _fake_sdk(monkeypatch, messages, raise_exc=ProcessError("CLI exited (exit code: 1)"))
+    outcome = runner.run_agent_sdk(runner.AgentRequest("p", HAIKU, "us-east-1", tmp_path))
+    assert (outcome.input_tokens, outcome.output_tokens) == (5_000, 200)
+    assert outcome.is_error is True and outcome.reached_max_turns is False
+    assert outcome.error.startswith("ProcessError: CLI exited")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("ResultError: Reached maximum number of turns (15) (exit code: 1)", True),
+        ("error_max_turns", True),
+        ("max turns reached", True),
+        ("ProcessError: exit code 1", False),
+        ("", False),
+    ],
+)
+def test_max_turns_errors_are_recognised(text, expected):
+    assert runner.is_max_turns_error(text) is expected
 
 
 @pytest.mark.parametrize(
@@ -441,6 +523,16 @@ def test_prompt_is_focused_redacted_and_carries_the_rules(aws, queued):
     rules = runner.SYSTEM_PROMPT
     for rule in ("Only edit files under src/ and tests/", "failing pytest test", "ruff check"):
         assert rule in rules
+    # Turn-efficient: targeted reads and checks only, stop once they pass.
+    for rule in (
+        "turn-efficient",
+        "Do not list or explore unrelated directories",
+        "NEVER run the full test suite",
+        "STOP calling tools",
+    ):
+        assert rule in rules, rule
+    assert "ruff check <changed files> && python -m pytest -q <that test file>" in prompt
+    assert "finish immediately once it passes" in prompt
     assert "Never run git push" in rules and "infra/" in rules and ".github/" in rules
 
 
@@ -523,7 +615,7 @@ def test_happy_path_opens_a_pr_for_human_review(aws, repo, queued):
     assert request.model_id == HAIKU and request.cwd == repo
     assert request.timeout_seconds == 480
     # Default limits of the runtime config (no stored config).
-    assert (request.effort, request.max_turns, request.max_tokens) == ("low", 15, 120_000)
+    assert (request.effort, request.max_turns, request.max_tokens) == ("low", 25, 120_000)
     # Commit on the branch, never on main; the runner is back on main.
     assert head_branch(repo) == "main"
     assert "fix: remediation for incident" in _git(repo, "log", "-1", "--format=%s", branch)
@@ -550,7 +642,7 @@ def test_happy_path_opens_a_pr_for_human_review(aws, repo, queued):
         "python -m pytest -q -p no:cacheprovider tests/test_zero.py",
         "Risk assessment",
         HAIKU,
-        "Effort: low (MAX_THINKING_TOKENS 0); max turns: 15; token budget: 120000",
+        "Effort: low (MAX_THINKING_TOKENS 0); max turns: 25; token budget: 120000",
         "(used 54000)",
         "A human must review the change",
         "never merges",
@@ -574,7 +666,7 @@ def test_happy_path_opens_a_pr_for_human_review(aws, repo, queued):
     assert item["cache_read_tokens"] == 100_000 and item["cache_write_tokens"] == 20_000
     assert item["trace_summary"]["tools_used"] == {"Bash": 2, "Edit": 2, "Read": 3}
     assert item["email_sent"] is True and item["started_at"] == item["finished_at"]
-    assert (item["effort"], item["max_turns"], item["max_tokens"]) == ("low", 15, 120_000)
+    assert (item["effort"], item["max_turns"], item["max_tokens"]) == ("low", 25, 120_000)
     assert item["token_budget_exceeded"] is False
     assert item["trace_summary"]["token_budget_exceeded"] is False
     assert item["trace_summary"]["total_tokens"] == 54_000
@@ -717,7 +809,7 @@ def test_limits_come_from_the_active_runtime_config(aws, repo, queued):
 def test_dry_run_reports_the_limits(aws, repo, queued):
     _save_config(aws, remediation_effort="medium", remediation_max_tokens=60_000)
     result = runner.run_remediation(make_deps(aws, repo, FakeAgent()), dry_run=True)
-    assert (result["effort"], result["max_turns"], result["max_tokens"]) == ("medium", 15, 60_000)
+    assert (result["effort"], result["max_turns"], result["max_tokens"]) == ("medium", 25, 60_000)
 
 
 def test_agent_cut_off_by_the_token_budget_fails_without_a_pr(aws, repo, queued):
@@ -767,6 +859,76 @@ def test_completed_run_above_the_budget_that_passes_the_gate_is_flagged(aws, rep
     assert result["status"] == "PR_OPENED"
     assert result["trace_summary"]["token_budget_exceeded"] is True
     assert "(used 122000; EXCEEDED)" in deps._rec.pr_body  # type: ignore[attr-defined]
+
+
+def _max_turns_outcome(**kw: Any) -> runner.AgentOutcome:
+    return runner.AgentOutcome(
+        input_tokens=80_000,
+        output_tokens=3_000,
+        turns=25,
+        tools_used={"Read": 6, "Edit": 3, "Bash": 8},
+        final_summary="Guarded the division; targeted tests pass.",
+        is_error=True,
+        reached_max_turns=True,
+        error="ResultError: Reached maximum number of turns (25) (exit code: 1)",
+        **kw,
+    )
+
+
+def test_max_turns_with_a_passing_fix_still_opens_a_pr(aws, repo, queued):
+    outcome = _max_turns_outcome()
+    deps = make_deps(aws, repo, FakeAgent(fix_bug, outcome))
+    result = runner.run_remediation(deps)
+    assert result["status"] == "PR_OPENED", result
+    rec: Recorder = deps._rec  # type: ignore[attr-defined]
+    # The full deterministic gate ran before publishing.
+    assert rec.commands(["python", "-m", "ruff", "check"])
+    assert rec.commands(["python", "-m", "pytest"])
+    assert "REACHED MAX TURNS" in rec.pr_body
+    item = stored(aws, queued)
+    cost = catalog.estimate_remediation_cost_usd(HAIKU, 80_000, 3_000, 0, 0)
+    assert float(item["cost_usd"]) == cost and item["input_tokens"] == 80_000
+    assert item["trace_summary"]["reached_max_turns"] is True
+    assert item["trace_summary"]["turns"] == 25 and item["trace_summary"]["tool_calls"] == 17
+    spend = ai_spend.SpendLedger(aws["table"]).month_spend("2026-12", NOW)
+    assert spend.total_usd == pytest.approx(cost)
+
+
+def test_max_turns_with_failing_checks_fails_but_records_the_usage(aws, repo, queued):
+    rec = Recorder()
+    rec.fail.add("pytest")
+    deps = make_deps(aws, repo, FakeAgent(fix_bug, _max_turns_outcome()), run=rec)
+    result = runner.run_remediation(deps)
+    assert result["status"] == "FAILED" and result["error"] == "checks_failed: pytest"
+    assert rec.commands(["gh", "pr", "create"]) == []
+    assert (repo / "src" / "pkg" / "mod.py").read_text() == BUGGY
+    item = stored(aws, queued)
+    assert item["input_tokens"] == 80_000 and float(item["cost_usd"]) > 0
+    assert item["trace_summary"]["reached_max_turns"] is True
+
+
+def test_max_turns_without_a_change_fails_and_records_the_usage(aws, repo, queued):
+    result = runner.run_remediation(make_deps(aws, repo, FakeAgent(None, _max_turns_outcome())))
+    assert result["status"] == "FAILED"
+    assert result["error"].startswith("agent_error: ResultError: Reached maximum number of turns")
+    item = stored(aws, queued)
+    assert item["output_tokens"] == 3_000 and float(item["cost_usd"]) > 0
+    assert head_branch(repo) == "main"
+
+
+def test_other_sdk_errors_fail_but_record_the_usage(aws, repo, queued):
+    outcome = runner.AgentOutcome(
+        input_tokens=5_000, output_tokens=200, turns=2, tools_used={"Read": 2},
+        is_error=True, error="ProcessError: CLI exited (exit code: 1)",
+    )  # fmt: skip
+    deps = make_deps(aws, repo, FakeAgent(fix_bug, outcome))
+    result = runner.run_remediation(deps)
+    assert result["status"] == "FAILED" and result["error"].startswith("agent_error: Process")
+    assert deps._rec.commands(["python", "-m", "pytest"]) == []  # type: ignore[attr-defined]
+    assert (repo / "src" / "pkg" / "mod.py").read_text() == BUGGY
+    item = stored(aws, queued)
+    assert item["input_tokens"] == 5_000 and float(item["cost_usd"]) > 0
+    assert item["trace_summary"]["tools_used"] == {"Read": 2}
 
 
 def test_agent_crash_is_a_failure(aws, repo, queued):
