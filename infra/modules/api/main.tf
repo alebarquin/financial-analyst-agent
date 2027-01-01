@@ -93,6 +93,20 @@ resource "aws_cognito_user_pool_client" "web" {
   ]
   prevent_user_existence_errors = "ENABLED"
   enable_token_revocation       = true
+
+  # Persistent admin login: the dashboard keeps the refresh token in
+  # localStorage and silently renews the short-lived ID / access tokens, so one
+  # sign-in per browser lasts until sign-out (or "Sign out everywhere"). 3650
+  # days is the Cognito maximum. No refresh-token rotation. All in-place
+  # UpdateUserPoolClient changes: the pool and client are not replaced.
+  refresh_token_validity = 3650
+  access_token_validity  = 60
+  id_token_validity      = 60
+  token_validity_units {
+    refresh_token = "days"
+    access_token  = "minutes"
+    id_token      = "minutes"
+  }
 }
 
 # Members get the "admin" entry in the ID token's cognito:groups claim, which

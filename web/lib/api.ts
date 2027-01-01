@@ -1,3 +1,4 @@
+import { AuthError, tokenAfterUnauthorized } from "./auth";
 import { API_URL } from "./config";
 import type {
   AnalyzeTranscriptRequest,
@@ -49,17 +50,37 @@ interface RequestOptions {
   signal?: AbortSignal;
 }
 
+/**
+ * Authenticated calls (with `token`) that get a 401 renew the session and are
+ * retried exactly once. Retrying is safe for POST / PUT / DELETE too: the API
+ * answers 401 before doing anything (the JWT authorizer or the handler's claim
+ * check), so the first attempt had no effect.
+ */
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   if (!API_URL) {
     throw new ApiRequestError("The API URL is not configured (NEXT_PUBLIC_API_URL).", 0);
   }
+  let response = await send(path, options, options.token);
+  if (response.status === 401 && options.token) {
+    let retryToken: string | null;
+    try {
+      retryToken = await tokenAfterUnauthorized(options.token);
+    } catch (err) {
+      // Transient refresh failure: keep the session, report a retryable error.
+      throw new ApiRequestError(err instanceof AuthError ? err.message : "Couldn't renew your session. Try again.", 0);
+    }
+    if (!retryToken) throw new ApiRequestError("Your session has ended. Please sign in again.", 401);
+    response = await send(path, options, retryToken);
+  }
+  return parse<T>(response);
+}
+
+async function send(path: string, options: RequestOptions, token: string | null | undefined): Promise<Response> {
   const headers: Record<string, string> = { Accept: "application/json" };
   if (options.body !== undefined) headers["Content-Type"] = "application/json";
-  if (options.token) headers.Authorization = `Bearer ${options.token}`;
-
-  let response: Response;
+  if (token) headers.Authorization = `Bearer ${token}`;
   try {
-    response = await fetch(`${API_URL}${path}`, {
+    return await fetch(`${API_URL}${path}`, {
       method: options.method ?? "GET",
       headers,
       body: options.body === undefined ? undefined : JSON.stringify(options.body),
@@ -70,7 +91,9 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     if (err instanceof DOMException && err.name === "AbortError") throw err;
     throw new ApiRequestError("Can't reach the API. Check your connection and try again.", 0);
   }
+}
 
+async function parse<T>(response: Response): Promise<T> {
   const text = await response.text();
   let payload: unknown = null;
   if (text) {

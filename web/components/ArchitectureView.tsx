@@ -256,7 +256,7 @@ const STACK = [
     items: [
       "Next.js 15 App Router, React 19, TypeScript",
       "Recharts, single-axis charts, tabular numerals",
-      "Tokens in sessionStorage only, no cookies",
+      "Persistent sign-in: localStorage, silent refresh, no cookies",
     ],
   },
   {

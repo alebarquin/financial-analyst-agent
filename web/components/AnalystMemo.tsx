@@ -77,13 +77,14 @@ export function AnalystMemoCard({
   const budget = useAiBudget(isAdmin);
 
   const onAnalyze = async () => {
-    const token = await getIdToken();
-    if (!token) {
-      openSignIn();
-      return;
-    }
     setTracking({ phase: "starting" });
     try {
+      const token = await getIdToken();
+      if (!token) {
+        setTracking({ phase: "idle" });
+        openSignIn();
+        return;
+      }
       // override_budget is admin-only server-side (403 otherwise); only admins see the box.
       const started = await api.triggerAnalysis(ticker, token, {
         effort,

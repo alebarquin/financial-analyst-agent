@@ -17,7 +17,7 @@ const POLL_MS = 5000;
 type Step = "pick" | "auth" | "submitting" | "progress";
 
 export function AddCompanyModal({ onClose }: { onClose: () => void }) {
-  const { isAuthenticated, getIdToken, signOut } = useAuth();
+  const { isAuthenticated, getIdToken } = useAuth();
   const { notifyWatchlistChanged } = useUi();
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState<TickerSearchResult | null>(null);
@@ -49,8 +49,9 @@ export function AddCompanyModal({ onClose }: { onClose: () => void }) {
       setStep("progress");
       notifyWatchlistChanged();
     } catch (err) {
+      // api.ts already renewed the token and retried once: ask for a fresh sign-in
+      // without clearing the stored session (lib/auth does that when Cognito says so).
       if (err instanceof ApiRequestError && err.status === 401) {
-        await signOut();
         setStep("auth");
         return;
       }

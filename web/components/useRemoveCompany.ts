@@ -7,7 +7,7 @@ import { useUi } from "./UiProvider";
 
 /** DELETE /companies/{ticker} with the admin's ID token. */
 export function useRemoveCompany() {
-  const { getIdToken, signOut, openSignIn } = useAuth();
+  const { getIdToken, openSignIn } = useAuth();
   const { notifyWatchlistChanged } = useUi();
   const [pending, setPending] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -26,8 +26,9 @@ export function useRemoveCompany() {
         notifyWatchlistChanged();
         return true;
       } catch (err) {
+        // api.ts already renewed the token and retried once; the session is only
+        // cleared by lib/auth when Cognito definitively rejects it.
         if (err instanceof ApiRequestError && err.status === 401) {
-          await signOut();
           openSignIn();
           setError("Your session expired. Sign in again to remove companies.");
         } else {
@@ -38,7 +39,7 @@ export function useRemoveCompany() {
         setPending(null);
       }
     },
-    [getIdToken, notifyWatchlistChanged, openSignIn, signOut],
+    [getIdToken, notifyWatchlistChanged, openSignIn],
   );
 
   return { remove, pending, error, clearError: () => setError(null) };
