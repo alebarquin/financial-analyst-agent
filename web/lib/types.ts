@@ -264,13 +264,14 @@ export interface TraceEntry {
   detail: string | null;
 }
 
-export type AnalysisKind = "filing" | "transcript";
+/** "filing" (10-K / 10-Q memo), "transcript" (earnings call review) or "triage" (incident triage). */
+export type AnalysisKind = "filing" | "transcript" | "triage";
 
 /** service.run_view: one AI agent run (90-day history). */
 export interface AgentRun {
   run_id: string;
   status: AgentRunStatus | string | null;
-  /** "filing" (10-K / 10-Q memo) or "transcript" (earnings call review). */
+  /** "filing", "transcript" or "triage" (runs logged before transcripts existed are "filing"). */
   kind: AnalysisKind;
   ticker: string | null;
   form: string | null;
@@ -523,6 +524,8 @@ export interface EditableAIConfig {
   monthly_ai_hard_stop_usd: number;
   /** Anti-runaway cap on analyses per UTC day; nothing overrides it. */
   daily_analysis_safety_limit: number;
+  /** Incident triage runs (kind triage) per UTC day: a separate counter (default 10). */
+  max_triage_runs_per_day: number;
   /** Optional nodes only (read_filing_text, red_flag_check). */
   enabled_nodes: Record<string, boolean>;
   /** LLM nodes only; empty overrides are omitted. */
@@ -539,7 +542,11 @@ export interface RuntimeAIConfig extends EditableAIConfig {
 
 export type CapName = "max_output_tokens" | "max_total_tokens" | "max_tool_iterations";
 
-export type CostFieldName = "monthly_ai_warning_usd" | "monthly_ai_hard_stop_usd" | "daily_analysis_safety_limit";
+export type CostFieldName =
+  | "monthly_ai_warning_usd"
+  | "monthly_ai_hard_stop_usd"
+  | "daily_analysis_safety_limit"
+  | "max_triage_runs_per_day";
 
 export type ConfigBounds = Record<CapName | CostFieldName, { min: number; max: number }>;
 
@@ -624,14 +631,14 @@ export interface GraphEdge {
   label: string | null;
 }
 
-/** graph_spec.graph_structure / graph_spec.transcript_graph_structure */
+/** graph_spec.graph_structure / transcript_graph_structure / triage_graph_structure */
 export interface GraphStructure {
   kind: AnalysisKind;
   nodes: GraphNode[];
   edges: GraphEdge[];
   start: string;
   end: string;
-  /** The filing analyst's tool loop; null for the transcript graph (no tools). */
+  /** Tool loop of the filing analyst / triage graph; null for the transcript graph (no tools). */
   tool_loop: { node: string; tools: string[]; label: string } | null;
   core_nodes: string[];
   optional_nodes: string[];
@@ -655,6 +662,10 @@ export interface AdminConfigResponse {
   graph: GraphStructure;
   /** Sibling earnings call graph: same runtime config (its LLM nodes are overridable). */
   transcript_graph: GraphStructure;
+  /** Incident triage graph (4 nodes, built-in prompts: not editable from the panel). */
+  triage_graph?: GraphStructure;
+  /** Every graph: filing, transcript and triage (in that order). */
+  graphs?: GraphStructure[];
   dry_run_available: boolean;
   transcript_analysis_available: boolean;
 }
@@ -973,4 +984,179 @@ export interface AnalyzeTranscriptResponse {
   quarter: string;
   force: boolean;
   override_budget: boolean;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Incident triage (api/incidents.py) and the admin fault-injection switch   */
+/* (faults.py). No ARNs or account ids ever reach these responses.           */
+/* ------------------------------------------------------------------------ */
+
+export type IncidentStatus = "OPEN" | "RESOLVED" | "CLOSED" | "SUPERSEDED";
+export type IncidentSeverity = "critical" | "high" | "medium" | "low";
+/** incidents.COMPONENT_TITLES keys ("pipeline" is the fallback). */
+export type IncidentComponent = "api" | "ingest" | "scheduler" | "agent" | "filings-dlq" | "transcripts-dlq" | "pipeline";
+
+/** incidents.public_incident_view: explicit allow-list, redacted. */
+export interface PublicIncidentSummary {
+  incident_id: string;
+  /** Public title by alarm (e.g. "API errors"), never a resource name. */
+  title: string;
+  status: IncidentStatus;
+  severity: IncidentSeverity | null;
+  /** Public-safe summary (at most 300 chars). */
+  summary: string;
+  affected_component: IncidentComponent | string;
+  component_title: string;
+  opened_at: string | null;
+  resolved_at: string | null;
+  duration_seconds: number | null;
+}
+
+/** GET /incidents (newest first, `limit` 1..50, default 20). */
+export interface PublicIncidentsResponse {
+  incidents: PublicIncidentSummary[];
+}
+
+/** incidents._evidence_view: one evidence item (console link only for *.console.aws.amazon.com). */
+export interface IncidentEvidence {
+  source: string;
+  quote: string;
+  resource_label: string;
+  /** Empty string when there is no safe console link. */
+  aws_console_url: string;
+}
+
+/** incidents.admin_incident_view: the full report (still redacted). */
+export interface AdminIncident {
+  incident_id: string;
+  title: string;
+  status: IncidentStatus | string;
+  severity: IncidentSeverity | string | null;
+  summary: string | null;
+  probable_root_cause: string | null;
+  affected_component: IncidentComponent | string | null;
+  suggested_next_steps: string[];
+  looks_like_code_bug: boolean | null;
+  code_bug_rationale: string | null;
+  deploy_correlation: string | null;
+  evidence: IncidentEvidence[];
+  /** Full alarm name (project prefix included). */
+  alarm_name: string | null;
+  /** Alarm name without the project prefix (e.g. "api-errors"). */
+  alarm_label: string;
+  alarm_reason: string | null;
+  state_value: string | null;
+  previous_state: string | null;
+  state_timestamp: string | null;
+  /** "eventbridge" (alarm state change) or "admin" (manual triage). */
+  source: string | null;
+  started_at: string | null;
+  opened_at: string | null;
+  resolved_at: string | null;
+  duration_seconds: number | null;
+  superseded_by: string | null;
+  /** How the report was produced ("structured", "fallback", ...). */
+  report_source: string | null;
+  /** Fault-injection mode active when the incident was triaged (demo faults). */
+  fault_mode: FaultMode | string | null;
+  run_id: string | null;
+  model_id: string | null;
+  llm_calls: number | null;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  cost_usd: number | null;
+  tool_calls: string[];
+}
+
+/** incidents.triage_today: triage runs used today (UTC) vs. max_triage_runs_per_day. */
+export interface TriageToday {
+  day: string;
+  count: number;
+  cap: number;
+}
+
+/** GET /admin/incidents */
+export interface AdminIncidentsResponse {
+  incidents: AdminIncident[];
+  triage_today: TriageToday;
+  /** False when the analyst state machine is not configured (manual triage disabled). */
+  triage_available: boolean;
+}
+
+/** GET /admin/incidents/{incident_id}: the incident + its run and per-node trace. */
+export interface AdminIncidentDetailResponse {
+  incident: AdminIncident;
+  run: AdminRun | null;
+  trace: TraceEntry[];
+}
+
+/** POST /admin/incidents/triage body (no alarm_name = first project alarm in ALARM, else a manual health check). */
+export interface TriggerTriageRequest {
+  alarm_name?: string;
+  /** Pass the monthly AI hard stop for this one run (the daily triage cap still applies). */
+  override_budget?: boolean;
+}
+
+/** 202 Accepted (never the execution ARN). */
+export interface TriggerTriageResponse {
+  run_id: string;
+  execution_name: string;
+  status: "RUNNING";
+  kind: "triage";
+  alarm_name: string;
+  force: true;
+  override_budget: boolean;
+}
+
+export type FaultMode = "off" | "api_error" | "api_latency" | "ingest_error";
+
+/** faults.fault_view: active only while mode != off and not expired. */
+export interface FaultState {
+  active: boolean;
+  mode: FaultMode;
+  expires_at: string | null;
+  remaining_seconds: number;
+  duration_minutes: number | null;
+  note: string | null;
+  updated_at: string | null;
+  updated_by: string | null;
+}
+
+/** GET /admin/faults */
+export interface FaultStateResponse extends FaultState {
+  modes: FaultMode[];
+  duration_bounds: { min: number; max: number; default: number };
+  /** False when the filings DLQ is not configured (DLQ demo disabled). */
+  dlq_available: boolean;
+}
+
+/** PUT /admin/faults body (duration 1..30 minutes, default 10; mode "off" clears). */
+export interface SetFaultRequest {
+  mode: FaultMode;
+  duration_minutes?: number;
+  note?: string;
+}
+
+/** PUT /admin/faults response: the new switch state. */
+export type SetFaultResponse = FaultState;
+
+/** faults.poison_body */
+export interface DlqPoisonMessage {
+  injected_fault: true;
+  kind: "demo_poison";
+  created_at: string;
+  reason: string;
+}
+
+/** POST /admin/faults/dlq-poison */
+export interface DlqPoisonResponse {
+  sent: true;
+  message: DlqPoisonMessage;
+}
+
+/** POST /admin/faults/dlq-clear: only injected_fault messages are deleted. */
+export interface DlqClearResponse {
+  deleted: number;
+  kept_real_messages: number;
+  failed: number;
 }

@@ -8,7 +8,17 @@ import type {
   CompanyTranscriptsResponse,
   AddCompanyRequest,
   AdminConfigResponse,
+  AdminIncidentDetailResponse,
+  AdminIncidentsResponse,
   AdminRunResponse,
+  DlqClearResponse,
+  DlqPoisonResponse,
+  FaultStateResponse,
+  PublicIncidentsResponse,
+  SetFaultRequest,
+  SetFaultResponse,
+  TriggerTriageRequest,
+  TriggerTriageResponse,
   DryRunRequest,
   DryRunStartResponse,
   DryRunView,
@@ -149,6 +159,9 @@ export const api = {
     request<CompanyTranscriptResponse>(`/companies/${enc(ticker)}/transcripts/${enc(quarter)}`, { signal }),
   companyGuidance: (ticker: string, signal?: AbortSignal) =>
     request<CompanyGuidanceResponse>(`/companies/${enc(ticker)}/guidance`, { signal }),
+  /** Sanitized incident summaries (public), newest first. */
+  incidents: (signal?: AbortSignal, limit?: number) =>
+    request<PublicIncidentsResponse>(limit ? `/incidents?limit=${limit}` : "/incidents", { signal }),
 };
 
 /** Admin panel: every call needs an ID token of a Cognito "admin" group member. */
@@ -169,4 +182,22 @@ export const adminApi = {
     request<AdminRunResponse>(`/admin/ai/runs/${enc(runId)}`, { token, signal }),
   analyzeTranscript: (body: AnalyzeTranscriptRequest, token: string) =>
     request<AnalyzeTranscriptResponse>("/admin/ai/transcripts/analyze", { method: "POST", body, token }),
+
+  /* --- incident triage (api/incidents.py) --- */
+  incidents: (token: string, signal?: AbortSignal, limit?: number) =>
+    request<AdminIncidentsResponse>(limit ? `/admin/incidents?limit=${limit}` : "/admin/incidents", { token, signal }),
+  incident: (incidentId: string, token: string, signal?: AbortSignal) =>
+    request<AdminIncidentDetailResponse>(`/admin/incidents/${enc(incidentId)}`, { token, signal }),
+  triggerTriage: (body: TriggerTriageRequest, token: string) =>
+    request<TriggerTriageResponse>("/admin/incidents/triage", { method: "POST", body, token }),
+
+  /* --- fault injection (time-boxed dev demo switch, faults.py) --- */
+  faults: (token: string, signal?: AbortSignal) => request<FaultStateResponse>("/admin/faults", { token, signal }),
+  setFault: (body: SetFaultRequest, token: string) =>
+    request<SetFaultResponse>("/admin/faults", { method: "PUT", body, token }),
+  clearFault: (token: string) =>
+    request<SetFaultResponse>("/admin/faults", { method: "PUT", body: { mode: "off" }, token }),
+  dlqPoison: (token: string) =>
+    request<DlqPoisonResponse>("/admin/faults/dlq-poison", { method: "POST", body: {}, token }),
+  dlqClear: (token: string) => request<DlqClearResponse>("/admin/faults/dlq-clear", { method: "POST", body: {}, token }),
 };

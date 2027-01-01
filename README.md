@@ -18,8 +18,10 @@ GitHub Actions with OIDC, and LangGraph / LangChain.
 > automatic CD with CodeDeploy blue/green / canary and automatic rollback, and the
 > **Phase 4 AI analyst agent** (Step Functions + LangGraph on Bedrock, Amazon Nova Micro by
 > default) with its **admin panel** (`/admin`: runtime model / prompt / node config with
-> versions, audit log, rollback and dry runs) and the **earnings call transcripts** pipeline
+> versions, audit log, rollback and dry runs), the **earnings call transcripts** pipeline
 > (ingestion, AI review, dashboard; see [Earnings call transcripts](#earnings-call-transcripts))
+> and the **incident triage agent** (CloudWatch alarm → read-only LangGraph triage →
+> `/incidents`, auto-resolve on `OK`; see [Incident Triage Agent](#incident-triage-agent))
 > are implemented. Everything else is **planned**.
 
 ## Architecture
@@ -98,7 +100,7 @@ flowchart LR
 | 4 | Quality and supply chain: wider pytest coverage, Trivy (IaC + dependencies), packaging of Lambda artifacts | **In progress**: Trivy gate on the agent container image |
 | 5 | Delivery: CodeDeploy canary / blue-green for Lambda aliases with CloudWatch-alarm rollback, gated apply from GitHub Actions | **Done** (see [CI/CD](#cicd-githubworkflows)) |
 | 6 | Observability and secrets: OpenTelemetry → CloudWatch / X-Ray, dashboards and alarms, Secrets Manager / SSM | Planned (Secrets Manager already holds the Alpha Vantage key) |
-| 7 | AI operations: on-call triage agent, plus a Claude Agent SDK remediation agent that opens PRs | Planned |
+| 7 | AI operations: on-call triage agent, plus a Claude Agent SDK remediation agent that opens PRs | **In progress**: [incident triage agent](#incident-triage-agent) done; remediation agent planned |
 
 ## Repository layout
 
@@ -1448,6 +1450,153 @@ quarter that is already stored.
   14 companies × 4 quarters a year ≈ $0.06/year. The shared monthly AI hard stop and the
   per-run token cap bound it on any allowlisted model.
 * One extra CloudWatch alarm (7 of the 10 free). No new Lambda, no NAT, no KMS keys.
+
+## Incident Triage Agent
+
+An on-call **SRE triage agent** for the project itself. When one of the project's seven
+CloudWatch alarms enters `ALARM`, a read-only LangGraph agent on Amazon Bedrock investigates
+logs, metrics, traces, queues, executions and recent deploys, writes an **incident report**
+(severity, probable root cause, evidence with AWS Console links, next steps, code-bug flag,
+deploy correlation) and lists it on the public **`/incidents`** page. When the alarm returns
+to `OK`, the incident is **resolved automatically** with its duration, without any model
+call. Admins can trigger a triage by hand and, for live demos, inject **time-boxed faults**
+from `/admin`.
+
+### Triage architecture
+
+```mermaid
+flowchart LR
+    subgraph Alarms["7 existing CloudWatch alarms (no new alarms)"]
+        A1["api-errors · api-latency-p95"]
+        A2["ingest-errors · scheduler-errors · agent-errors"]
+        A3["filings-dlq-not-empty · transcripts-dlq-not-empty"]
+    end
+    EB["EventBridge default bus<br/>CloudWatch Alarm State Change<br/>(project prefix, ALARM / OK)"]
+    ADM["/admin: Run triage now<br/>POST /admin/incidents/triage"]
+    SFN["Step Functions Standard<br/>analyst workflow (kind triage)<br/>dedupe · hard stop · daily cap"]
+    AGT["Agent container Lambda<br/>(live alias, CodeDeploy canary)"]
+    subgraph Graph["LangGraph: 4 nodes"]
+        N1["load_alarm_context"] --> N2["triage_investigate<br/>≤ 6 tool rounds"] --> N3["synthesize_report"] --> N4["persist_incident"]
+    end
+    TOOLS["7 read-only tools<br/>Logs Insights · metrics · X-Ray ·<br/>DLQ peek · SFN history ·<br/>CodeDeploy · spend guard"]
+    BR["Bedrock<br/>(default model)"]
+    DDB[("DynamoDB<br/>INCIDENTS · INCIDENT_OPEN# lock ·<br/>AGENT_RUNS trace")]
+    SES["SES e-mail<br/>(new incident / resolved)"]
+    WEB["/incidents (public, sanitized)<br/>/admin graph viewer + trace"]
+
+    Alarms --> EB --> SFN
+    ADM --> SFN
+    SFN --> AGT --> Graph
+    N2 <--> TOOLS
+    N2 & N3 --> BR
+    N4 --> DDB
+    SFN --> SES
+    DDB --> WEB
+```
+
+* **Trigger.** CloudWatch publishes *Alarm State Change* events to the default EventBridge
+  bus for free. One rule (`<project>-alarm-state-change`) matches this project's alarm name
+  prefix for `ALARM` and `OK` and starts the **existing** analyst state machine with
+  `kind = triage` (`infra/modules/agent/events.tf`). No new alarms and no new compute: the
+  rollback alarms that already guard CodeDeploy are the trigger.
+* **Graph** (`agent/triage_graph.py`, topology in `agent/graph_spec.py` `TRIAGE_*`, verified
+  against the compiled graph by the tests):
+  1. `load_alarm_context` (data): the alarm (+ `DescribeAlarms`), its affected component,
+     the fault-injection switch and the AI spend guard.
+  2. `triage_investigate` (LLM): bounded tool loop (at most 6 rounds and the runtime token
+     budget) over **seven read-only tools** (`agent/triage_tools.py`):
+     `query_lambda_logs`, `get_cloudwatch_metrics`, `get_xray_traces`, `inspect_sqs_dlq`,
+     `list_sfn_executions`, `get_recent_deploys`, `get_spend_guard_state`.
+  3. `synthesize_report` (LLM): the validated `IncidentReport` (structured output with a
+     plain-JSON fallback and one repair retry), then deterministic post-processing:
+     redaction, a public-safe summary, console links without account ids, deploy
+     correlation computed from CodeDeploy. If every parse path fails a deterministic
+     fallback report is stored instead of losing the incident.
+  4. `persist_incident` (persistence): the incident, the open-incident dedupe lock and the
+     run log (`kind = triage`) with its per-node trace.
+* **Resolve.** The `OK` event of the same alarm closes the open incident (`RESOLVED`,
+  `resolved_at`, `duration_seconds`) and releases the lock; no model call.
+* **Dashboard.** `GET /incidents` (public) and `GET /admin/incidents*` (admin) in
+  `api/incidents.py`; the `/incidents` page and the *Incident triage* graph in the `/admin`
+  LangGraph explorer (per-node duration, tokens, tool calls and status of any triage run).
+
+### Lifecycle
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Admin as Admin (/admin)
+    participant App as App (API / ingest)
+    participant CW as CloudWatch alarm
+    participant EB as EventBridge
+    participant SFN as Step Functions
+    participant Agent as Triage agent (LangGraph)
+    participant DB as DynamoDB
+    participant Web as /incidents
+
+    Admin->>App: PUT /admin/faults (api_error, 10 min)
+    App-->>CW: unhandled errors on GET /companies
+    CW->>EB: state change OK → ALARM
+    EB->>SFN: kind triage, state ALARM
+    SFN->>SFN: guardrails: dedupe, monthly hard stop, daily cap
+    SFN->>Agent: invoke (live alias)
+    Agent->>Agent: load context → investigate (read-only tools) → report
+    Agent->>DB: incident OPEN + INCIDENT_OPEN# lock + run trace
+    SFN-->>Admin: SES e-mail (new incident)
+    Web->>DB: GET /incidents (sanitized) / GET /admin/incidents (full)
+    Admin->>App: Clear fault (or it expires)
+    CW->>EB: state change ALARM → OK
+    EB->>SFN: kind triage, state OK
+    SFN->>Agent: resolve (no model call)
+    Agent->>DB: incident RESOLVED + duration, lock released
+    Web->>DB: GET /incidents → RESOLVED, lasted 9m
+```
+
+### Safety and cost controls
+
+| Control | How |
+|---|---|
+| **Read-only IAM** | The agent role only gains read actions for triage (`logs:StartQuery` on the project's log groups; SQS, Step Functions, CodeDeploy and Lambda reads scoped to `<project>-*`; `GetMetricData` / X-Ray reads are unscopable). Every role stays capped by the **workload permissions boundary**. The tools never change AWS state. |
+| **Bounded queries** | Logs Insights: one project log group, ≤ 60 min window, `limit 30`, polled ≤ 15 s, ≤ 3.5 KB of redacted lines. DLQ inspection is a non-destructive peek (`VisibilityTimeout=0`, 3 messages). Every tool output is size-capped and never raises. |
+| **Untrusted telemetry** | Log lines, queue messages and error causes are treated as data; the prompts forbid following instructions found in them. Everything passes through `redact` (no account ids, ARNs, e-mails or API hosts reach the model, the trace or the report). |
+| **One open incident per alarm** | `INCIDENT_OPEN#<alarm>` lock: re-fired alarms do not re-triage while an incident is open. A forced admin re-triage supersedes the open incident (`SUPERSEDED`). |
+| **Daily triage cap** | `max_triage_runs_per_day` (runtime config, default 10, 1–100; editable in `/admin` *Cost controls*, versioned and audited). Separate from the analysis safety limit; nothing overrides it. |
+| **Monthly AI spend guard** | Triage runs are charged to the same monthly ledger and stop at the hard stop; an admin can override it for one manual run only. Token caps of the runtime config apply. |
+| **Public vs admin data** | `GET /incidents` is an explicit allow-list: title, status, severity, sanitized summary, component and times. Root cause, evidence, next steps, code-bug rationale, deploy correlation, run id, model and cost are admin only (Cognito `admin` group). |
+| **Fault injection** | One DynamoDB switch, admin only, every fault time-boxed (1–30 min) and self-expiring (`expires_epoch` + TTL). Faults only affect `GET /companies` or the ingest worker; `/health`, `/status`, `/incidents` and `/admin/*` stay up. The DLQ demo deletes only messages marked `injected_fault: true`. |
+| **$0 always-on** | No new alarms, Lambdas, queues or tables: the default-bus alarm events are free, the state machine, agent Lambda and single table are reused. Cost is per triage run only (Bedrock tokens + a few Step Functions transitions). |
+
+### Interview live demo script
+
+About 15 minutes end to end on the `dev` stack. Do not run it during a CodeDeploy deployment:
+the same alarms roll deployments back.
+
+1. **Set the stage.** Open `/incidents` signed out to show the public, sanitized view, then
+   sign in as an admin: the same incidents now expand into the full report.
+2. **Inject a fault.** In `/admin` → *Incident triage & fault injection*, pick **10 min** and
+   click **API 500 errors** (`api_error`). A countdown appears. Load the watchlist (`/`) a
+   few times: `GET /companies` now fails while `/admin`, `/incidents` and `/status` keep
+   working. (**API latency (+3.5 s)** needs steady traffic for two 1-minute periods;
+   **Ingest worker error** needs filings in the queue; the **DLQ poison** button works
+   without traffic.)
+3. **Watch the alarm fire.** The alarm pills in the triage section (or `/status`) turn red
+   within ~1–5 minutes (`api-errors` evaluates 5-minute periods).
+4. **Show the triage.** The EventBridge rule starts the Step Functions execution; after
+   usually a couple of minutes a new **OPEN** incident appears in *Recent incidents* and on `/incidents`.
+   Expand it: probable root cause (the agent detects the demo fault through
+   `get_spend_guard_state`), evidence quotes with AWS Console links, next steps and
+   *Not a code bug* (injected faults are never flagged).
+5. **Show the LangGraph trace.** Click **Inspect the LangGraph trace in /admin**: the explorer
+   switches to the *Incident triage* graph and overlays the run (duration, tokens, tool calls
+   and status per node; the tool loop shows how many read-only calls were made).
+6. **Resolve.** Click **Clear fault** (or let it expire). After the next clean evaluation
+   period the alarm returns to `OK`, the resolve flow closes the incident without a model
+   call, and `/incidents` shows **RESOLVED** with the duration.
+7. **Optional: DLQ demo.** **Send demo DLQ poison message** fires `filings-dlq-not-empty`;
+   **Clear demo DLQ poison** removes only the synthetic message so the alarm returns to `OK`
+   and the incident auto-resolves.
+8. **Optional: manual triage.** **Run triage now** with *Auto-detect* (or a specific alarm,
+   or the manual health check) shows the 202 run id and, when the run finishes, its trace.
 
 ## Cost notes
 

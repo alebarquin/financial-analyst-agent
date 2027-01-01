@@ -110,6 +110,7 @@ export function resetStorage(): void {
 
 export interface FetchCall {
   url: string;
+  method: string;
   target: string | null;
   body: Record<string, unknown> | null;
   authorization: string | null;
@@ -138,6 +139,7 @@ g.fetch = async (input: string | URL, init: RequestInit = {}) => {
   const target = headers.get("X-Amz-Target");
   const call: FetchCall = {
     url: String(input),
+    method: init.method ?? "GET",
     target: target ? target.split(".").pop()! : null,
     body: typeof init.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : null,
     authorization: headers.get("Authorization"),
