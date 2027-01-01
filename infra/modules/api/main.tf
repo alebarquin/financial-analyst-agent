@@ -48,6 +48,13 @@ locals {
     "PUT /admin/faults"                  = true
     "POST /admin/faults/dlq-poison"      = true
     "POST /admin/faults/dlq-clear"       = true
+    # Remediation agent (GitHub Actions): queue a code-fix run for an incident
+    # and read the runs (JWT + admin group). The demo probe is public: it is
+    # idle (200) unless an admin enabled the time-boxed code_bug_demo switch.
+    "POST /admin/incidents/{incident_id}/remediate" = true
+    "GET /admin/remediations"                       = true
+    "GET /admin/remediations/{remediation_id}"      = true
+    "GET /demo/probe"                               = false
   }
 }
 

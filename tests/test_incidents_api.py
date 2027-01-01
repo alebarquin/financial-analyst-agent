@@ -178,7 +178,9 @@ def test_public_incidents_are_sanitized_and_newest_first(api):
             "opened_at",
             "resolved_at",
             "duration_seconds",
+            "remediation_status",
         }
+        assert item["remediation_status"] is None
     text = json.dumps(body)
     assert ACCOUNT not in text and "arn:" not in text and PROJECT not in text
     assert items[1]["title"] == "Failed filing ingestions"
@@ -206,6 +208,9 @@ ADMIN_ROUTES = [
     ("PUT", "/admin/faults", {"mode": "api_error"}),
     ("POST", "/admin/faults/dlq-poison", None),
     ("POST", "/admin/faults/dlq-clear", None),
+    ("POST", "/admin/incidents/inc-20261231100100-abc001/remediate", {}),
+    ("GET", "/admin/remediations", None),
+    ("GET", "/admin/remediations/rem-20261231120000-abcdef", None),
 ]
 
 
@@ -319,7 +324,7 @@ def test_manual_triage_explicit_alarm_override_and_fallback(api):
 def test_fault_switch_crud_and_auto_expiry(api, monkeypatch):
     code, body = call(api, "GET", "/admin/faults")
     assert code == 200 and body["active"] is False and body["mode"] == "off"
-    assert body["modes"] == ["off", "api_error", "api_latency", "ingest_error"]
+    assert body["modes"] == ["off", "api_error", "api_latency", "ingest_error", "code_bug_demo"]
     code, body = call(api, "PUT", "/admin/faults", {"mode": "api_latency", "note": "demo"})
     assert code == 200 and body["active"] is True and body["remaining_seconds"] == 600
     assert body["expires_at"] == "2026-12-31T12:10:00Z" and body["note"] == "demo"
@@ -446,3 +451,199 @@ def test_admin_config_exposes_all_graphs_and_keeps_graph(api):
     assert [g["kind"] for g in body["graphs"]] == ["filing", "transcript", "triage"]
     assert body["bounds"]["max_triage_runs_per_day"] == {"min": 1, "max": 100}
     assert body["config"]["max_triage_runs_per_day"] == 10
+
+
+# ---------------------------------------------------------------------------
+# Remediation (queue, runs, public / admin views)
+# ---------------------------------------------------------------------------
+def _remediation_items(api: ApiDeps) -> list[dict[str, Any]]:
+    return api.store.table.query(
+        KeyConditionExpression="PK = :pk", ExpressionAttributeValues={":pk": "REMEDIATIONS"}
+    )["Items"]
+
+
+def test_admin_queues_a_remediation_once(api):
+    item = put_incident(api, 1)
+    path = f"/admin/incidents/{item['incident_id']}/remediate"
+    code, body = call(api, "POST", path, {"override_budget": True})
+    assert code == 202
+    assert body["status"] == "PENDING" and body["trigger"] == "admin"
+    assert body["override_budget"] is True
+    assert body["model_id"] == "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+    assert body["branch"] == f"remediation/{item['incident_id']}"
+    (queued,) = _remediation_items(api)
+    assert queued["requested_by"] == "admin@example.com"
+    assert queued["remediation_id"] == body["remediation_id"]
+    # One per incident: a second request (or the triage agent) gets 409.
+    code, body = call(api, "POST", path, {})
+    assert code == 409 and body["error"] == "this incident already has a remediation"
+    assert len(_remediation_items(api)) == 1
+
+
+def test_remediation_request_validation(api):
+    item = put_incident(api, 1)
+    path = f"/admin/incidents/{item['incident_id']}/remediate"
+    for bad in (
+        {"model_id": "us.anthropic.claude-sonnet-5-5"},
+        {"model_id": "us.anthropic.claude-opus-4-1"},
+        {"model_id": catalog.DEFAULT_MODEL_ID},
+        {"override_budget": "yes"},
+        {"branch": "main"},
+        [],
+    ):
+        assert call(api, "POST", path, bad)[0] == 400, bad
+    assert call(api, "POST", "/admin/incidents/inc-20261231100100-fff999/remediate", {})[0] == 404
+    assert call(api, "POST", "/admin/incidents/not-an-id/remediate", {})[0] == 400
+    code, body = call(api, "POST", path, {"model_id": "us.anthropic.claude-sonnet-4-6"})
+    assert code == 202 and body["model_id"] == "us.anthropic.claude-sonnet-4-6"
+
+
+def test_remediation_request_rejects_the_disabled_haiku_5_5(api):
+    item = put_incident(api, 1)
+    path = f"/admin/incidents/{item['incident_id']}/remediate"
+    code, body = call(api, "POST", path, {"model_id": "us.anthropic.claude-haiku-5-5"})
+    assert code == 400
+    assert "not enabled on this account" in body["error"]
+    assert _remediation_items(api) == []  # nothing queued
+
+
+def test_admin_config_exposes_the_remediation_settings(api):
+    code, body = call(api, "GET", "/admin/ai/config")
+    assert code == 200
+    config = body["config"]
+    assert config["remediation_effort"] == "low"
+    assert config["remediation_max_turns"] == 15
+    assert config["remediation_max_tokens"] == 120_000
+    assert body["bounds"]["remediation_max_turns"] == {"min": 5, "max": 40}
+    assert body["bounds"]["remediation_max_tokens"] == {"min": 20_000, "max": 400_000}
+    assert body["remediation_efforts"] == ["low", "medium", "high"]
+    assert body["remediation_thinking_budgets"] == {"low": 0, "medium": 4000, "high": 10000}
+    (disabled,) = [m for m in body["remediation_models"] if not m["enabled"]]
+    assert disabled["model_id"] == "us.anthropic.claude-haiku-5-5"
+    assert set(disabled["estimated_run_cost_usd_by_effort"]) == {"low", "medium", "high"}
+    assert body["remediation_catalog"]["models"] == body["remediation_models"]
+
+
+def test_remediation_runs_and_monthly_usage_for_admins(api):
+    item = put_incident(api, 1)
+    _, queued = call(api, "POST", f"/admin/incidents/{item['incident_id']}/remediate", {})
+    api.store.table.put_item(
+        Item={"PK": "GUARDRAIL#REMEDIATION#2026-12", "SK": "GLOBAL", "count": 2}
+    )
+    code, body = call(api, "GET", "/admin/remediations")
+    assert code == 200
+    (run,) = body["remediations"]
+    assert run["remediation_id"] == queued["remediation_id"] and run["status"] == "PENDING"
+    assert "PK" not in run and "expires_at" not in run
+    assert body["usage"] == {
+        "month": "2026-12",
+        "count": 2,
+        "cap": 5,
+        "allowed_models": [
+            "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+            "us.anthropic.claude-sonnet-4-6",
+        ],
+        "default_model_id": "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "effort": "low",
+        "max_turns": 15,
+        "max_tokens": 120_000,
+        "estimated_run_cost_usd": 0.05775,
+    }
+    # The /admin remediation settings (model selector, effort, live cost).
+    models = {m["model_id"]: m for m in body["remediation_models"]}
+    assert list(models) == [
+        "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "us.anthropic.claude-sonnet-4-6",
+        "us.anthropic.claude-haiku-5-5",
+    ]
+    assert models["us.anthropic.claude-haiku-5-5"]["enabled"] is False
+    assert models["us.anthropic.claude-haiku-5-5"]["disabled_reason"] == (
+        "not enabled on this account"
+    )
+    assert models["us.anthropic.claude-sonnet-4-6"]["estimated_run_cost_usd_by_effort"] == {
+        "low": 0.1575,
+        "medium": 0.2475,
+        "high": 0.3675,
+    }
+    assert body["remediation_efforts"] == ["low", "medium", "high"]
+    assert body["remediation_thinking_budgets"] == {"low": 0, "medium": 4000, "high": 10000}
+    code, body = call(api, "GET", f"/admin/remediations/{queued['remediation_id']}")
+    assert code == 200 and body["remediation"]["incident_id"] == item["incident_id"]
+    assert call(api, "GET", "/admin/remediations/rem-20261231120000-000000")[0] == 404
+    assert call(api, "GET", "/admin/remediations/bogus")[0] == 400
+
+
+def _finish_pr(api: ApiDeps, remediation_id: str) -> None:
+    from financial_analyst.remediation import store
+
+    run = store.get_remediation(api.store.table, remediation_id)
+    store.claim_remediation(api.store.table, run, NOW)
+    store.complete_remediation(
+        api.store.table,
+        run,
+        status=store.PR_OPENED,
+        now=NOW,
+        pr_url="https://github.com/example-owner/example-repo/pull/9",
+        pr_number=9,
+        cost_usd=0.02,
+        error=None,
+        trace_summary={"turns": 2},
+    )
+
+
+def test_public_incidents_show_only_a_sanitized_remediation_status(api):
+    first = put_incident(api, 1)
+    put_incident(api, 2)
+    _, queued = call(api, "POST", f"/admin/incidents/{first['incident_id']}/remediate", {})
+    body = call(api, "GET", "/incidents", jwt=None)[1]
+    by_id = {i["incident_id"]: i for i in body["incidents"]}
+    assert by_id[first["incident_id"]]["remediation_status"] == "pending"
+    _finish_pr(api, queued["remediation_id"])
+    body = call(api, "GET", "/incidents", jwt=None)[1]
+    by_id = {i["incident_id"]: i for i in body["incidents"]}
+    assert by_id[first["incident_id"]]["remediation_status"] == "pr_opened"
+    assert [i["remediation_status"] for i in body["incidents"]].count(None) == 1
+    text = json.dumps(body)
+    for leaked in ("github.com", "pull/9", "remediation/", "rem-", "0.02", "trace_summary"):
+        assert leaked not in text, leaked
+
+
+def test_admin_incident_views_include_the_full_remediation_summary(api):
+    item = put_incident(api, 1)
+    _, queued = call(api, "POST", f"/admin/incidents/{item['incident_id']}/remediate", {})
+    _finish_pr(api, queued["remediation_id"])
+    expected = {
+        "remediation_id": queued["remediation_id"],
+        "status": "PR_OPENED",
+        "pr_number": 9,
+        "pr_url": "https://github.com/example-owner/example-repo/pull/9",
+        "branch": f"remediation/{item['incident_id']}",
+        "cost_usd": 0.02,
+        "updated_at": "2026-12-31T12:00:00Z",
+    }
+    (listed,) = call(api, "GET", "/admin/incidents")[1]["incidents"]
+    assert listed["remediation"] == expected
+    detail = call(api, "GET", f"/admin/incidents/{item['incident_id']}")[1]["incident"]
+    assert detail["remediation"] == expected
+    # An incident without a remediation shows null.
+    other = put_incident(api, 3)
+    detail = call(api, "GET", f"/admin/incidents/{other['incident_id']}")[1]["incident"]
+    assert detail["remediation"] is None
+
+
+def test_incident_map_is_used_when_the_run_is_not_in_the_recent_window(api):
+    put_incident(
+        api,
+        1,
+        remediation={
+            "remediation_id": "rem-20261101120000-abcdef",
+            "status": "PR_OPENED",
+            "pr_url": "javascript:alert(1)",
+            "pr_number": Decimal(3),
+        },
+    )
+    (public,) = call(api, "GET", "/incidents", jwt=None)[1]["incidents"]
+    assert public["remediation_status"] == "pr_opened"
+    (admin_view,) = call(api, "GET", "/admin/incidents")[1]["incidents"]
+    assert admin_view["remediation"]["pr_url"] is None  # never an unsafe link
+    assert admin_view["remediation"]["pr_number"] == 3

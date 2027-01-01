@@ -7,6 +7,8 @@
 #   SYSTEM        -> month-to-date cost cache
 #   CONFIG#AI / AUDIT#AI_CONFIG / DRY_RUN -> admin panel (runtime AI config
 #                    versions + audit log, dry-run status items)
+#   REMEDIATIONS / REMEDIATION_INCIDENT#<id> -> queue a remediation run + its
+#                    one-per-incident lock (one TransactWriteItems of two Puts)
 ###############################################################################
 data "aws_caller_identity" "current" {}
 
@@ -114,8 +116,11 @@ data "aws_iam_policy_document" "api" {
   }
 
   # Admin panel: config versions + CURRENT + audit entry (one
-  # TransactWriteItems, authorized per Put), the dry-run status items and the
-  # fault-injection switch (CONFIG#FAULT, PUT /admin/faults).
+  # TransactWriteItems, authorized per Put), the dry-run status items, the
+  # fault-injection switch (CONFIG#FAULT, PUT /admin/faults) and the
+  # remediation queue (POST /admin/incidents/{incident_id}/remediate: the run
+  # + the REMEDIATION_INCIDENT#<id> lock, Put only). StringLike for the lock
+  # prefix; every other value has no wildcard.
   statement {
     sid       = "AdminConfigWrites"
     effect    = "Allow"
@@ -123,9 +128,9 @@ data "aws_iam_policy_document" "api" {
     resources = [var.table_arn]
 
     condition {
-      test     = "ForAllValues:StringEquals"
+      test     = "ForAllValues:StringLike"
       variable = "dynamodb:LeadingKeys"
-      values   = ["CONFIG#AI", "AUDIT#AI_CONFIG", "DRY_RUN", "CONFIG#FAULT"]
+      values   = ["CONFIG#AI", "AUDIT#AI_CONFIG", "DRY_RUN", "CONFIG#FAULT", "REMEDIATIONS", "REMEDIATION_INCIDENT#*"]
     }
   }
 

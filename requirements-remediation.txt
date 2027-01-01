@@ -1,0 +1,8 @@
+# Remediation agent ONLY (.github/workflows/remediate.yml installs it on the
+# GitHub Actions runner next to requirements-dev.txt). NEVER installed into a
+# Lambda zip or the agent container image (Dockerfile.agent uses
+# requirements-agent.txt): src/financial_analyst/remediation/runner.py imports
+# claude_agent_sdk lazily. The SDK bundles the Claude Code CLI and talks to
+# Amazon Bedrock (CLAUDE_CODE_USE_BEDROCK=1) with the OIDC role's credentials.
+claude-agent-sdk>=0.2.0,<1.0.0
+boto3>=1.40.0

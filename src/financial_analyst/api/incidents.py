@@ -9,12 +9,17 @@
 * ``PUT  /admin/faults``                 admin: set a time-boxed fault (1..30 min) or ``off``
 * ``POST /admin/faults/dlq-poison``      admin: one synthetic message into the filings DLQ
 * ``POST /admin/faults/dlq-clear``       admin: delete ONLY the synthetic DLQ messages
+* ``POST /admin/incidents/{incident_id}/remediate``  admin: queue a code-fix run (202, 409)
+* ``GET  /admin/remediations``           admin: recent remediation runs + monthly usage
+* ``GET  /admin/remediations/{remediation_id}``  admin: one remediation run (trace, cost, PR)
 
 Items are written by the agent (``agent/triage_store.py``); the keys are
 duplicated here on purpose (the API zip never imports agent-only modules).
 The public view is an explicit allow-list: never the root cause, evidence,
 next steps, code-bug rationale, deploy correlation, run id, cost, model or any
-resource name or ARN. Responses never contain ARNs or account ids.
+resource name or ARN. Responses never contain ARNs or account ids. Of a
+remediation the public view shows ONLY ``remediation_status`` (``null`` |
+``"pending"`` | ``"pr_opened"``): never the PR, branch, errors, cost or trace.
 """
 
 from __future__ import annotations
@@ -29,6 +34,7 @@ from typing import Any
 from boto3.dynamodb.conditions import Attr, Key
 
 from financial_analyst import faults
+from financial_analyst.agent import catalog
 from financial_analyst.api import admin, service
 from financial_analyst.api.service import (
     AGENT_RUNS_PK,
@@ -38,6 +44,7 @@ from financial_analyst.api.service import (
     trace_view,
 )
 from financial_analyst.redact import redact
+from financial_analyst.remediation import store as remediation_store
 
 log = logging.getLogger(__name__)
 
@@ -155,8 +162,46 @@ def _incident_items(deps: ApiDeps, limit: int) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # Views
 # ---------------------------------------------------------------------------
-def public_incident_view(item: dict[str, Any], prefix: str) -> dict[str, Any]:
+def _remediation_runs(deps: ApiDeps) -> dict[str, dict[str, Any]]:
+    """incident_id -> newest remediation run (one Query of the recent runs)."""
+    try:
+        items = remediation_store.list_remediations(deps.store.table, remediation_store.LIST_MAX)
+    except Exception:  # never break the incident list
+        log.warning("remediation runs unreadable", exc_info=False)
+        return {}
+    return remediation_store.latest_by_incident(items)
+
+
+def remediation_summary(
+    item: dict[str, Any], runs: dict[str, dict[str, Any]] | None = None
+) -> dict[str, Any] | None:
+    """The run item (authoritative) else the compact map stored on the incident."""
+    run = (runs or {}).get(str(item.get("incident_id") or ""))
+    if run:
+        return remediation_store.summary_view(run)
+    stored = item.get("remediation")
+    if isinstance(stored, dict) and stored.get("remediation_id"):
+        return remediation_store.summary_view(stored)
+    return None
+
+
+def _admin_remediation_view(summary: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not summary:
+        return None
+    url = summary.get("pr_url")
+    safe = isinstance(url, str) and url.startswith("https://github.com/")
+    return {
+        **summary,
+        "pr_url": url if safe else None,
+        "branch": redact(summary.get("branch"), 120),
+    }
+
+
+def public_incident_view(
+    item: dict[str, Any], prefix: str, runs: dict[str, dict[str, Any]] | None = None
+) -> dict[str, Any]:
     """Allow-listed, redacted summary safe for the public dashboard."""
+    summary = remediation_summary(item, runs)
     item = _plain(item)
     label = _label(item, prefix)
     component = item.get("affected_component")
@@ -175,6 +220,7 @@ def public_incident_view(item: dict[str, Any], prefix: str) -> dict[str, Any]:
         "opened_at": item.get("opened_at") or item.get("started_at"),
         "resolved_at": item.get("resolved_at"),
         "duration_seconds": duration if isinstance(duration, int) else None,
+        "remediation_status": remediation_store.public_status((summary or {}).get("status")),
     }
 
 
@@ -196,8 +242,11 @@ def _evidence_view(evidence: Any) -> list[dict[str, Any]]:
     return out
 
 
-def admin_incident_view(item: dict[str, Any], prefix: str) -> dict[str, Any]:
+def admin_incident_view(
+    item: dict[str, Any], prefix: str, runs: dict[str, dict[str, Any]] | None = None
+) -> dict[str, Any]:
     """Full incident for admins (still redacted: no ARNs or account ids)."""
+    summary = remediation_summary(item, runs)
     item = _plain(item)
     view = {k: item.get(k) for k in ADMIN_FIELDS}
     for key in ("summary", "probable_root_cause", "code_bug_rationale", "deploy_correlation"):
@@ -212,6 +261,7 @@ def admin_incident_view(item: dict[str, Any], prefix: str) -> dict[str, Any]:
     view["evidence"] = _evidence_view(item.get("evidence"))
     view["alarm_label"] = _label(item, prefix)
     view["title"] = public_incident_view(item, prefix)["title"]
+    view["remediation"] = _admin_remediation_view(summary)
     return view
 
 
@@ -235,15 +285,17 @@ def list_public_incidents(deps: ApiDeps, query: dict[str, str]) -> dict[str, Any
     """``GET /incidents``."""
     limit = _limit(query)
     items = _incident_items(deps, limit)
-    return {"incidents": [public_incident_view(i, deps.project_prefix) for i in items]}
+    runs = _remediation_runs(deps) if items else {}
+    return {"incidents": [public_incident_view(i, deps.project_prefix, runs) for i in items]}
 
 
 def list_admin_incidents(deps: ApiDeps, query: dict[str, str]) -> dict[str, Any]:
     """``GET /admin/incidents``."""
     limit = _limit(query)
     items = _incident_items(deps, limit)
+    runs = _remediation_runs(deps) if items else {}
     return {
-        "incidents": [admin_incident_view(i, deps.project_prefix) for i in items],
+        "incidents": [admin_incident_view(i, deps.project_prefix, runs) for i in items],
         "triage_today": triage_today(deps, _now()),
         "triage_available": bool(deps.sfn and deps.analyst_state_machine_arn),
     }
@@ -266,8 +318,8 @@ def _find_run(deps: ApiDeps, run_id: str) -> dict[str, Any] | None:
     return None
 
 
-def get_admin_incident(deps: ApiDeps, incident_id: str) -> dict[str, Any]:
-    """``GET /admin/incidents/{incident_id}``: the incident + its run (trace)."""
+def _find_incident(deps: ApiDeps, incident_id: str) -> dict[str, Any]:
+    """The incident item (400 for a malformed id, 404 when missing)."""
     if not INCIDENT_ID_RE.match(incident_id or ""):
         raise ApiError(400, "invalid incident id")
     kwargs: dict[str, Any] = {
@@ -286,10 +338,32 @@ def get_admin_incident(deps: ApiDeps, incident_id: str) -> dict[str, Any]:
         kwargs["ExclusiveStartKey"] = resp["LastEvaluatedKey"]
     if item is None:
         raise ApiError(404, "incident not found")
+    return item
+
+
+def _incident_run(deps: ApiDeps, incident_id: str) -> dict[str, dict[str, Any]]:
+    """{incident_id: run} of the incident's remediation (via the one-per-incident lock)."""
+    table = deps.store.table
+    lock = remediation_store.get_lock(table, incident_id)
+    remediation_id = (lock or {}).get("remediation_id")
+    if not isinstance(remediation_id, str):
+        return {}
+    try:
+        run = remediation_store.get_remediation(table, remediation_id)
+    except remediation_store.RemediationValidationError:
+        return {}
+    return {incident_id: run} if run else {}
+
+
+def get_admin_incident(deps: ApiDeps, incident_id: str) -> dict[str, Any]:
+    """``GET /admin/incidents/{incident_id}``: the incident + its run (trace)."""
+    item = _find_incident(deps, incident_id)
     run_id = item.get("run_id")
     run = _find_run(deps, str(run_id)) if isinstance(run_id, str) and run_id else None
     return {
-        "incident": admin_incident_view(item, deps.project_prefix),
+        "incident": admin_incident_view(
+            item, deps.project_prefix, _incident_run(deps, incident_id)
+        ),
         "run": admin.admin_run_view(run) if run else None,
         "trace": trace_view(run.get("trace")) if run else [],
     }
@@ -470,3 +544,116 @@ def dlq_clear(deps: ApiDeps) -> dict[str, Any]:
             failed += 1
             log.warning("could not delete a demo DLQ message", exc_info=False)
     return {"deleted": deleted, "kept_real_messages": kept, "failed": failed}
+
+
+# ---------------------------------------------------------------------------
+# Remediation (code-fix PRs by the GitHub Actions remediation agent)
+# ---------------------------------------------------------------------------
+REMEDIATION_FIELDS = ("override_budget", "model_id")
+
+
+def remediation_usage(deps: ApiDeps, now: datetime) -> dict[str, Any]:
+    """This month's remediation count vs the cap, the allowed models and the run limits."""
+    config, _ = admin.active_config(deps)
+    usage = remediation_store.monthly_usage(deps.store.table, now)
+    return {
+        **usage,
+        "cap": config.max_remediations_per_month,
+        "allowed_models": list(catalog.REMEDIATION_MODEL_IDS),
+        "default_model_id": config.remediation_model_id,
+        "effort": config.remediation_effort,
+        "max_turns": config.remediation_max_turns,
+        "max_tokens": config.remediation_max_tokens,
+        "estimated_run_cost_usd": catalog.estimate_typical_remediation_cost_usd(
+            config.remediation_model_id, config.remediation_effort
+        ),
+    }
+
+
+def request_remediation(deps: ApiDeps, incident_id: str, body: Any, actor: str) -> dict[str, Any]:
+    """``POST /admin/incidents/{incident_id}/remediate``: queue a PENDING run (202).
+
+    Body ``{"override_budget"?: bool, "model_id"?: str}``. 409 when the incident
+    already has a remediation. The monthly cap and the AI hard stop are
+    enforced by the runner (GitHub Actions, every 15 minutes or on dispatch).
+    """
+    body = _object(body)
+    unknown = sorted(set(body) - set(REMEDIATION_FIELDS))
+    if unknown:
+        raise ApiError(400, f"unknown field(s): {', '.join(unknown)}")
+    override_budget = body.get("override_budget", False)
+    if not isinstance(override_budget, bool):
+        raise ApiError(400, "override_budget must be true or false")
+    model_id = body.get("model_id")
+    if model_id is not None and not catalog.is_remediation_model(model_id):
+        raise ApiError(400, catalog.remediation_model_error("model_id", model_id))
+    item = _find_incident(deps, incident_id)
+    if model_id is None:
+        config, _ = admin.active_config(deps)
+        model_id = config.remediation_model_id
+    try:
+        queued = remediation_store.enqueue_remediation(
+            deps.store.table,
+            _plain(item),
+            trigger="admin",
+            requested_by=actor,
+            override_budget=override_budget,
+            model_id=model_id,
+            now=_now(),
+            # The API role cannot update incident items: readers join the run.
+            attach_to_incident=False,
+        )
+    except remediation_store.RemediationExistsError as exc:
+        raise ApiError(
+            409,
+            "this incident already has a remediation",
+            [f"remediation_id: {exc.remediation_id}"] if exc.remediation_id else None,
+        ) from exc
+    except remediation_store.RemediationValidationError as exc:
+        raise ApiError(400, str(exc)) from exc
+    log.info(
+        "remediation queued",
+        extra={"remediation_id": queued["remediation_id"], "override_budget": override_budget},
+    )
+    return {
+        "remediation_id": queued["remediation_id"],
+        "incident_id": queued["incident_id"],
+        "status": queued["status"],
+        "trigger": queued["trigger"],
+        "model_id": queued["model_id"],
+        "override_budget": override_budget,
+        "branch": queued["branch"],
+    }
+
+
+def list_admin_remediations(deps: ApiDeps, query: dict[str, str]) -> dict[str, Any]:
+    """``GET /admin/remediations``."""
+    limit = _limit(query)
+    items = remediation_store.list_remediations(deps.store.table, limit)
+    return {
+        "remediations": [remediation_run_view(i) for i in items],
+        "usage": remediation_usage(deps, _now()),
+        **catalog.catalog_remediation_options(),
+    }
+
+
+def remediation_run_view(item: dict[str, Any]) -> dict[str, Any]:
+    view = remediation_store.run_view(item)
+    for key in ("summary", "error"):
+        if isinstance(view.get(key), str):
+            view[key] = redact(view[key], 2_000)
+    url = view.get("pr_url")
+    if not (isinstance(url, str) and url.startswith("https://github.com/")):
+        view["pr_url"] = None
+    return view
+
+
+def get_admin_remediation(deps: ApiDeps, remediation_id: str) -> dict[str, Any]:
+    """``GET /admin/remediations/{remediation_id}``."""
+    try:
+        item = remediation_store.get_remediation(deps.store.table, remediation_id)
+    except remediation_store.RemediationValidationError as exc:
+        raise ApiError(400, "invalid remediation id") from exc
+    if item is None:
+        raise ApiError(404, "remediation not found")
+    return {"remediation": remediation_run_view(item)}

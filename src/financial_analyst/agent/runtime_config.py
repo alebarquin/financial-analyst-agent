@@ -21,6 +21,14 @@ Cost controls (``ai_spend.py``, ``guardrails.py``) live here too:
 ``monthly_ai_hard_stop_usd`` (automatic analyses are skipped above it) and
 ``daily_analysis_safety_limit`` (anti-runaway cap on analyses per UTC day) and
 ``max_triage_runs_per_day`` (incident triage runs per UTC day, default 10).
+The remediation agent (GitHub Actions, ``financial_analyst/remediation``) reads
+``remediation_model_id`` (one of ``catalog.REMEDIATION_MODEL_IDS``, default
+Claude Haiku 4.5; disabled catalog entries such as Claude Haiku 5.5 are
+rejected), ``max_remediations_per_month`` (1..50, default 5),
+``remediation_effort`` (``low`` | ``medium`` | ``high`` -> ``MAX_THINKING_TOKENS``
+0 / 4,000 / 10,000), ``remediation_max_turns`` (5..40, default 15) and
+``remediation_max_tokens`` (input + output tokens per run, 20,000..400,000,
+default 120,000).
 The retired daily caps ``max_analyses_per_day`` / ``max_analyses_per_company_per_day``
 (``LEGACY_FIELDS``) are accepted and ignored, so versions saved with them still
 load and roll back, and their old values (20 / 3) never limit analyses again.
@@ -63,6 +71,11 @@ BOUNDS: dict[str, tuple[int, int]] = {
     "daily_analysis_safety_limit": (1, 1_000),
     # Incident triage runs (kind triage) per UTC day: a separate, small counter.
     "max_triage_runs_per_day": (1, 100),
+    # Remediation agent runs (code-fix PRs) per UTC calendar month.
+    "max_remediations_per_month": (1, 50),
+    # Claude Agent SDK ``max_turns`` and the input + output token budget of one run.
+    "remediation_max_turns": (5, 40),
+    "remediation_max_tokens": (20_000, 400_000),
 }
 DEFAULT_CAPS: dict[str, int] = {
     "max_output_tokens": 2_048,
@@ -70,6 +83,9 @@ DEFAULT_CAPS: dict[str, int] = {
     "max_tool_iterations": 4,
     "daily_analysis_safety_limit": 200,
     "max_triage_runs_per_day": 10,
+    "max_remediations_per_month": 5,
+    "remediation_max_turns": 15,
+    "remediation_max_tokens": 120_000,
 }
 # Monthly AI spend thresholds in USD (UTC calendar month), cents precision.
 USD_BOUNDS: dict[str, tuple[float, float]] = {
@@ -85,6 +101,11 @@ COST_FIELDS = (
     "monthly_ai_hard_stop_usd",
     "daily_analysis_safety_limit",
     "max_triage_runs_per_day",
+    "remediation_model_id",
+    "max_remediations_per_month",
+    "remediation_effort",
+    "remediation_max_turns",
+    "remediation_max_tokens",
 )
 # Retired daily caps (20 / day, 3 / company / day): ignored wherever they appear.
 LEGACY_FIELDS = ("max_analyses_per_day", "max_analyses_per_company_per_day")
@@ -99,6 +120,11 @@ EDITABLE_FIELDS = (
     "monthly_ai_hard_stop_usd",
     "daily_analysis_safety_limit",
     "max_triage_runs_per_day",
+    "remediation_model_id",
+    "max_remediations_per_month",
+    "remediation_effort",
+    "remediation_max_turns",
+    "remediation_max_tokens",
     "enabled_nodes",
     "node_overrides",
     "note",
@@ -171,6 +197,11 @@ class RuntimeAIConfig:
     monthly_ai_hard_stop_usd: float = DEFAULT_USD["monthly_ai_hard_stop_usd"]
     daily_analysis_safety_limit: int = DEFAULT_CAPS["daily_analysis_safety_limit"]
     max_triage_runs_per_day: int = DEFAULT_CAPS["max_triage_runs_per_day"]
+    remediation_model_id: str = catalog.DEFAULT_REMEDIATION_MODEL_ID
+    max_remediations_per_month: int = DEFAULT_CAPS["max_remediations_per_month"]
+    remediation_effort: str = catalog.DEFAULT_REMEDIATION_EFFORT
+    remediation_max_turns: int = DEFAULT_CAPS["remediation_max_turns"]
+    remediation_max_tokens: int = DEFAULT_CAPS["remediation_max_tokens"]
     enabled_nodes: dict[str, bool] = field(default_factory=default_enabled_nodes)
     node_overrides: dict[str, NodeConfigOverride] = field(default_factory=dict)
     updated_at: str | None = None
@@ -221,6 +252,11 @@ class RuntimeAIConfig:
             "monthly_ai_hard_stop_usd": self.monthly_ai_hard_stop_usd,
             "daily_analysis_safety_limit": self.daily_analysis_safety_limit,
             "max_triage_runs_per_day": self.max_triage_runs_per_day,
+            "remediation_model_id": self.remediation_model_id,
+            "max_remediations_per_month": self.max_remediations_per_month,
+            "remediation_effort": self.remediation_effort,
+            "remediation_max_turns": self.remediation_max_turns,
+            "remediation_max_tokens": self.remediation_max_tokens,
             "enabled_nodes": {n: self.node_enabled(n) for n in graph_spec.OPTIONAL_NODES},
             "node_overrides": {
                 n: o.as_dict() for n, o in sorted(self.node_overrides.items()) if not o.is_empty()
@@ -292,6 +328,21 @@ def _model(errors: list[str], name: str, value: Any, *, required: bool) -> str |
             f"{name} must be one of the allowlisted models: {', '.join(catalog.MODEL_IDS)}"
         )
         return None
+    return str(value)
+
+
+def _remediation_model(errors: list[str], value: Any) -> str:
+    """An ENABLED remediation model (disabled catalog entries are rejected)."""
+    if not catalog.is_remediation_model(value):
+        errors.append(catalog.remediation_model_error("remediation_model_id", value))
+        return catalog.DEFAULT_REMEDIATION_MODEL_ID
+    return str(value)
+
+
+def _remediation_effort(errors: list[str], value: Any) -> str:
+    if value not in catalog.REMEDIATION_EFFORTS:
+        errors.append(f"remediation_effort must be one of {', '.join(catalog.REMEDIATION_EFFORTS)}")
+        return catalog.DEFAULT_REMEDIATION_EFFORT
     return str(value)
 
 
@@ -422,6 +473,12 @@ def parse_config(data: Any, *, trusted: bool = False) -> RuntimeAIConfig:
             required=True,
         )
         or catalog.DEFAULT_EFFORT,
+        remediation_model_id=_remediation_model(
+            errors, data.get("remediation_model_id", catalog.DEFAULT_REMEDIATION_MODEL_ID)
+        ),
+        remediation_effort=_remediation_effort(
+            errors, data.get("remediation_effort", catalog.DEFAULT_REMEDIATION_EFFORT)
+        ),
         enabled_nodes=_enabled_nodes(errors, data.get("enabled_nodes")),
         node_overrides=_node_overrides(errors, data.get("node_overrides")),
         note=_opt_text(errors, "note", data.get("note"), NOTE_MAX_CHARS),

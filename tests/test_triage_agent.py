@@ -677,3 +677,123 @@ def test_triage_emails_are_escaped_and_redacted():
     assert email_report.triage_subject(incident, resolved=True).endswith("after 1h 5m")
     disabled = email_report.send_triage_report(None, incident, enabled=False, address="")
     assert disabled == {"sent": False, "reason": "disabled"}
+
+
+# ---------------------------------------------------------------------------
+# code_bug_demo + automatic remediation queue
+# ---------------------------------------------------------------------------
+def _remediations(aws) -> list[dict[str, Any]]:
+    return aws["table"].query(
+        KeyConditionExpression="PK = :pk", ExpressionAttributeValues={":pk": "REMEDIATIONS"}
+    )["Items"]
+
+
+def _zero_division_logs(clients: dict[str, MagicMock]) -> None:
+    clients["logs"].get_query_results.return_value = {
+        "status": "Complete",
+        "results": [
+            [
+                {"field": "@timestamp", "value": "2026-12-31 11:58:00"},
+                {
+                    "field": "@message",
+                    "value": '{"errorMessage": "division by zero", "errorType": '
+                    '"ZeroDivisionError", "stackTrace": ["  File \\"/var/task/'
+                    'financial_analyst/api/demo_probe.py\\", line 41, in '
+                    'evaluate_demo_snapshot"]}',
+                },
+            ]
+        ],
+    }
+
+
+def test_code_bug_demo_exception_is_a_code_bug_and_queues_a_remediation(aws):
+    faults.set_fault(aws["table"], faults.CODE_BUG_DEMO, 10, actor="admin", now=NOW)
+    clients = fake_clients()
+    _zero_division_logs(clients)
+    # Even when a small model misreads the switch as an injected fault.
+    model = FakeChatModel(
+        investigation_script(),
+        structured_outcome=structured_ok(looks_like_code_bug=False, code_bug_rationale="fault"),
+    )
+    final, _, _ = run_graph(aws, model, clients=clients)
+    incident = final["incident"]
+    assert incident["looks_like_code_bug"] is True
+    assert "code_bug_demo" in incident["code_bug_rationale"]
+    assert incident["fault_mode"] == "code_bug_demo"
+    (queued,) = _remediations(aws)
+    assert queued["status"] == "PENDING" and queued["trigger"] == "auto"
+    assert queued["requested_by"] == "triage-agent"
+    assert queued["incident_id"] == incident["incident_id"]
+    assert queued["model_id"] == "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+    assert queued["branch"] == f"remediation/{incident['incident_id']}"
+    assert incident["remediation"] == {
+        "remediation_id": queued["remediation_id"],
+        "status": "PENDING",
+    }
+    (item,) = incidents(aws)
+    assert item["remediation"]["remediation_id"] == queued["remediation_id"]
+    assert item["remediation"]["status"] == "PENDING"
+    lock = aws["table"].get_item(
+        Key={"PK": f"REMEDIATION_INCIDENT#{incident['incident_id']}", "SK": "CURRENT"}
+    )["Item"]
+    assert lock["remediation_id"] == queued["remediation_id"]
+    (run,) = runs(aws)
+    assert f"remediation {queued['remediation_id']} queued" in run["trace"][-1]["detail"]
+
+
+def test_code_bug_demo_without_a_code_exception_keeps_the_model_verdict(aws):
+    faults.set_fault(aws["table"], faults.CODE_BUG_DEMO, 10, actor="admin", now=NOW)
+    model = FakeChatModel(
+        investigation_script(), structured_outcome=structured_ok(looks_like_code_bug=False)
+    )
+    final, _, _ = run_graph(aws, model)  # logs show only the injected RuntimeError
+    assert final["incident"]["looks_like_code_bug"] is False
+    assert _remediations(aws) == [] and "remediation" not in incidents(aws)[0]
+
+
+def test_code_bug_report_without_a_fault_queues_a_remediation(aws):
+    model = FakeChatModel(investigation_script(), structured_outcome=structured_ok())
+    final, _, _ = run_graph(aws, model)
+    assert final["incident"]["looks_like_code_bug"] is True
+    (queued,) = _remediations(aws)
+    assert final["incident"]["remediation"]["remediation_id"] == queued["remediation_id"]
+
+
+@pytest.mark.parametrize("mode", [faults.API_ERROR, faults.API_LATENCY, faults.INGEST_ERROR])
+def test_synthetic_faults_never_queue_a_remediation(aws, mode):
+    faults.set_fault(aws["table"], mode, 10, actor="admin", now=NOW)
+    clients = fake_clients()
+    _zero_division_logs(clients)  # even with a real-looking exception in the logs
+    model = FakeChatModel(investigation_script(), structured_outcome=structured_ok())
+    final, _, _ = run_graph(aws, model, clients=clients)
+    assert final["incident"]["looks_like_code_bug"] is False
+    assert _remediations(aws) == []
+
+
+def test_no_code_bug_no_remediation(aws):
+    model = FakeChatModel(
+        investigation_script(), structured_outcome=structured_ok(looks_like_code_bug=False)
+    )
+    final, _, _ = run_graph(aws, model)
+    assert "remediation" not in final["incident"] and _remediations(aws) == []
+
+
+def test_remediation_enqueue_failure_never_fails_the_incident(aws, monkeypatch):
+    def boom(*_a: Any, **_k: Any) -> Any:
+        raise RuntimeError("throttled")
+
+    monkeypatch.setattr(tg.remediation_store, "enqueue_remediation", boom)
+    model = FakeChatModel(investigation_script(), structured_outcome=structured_ok())
+    final, _, _ = run_graph(aws, model)
+    assert final["incident"]["remediation"] is None and len(incidents(aws)) == 1
+
+
+def test_code_exception_detection():
+    assert tg.code_exception_in([{"output": "ZeroDivisionError: division by zero"}])
+    assert tg.code_exception_in([{"output": "TypeError: unsupported operand"}])
+    assert not tg.code_exception_in([{"output": "RuntimeError: Injected fault: x"}])
+    assert not tg.code_exception_in(
+        [{"output": "Injected fault: simulated API failure ValueError"}]
+    )
+    assert not tg.code_exception_in([{"output": "Task timed out after 30 seconds"}])
+    assert not tg.code_exception_in(None)

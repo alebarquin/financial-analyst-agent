@@ -5,18 +5,23 @@ Routes (see infra/modules/api):
 * public:        GET /health, /companies, /companies/{ticker}, /search/tickers, /status,
                  /deployments, /companies/{ticker}/analyses, /agent/runs,
                  /companies/{ticker}/transcripts, /companies/{ticker}/transcripts/{quarter},
-                 /companies/{ticker}/guidance, /incidents (sanitized incident summaries)
+                 /companies/{ticker}/guidance, /incidents (sanitized incident summaries),
+                 /demo/probe (the "inject code bug" demo, idle unless code_bug_demo)
 * JWT (Cognito): POST /companies, DELETE /companies/{ticker},
                  POST /companies/{ticker}/analyze (starts the AI analyst;
                  ``override_budget`` requires the ``admin`` group)
 * JWT + admin group: /admin/ai/* (admin panel, see ``admin.py``), /admin/incidents*
-                 and /admin/faults* (incident triage + fault injection, ``incidents.py``)
+                 and /admin/faults* (incident triage + fault injection, ``incidents.py``),
+                 /admin/incidents/{incident_id}/remediate and /admin/remediations*
+                 (remediation agent queue and runs, ``incidents.py``)
 
 Fault injection (``faults.py``): while an admin switch is active, ONLY
 ``GET /companies`` fails (``api_error``: an unhandled exception, so the Lambda
 ``Errors`` metric and the ``api-errors`` alarm count it) or slows down
 (``api_latency``). ``/health``, ``/status``, ``/incidents`` and ``/admin/*``
-are never affected.
+are never affected. ``code_bug_demo`` affects ONLY ``GET /demo/probe``
+(``demo_probe.py``): a genuine ``ZeroDivisionError`` escapes as an unhandled
+Lambda error.
 
 API Gateway enforces the JWT authorizer; the handler additionally refuses the
 write routes when the request carries no verified JWT claims (defense in depth
@@ -42,7 +47,7 @@ from functools import lru_cache
 from typing import Any
 
 from financial_analyst import config, faults
-from financial_analyst.api import admin, incidents, service, transcripts
+from financial_analyst.api import admin, demo_probe, incidents, service, transcripts
 from financial_analyst.api.service import ApiDeps, ApiError
 from financial_analyst.ingest.runtime import Settings
 from financial_analyst.ingest.store import Store, json_default
@@ -241,6 +246,25 @@ def _admin_dlq_clear(deps, event, params):
     return 200, incidents.dlq_clear(deps)
 
 
+def _admin_request_remediation(deps, event, params):
+    actor = admin.require_admin(event)
+    return 202, incidents.request_remediation(deps, params["incident_id"], _body(event), actor)
+
+
+def _admin_list_remediations(deps, event, params):
+    admin.require_admin(event)
+    return 200, incidents.list_admin_remediations(deps, _query(event))
+
+
+def _admin_get_remediation(deps, event, params):
+    admin.require_admin(event)
+    return 200, incidents.get_admin_remediation(deps, params["remediation_id"])
+
+
+def _demo_probe(deps, event, params):
+    return 200, demo_probe.run_probe(deps.store.table, service._now())
+
+
 ROUTES: list[tuple[str, re.Pattern[str], Handler]] = [
     ("GET", re.compile(r"^/health$"), _health),
     ("GET", re.compile(r"^/companies$"), _list_companies),
@@ -276,10 +300,24 @@ ROUTES: list[tuple[str, re.Pattern[str], Handler]] = [
     ("PUT", re.compile(r"^/admin/faults$"), _admin_put_faults),
     ("POST", re.compile(r"^/admin/faults/dlq-poison$"), _admin_dlq_poison),
     ("POST", re.compile(r"^/admin/faults/dlq-clear$"), _admin_dlq_clear),
+    (
+        "POST",
+        re.compile(r"^/admin/incidents/(?P<incident_id>[^/]+)/remediate$"),
+        _admin_request_remediation,
+    ),
+    ("GET", re.compile(r"^/admin/remediations$"), _admin_list_remediations),
+    (
+        "GET",
+        re.compile(r"^/admin/remediations/(?P<remediation_id>[^/]+)$"),
+        _admin_get_remediation,
+    ),
+    ("GET", re.compile(r"^/demo/probe$"), _demo_probe),
 ]
 
 # The only route the fault-injection switch affects (see faults.py).
 FAULT_ROUTE = ("GET", "/companies")
+# The only route the code_bug_demo switch affects (see demo_probe.py).
+DEMO_PROBE_ROUTE = ("GET", demo_probe.PROBE_PATH)
 
 
 def _route(method: str, path: str) -> tuple[Handler, dict[str, str]]:
@@ -309,10 +347,18 @@ def handle(event: Any, deps: ApiDeps) -> dict[str, Any]:
         # Outside the try on purpose: an injected api_error must escape as an
         # unhandled Lambda error (the api-errors alarm counts Lambda Errors).
         faults.apply_api_fault(deps.store.table, now=service._now())
+    probe: dict[str, Any] | None = None
+    if (method, path) == DEMO_PROBE_ROUTE:
+        # Outside the try on purpose: while code_bug_demo is active the real
+        # ZeroDivisionError must escape as an unhandled Lambda error.
+        probe = demo_probe.run_probe(deps.store.table, service._now())
     try:
-        fn, params = _route(method, path)
-        params.update(event.get("pathParameters") or {})
-        status, payload = fn(deps, event, params)
+        if probe is not None:
+            status, payload = 200, probe
+        else:
+            fn, params = _route(method, path)
+            params.update(event.get("pathParameters") or {})
+            status, payload = fn(deps, event, params)
     except ApiError as exc:
         status, payload = exc.status, {"error": exc.message}
         if exc.details:

@@ -4,6 +4,7 @@ One DynamoDB item, ``CONFIG#FAULT`` / ``ACTIVE``, written only by the admin
 API (``PUT /admin/faults``):
 
 * ``mode``              ``off`` | ``api_error`` | ``api_latency`` | ``ingest_error``
+                        | ``code_bug_demo``
 * ``expires_at``        ISO UTC end of the fault window
 * ``expires_epoch``     the same instant as epoch seconds (what is checked)
 * ``ttl``               the same epoch (auto-expiry attribute of the item)
@@ -21,6 +22,11 @@ Where the faults apply (kept deliberately narrow):
   ``/status``, ``/incidents`` or ``/admin/*``, so CodeDeploy health checks,
   the status page and the admin controls keep working).
 * ``ingest_error``: the ingest Lambda (SQS batches).
+* ``code_bug_demo``: ``GET /demo/probe`` only (``api/demo_probe.py``). Unlike
+  the synthetic modes above, nothing is raised on purpose here: the probe feeds
+  a zero-revenue snapshot into real application code that has a genuine bug
+  (an unguarded division), so the triage agent may flag it as a code bug and
+  the remediation agent can propose a fix. It auto-reverts like every fault.
 
 Standard library + boto3 only (shipped in the zip Lambdas).
 """
@@ -43,7 +49,10 @@ OFF = "off"
 API_ERROR = "api_error"
 API_LATENCY = "api_latency"
 INGEST_ERROR = "ingest_error"
-MODES = (OFF, API_ERROR, API_LATENCY, INGEST_ERROR)
+CODE_BUG_DEMO = "code_bug_demo"
+MODES = (OFF, API_ERROR, API_LATENCY, INGEST_ERROR, CODE_BUG_DEMO)
+# Modes that raise a deliberate, synthetic error: never a code bug.
+SYNTHETIC_MODES = frozenset({API_ERROR, API_LATENCY, INGEST_ERROR})
 
 MIN_DURATION_MINUTES = 1
 MAX_DURATION_MINUTES = 30

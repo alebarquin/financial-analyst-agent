@@ -201,6 +201,8 @@ def get_config(deps: ApiDeps) -> dict[str, Any]:
         "source": source,
         "builtin_default": _builtin(deps).as_dict(),
         "catalog": catalog.catalog_view(),
+        "remediation_catalog": catalog.remediation_catalog_view(),
+        **catalog.catalog_remediation_options(),
         "bounds": {
             k: {"min": low, "max": high} for k, (low, high) in (BOUNDS | USD_BOUNDS).items()
         },

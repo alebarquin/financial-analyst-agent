@@ -526,3 +526,174 @@ def test_dry_run_model_errors_are_recorded(runtime, aws):
 def test_dry_run_id_is_validated(runtime):
     with pytest.raises(handler.BadRequestError, match="dry_run_id"):
         handler.handler({"action": "dry_run", "ticker": "AAPL", "dry_run_id": "../x"})
+
+
+# ---------------------------------------------------------------------------
+# Remediation agent settings
+# ---------------------------------------------------------------------------
+def test_remediation_settings_defaults_and_validation():
+    from financial_analyst.agent import catalog as cat
+    from financial_analyst.agent import runtime_config as rc
+
+    default = rc.RuntimeAIConfig()
+    assert default.remediation_model_id == "us.anthropic.claude-haiku-4-5-20251001-v1:0"
+    assert default.max_remediations_per_month == 5
+    assert rc.BOUNDS["max_remediations_per_month"] == (1, 50)
+    editable = default.editable_dict()
+    assert editable["remediation_model_id"] == cat.DEFAULT_REMEDIATION_MODEL_ID
+    assert editable["max_remediations_per_month"] == 5
+    ok = rc.parse_config(
+        {"remediation_model_id": "us.anthropic.claude-sonnet-4-6", "max_remediations_per_month": 50}
+    )
+    assert ok.remediation_model_id == "us.anthropic.claude-sonnet-4-6"
+    assert ok.max_remediations_per_month == 50
+    for bad in (
+        {"remediation_model_id": "us.anthropic.claude-sonnet-5-5"},
+        {"remediation_model_id": "us.anthropic.claude-haiku-5-5"},
+        {"remediation_model_id": "us.amazon.nova-micro-v1:0"},
+        {"max_remediations_per_month": 0},
+        {"max_remediations_per_month": 51},
+        {"max_remediations_per_month": 5.0},
+        {"max_remediations_per_month": True},
+    ):
+        with pytest.raises(rc.ConfigValidationError):
+            rc.parse_config(bad)
+    # The remediation models never leak into the analyst / triage allowlist.
+    with pytest.raises(rc.ConfigValidationError):
+        rc.parse_config({"default_model_id": "us.anthropic.claude-sonnet-4-6"})
+    changes = rc.diff_configs(default, ok)
+    assert {c["field"] for c in changes} == {"remediation_model_id", "max_remediations_per_month"}
+    assert {"remediation_model_id", "max_remediations_per_month"} <= set(rc.COST_FIELDS)
+
+
+def test_remediation_catalog_lists_haiku_5_5_disabled():
+    from financial_analyst.agent import catalog as cat
+
+    assert cat.REMEDIATION_MODEL_IDS == (
+        "us.anthropic.claude-haiku-4-5-20251001-v1:0",
+        "us.anthropic.claude-sonnet-4-6",
+    )
+    assert [m.model_id for m in cat.REMEDIATION_MODELS] == [
+        *cat.REMEDIATION_MODEL_IDS,
+        "us.anthropic.claude-haiku-5-5",
+    ]
+    haiku_55 = cat.REMEDIATION_MODELS_BY_ID["us.anthropic.claude-haiku-5-5"]
+    assert haiku_55.enabled is False
+    assert haiku_55.disabled_reason == "not enabled on this account"
+    assert not cat.is_remediation_model("us.anthropic.claude-haiku-5-5")
+    # Its catalog price (the analyst catalog) is kept so it can be enabled later.
+    assert cat.REMEDIATION_PRICING[haiku_55.model_id] == cat.pricing(haiku_55.model_id)
+    # The analyst / triage allowlist is untouched.
+    assert len(cat.MODEL_IDS) == 6 and "us.anthropic.claude-sonnet-4-6" not in cat.MODEL_IDS
+    assert cat.remediation_model_error("model_id", haiku_55.model_id) == (
+        "model_id us.anthropic.claude-haiku-5-5 is not enabled on this account"
+    )
+
+
+def test_estimated_remediation_run_cost_by_effort():
+    from financial_analyst.agent import catalog as cat
+
+    haiku, sonnet = cat.REMEDIATION_MODEL_IDS
+    assert cat.REMEDIATION_EFFORTS == ("low", "medium", "high")
+    assert cat.DEFAULT_REMEDIATION_EFFORT == "low"
+    assert cat.REMEDIATION_THINKING_BUDGETS == {"low": 0, "medium": 4000, "high": 10000}
+    # low: 35k in / 3.5k out; medium: 45k / 7.5k; high: 55k / 13.5k.
+    assert cat.estimate_typical_remediation_cost_usd(haiku) == 0.05775
+    assert cat.estimate_typical_remediation_cost_usd(haiku, "medium") == 0.09075
+    assert cat.estimate_typical_remediation_cost_usd(haiku, "high") == 0.13475
+    assert cat.estimate_typical_remediation_cost_usd(sonnet, "high") == 0.3675
+    with pytest.raises(ValueError):
+        cat.estimate_typical_remediation_cost_usd(haiku, "max")
+    with pytest.raises(cat.UnknownModelError):
+        cat.estimate_typical_remediation_cost_usd("us.amazon.nova-micro-v1:0")
+    view = cat.remediation_catalog_view()
+    by_id = {m["model_id"]: m for m in view["models"]}
+    assert by_id[haiku]["estimated_run_cost_usd_by_effort"] == {
+        "low": 0.05775,
+        "medium": 0.09075,
+        "high": 0.13475,
+    }
+    assert by_id[haiku]["enabled"] is True and by_id[haiku]["disabled_reason"] is None
+    assert by_id[haiku]["default"] is True and by_id[haiku]["budget_warning"] is False
+    assert by_id[sonnet]["budget_warning"] is True
+    disabled = by_id["us.anthropic.claude-haiku-5-5"]
+    assert disabled["enabled"] is False
+    assert disabled["disabled_reason"] == "not enabled on this account"
+    assert set(disabled["estimated_run_cost_usd_by_effort"]) == {"low", "medium", "high"}
+    assert view["efforts"] == ["low", "medium", "high"]
+    assert view["thinking_budgets"] == {"low": 0, "medium": 4000, "high": 10000}
+
+
+def test_remediation_effort_turns_and_tokens_are_validated():
+    from financial_analyst.agent import runtime_config as rc
+
+    default = rc.RuntimeAIConfig()
+    assert default.remediation_effort == "low"
+    assert default.remediation_max_turns == 15
+    assert default.remediation_max_tokens == 120_000
+    assert rc.BOUNDS["remediation_max_turns"] == (5, 40)
+    assert rc.BOUNDS["remediation_max_tokens"] == (20_000, 400_000)
+    data = default.as_dict()
+    assert (data["remediation_effort"], data["remediation_max_turns"]) == ("low", 15)
+    assert data["remediation_max_tokens"] == 120_000
+    ok = rc.parse_config(
+        {
+            "remediation_effort": "high",
+            "remediation_max_turns": 40,
+            "remediation_max_tokens": 20_000,
+        }
+    )
+    assert ok.remediation_effort == "high"
+    assert (ok.remediation_max_turns, ok.remediation_max_tokens) == (40, 20_000)
+    for edge in ({"remediation_max_turns": 5}, {"remediation_max_tokens": 400_000}):
+        rc.parse_config(edge)
+    for bad in (
+        {"remediation_effort": "max"},
+        {"remediation_effort": None},
+        {"remediation_effort": "LOW"},
+        {"remediation_max_turns": 4},
+        {"remediation_max_turns": 41},
+        {"remediation_max_turns": 15.0},
+        {"remediation_max_turns": "15"},
+        {"remediation_max_tokens": 19_999},
+        {"remediation_max_tokens": 400_001},
+        {"remediation_max_tokens": True},
+    ):
+        with pytest.raises(rc.ConfigValidationError):
+            rc.parse_config(bad)
+    with pytest.raises(rc.ConfigValidationError, match="not enabled on this account"):
+        rc.parse_config({"remediation_model_id": "us.anthropic.claude-haiku-5-5"})
+    changes = rc.diff_configs(default, ok)
+    assert {c["field"] for c in changes} == {
+        "remediation_effort",
+        "remediation_max_turns",
+        "remediation_max_tokens",
+    }
+    assert {"remediation_effort", "remediation_max_turns", "remediation_max_tokens"} <= set(
+        rc.COST_FIELDS
+    )
+
+
+def test_remediation_limits_are_versioned_and_audited(aws):
+    from financial_analyst.agent import runtime_config as rc
+
+    config_store = RuntimeConfigStore(aws["table"])
+    draft = parse_config(
+        {"remediation_effort": "medium", "remediation_max_turns": 25, "note": "more room"}
+    )
+    v1, audit = config_store.save(draft, actor="admin@example.com", base=RuntimeAIConfig(), now=NOW)
+    assert v1.version == 1
+    assert {c["field"] for c in audit["changes"]} == {
+        "remediation_effort",
+        "remediation_max_turns",
+    }
+    current = config_store.current()
+    assert current is not None
+    assert (current.remediation_effort, current.remediation_max_turns) == ("medium", 25)
+    assert current.remediation_max_tokens == 120_000
+    # Versions saved before these fields existed inherit the ACTIVE limits on rollback.
+    aws["table"].put_item(
+        Item={"PK": rc.CONFIG_PK, "SK": rc.version_sk(7), "version": 7, "note": "old"}
+    )
+    rolled, _ = config_store.rollback(7, actor="admin@example.com", base=current, now=NOW)
+    assert (rolled.remediation_effort, rolled.remediation_max_turns) == ("medium", 25)
