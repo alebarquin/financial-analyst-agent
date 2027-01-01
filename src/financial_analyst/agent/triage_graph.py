@@ -95,6 +95,10 @@ ALARM_COMPONENTS = {
     "agent-errors": "agent",
     "filings-dlq-not-empty": "filings-dlq",
     "transcripts-dlq-not-empty": "transcripts-dlq",
+    # SLO alarms (infra/modules/slo): incident triggers only, never rollback alarms.
+    "slo-api-availability-fast-burn": "api",
+    "slo-api-availability-slow-burn": "api",
+    "slo-ingestion-freshness": "scheduler",
 }
 # Deterministic baseline evidence when the model calls no tool: (tool, args).
 BASELINE_TOOLS: dict[str, tuple[tuple[str, dict[str, Any]], ...]] = {
@@ -284,6 +288,27 @@ class TriageDeps:
 def alarm_label(alarm_name: str, project: str) -> str:
     prefix = f"{project}-"
     return alarm_name[len(prefix) :] if alarm_name.startswith(prefix) else alarm_name
+
+
+def metric_math_summary(metrics: Any, limit: int = 8) -> list[str]:
+    """Compact, account-free view of a metric-math alarm's queries for the prompt."""
+    out: list[str] = []
+    for query in metrics if isinstance(metrics, list) else []:
+        if not isinstance(query, dict):
+            continue
+        qid = str(query.get("Id") or "?")
+        if query.get("Expression"):
+            out.append(f"{qid} = {str(query['Expression'])[:200]}")
+            continue
+        stat = query.get("MetricStat") or {}
+        metric = stat.get("Metric") or {}
+        out.append(
+            f"{qid} = {metric.get('Namespace')}/{metric.get('MetricName')} "
+            f"{stat.get('Stat')} over {stat.get('Period')}s"
+        )
+        if len(out) >= limit:
+            break
+    return out
 
 
 def component_for_alarm(alarm_name: str, project: str) -> str:
@@ -687,6 +712,8 @@ def build_triage_graph(
                             "statistic": info.get("Statistic") or info.get("ExtendedStatistic"),
                         }
                     )
+                    if info.get("Metrics"):  # metric-math alarm (the SLO alarms)
+                        alarm["metric_math"] = metric_math_summary(info["Metrics"])
                     if not alarm["reason"]:
                         alarm["reason"] = str(redact(info.get("StateReason") or "", 500)) or None
                     described = "described"

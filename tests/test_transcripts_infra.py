@@ -87,7 +87,8 @@ def test_exactly_one_new_alarm_and_it_notifies_the_alerts_topic():
     for text in _all_tf().values():
         alarms += re.findall(r'resource "aws_cloudwatch_metric_alarm" "([a-z0-9_]+)"', text)
     # filings DLQ, scheduler + ingest errors (one for_each resource), api errors,
-    # api p95, agent errors and the new transcripts DLQ: 7 alarms (10 are free).
+    # api p95, agent errors and the new transcripts DLQ: 7 service alarms, plus
+    # the 3 SLO alarms of modules/slo (budgeted in tests/test_slo.py).
     assert sorted(alarms) == sorted(
         [
             "dlq_not_empty",
@@ -96,6 +97,8 @@ def test_exactly_one_new_alarm_and_it_notifies_the_alerts_topic():
             "api_latency_p95",
             "agent_errors",
             "transcripts_dlq_not_empty",
+            "availability_burn",
+            "ingestion_freshness",
         ]
     )
     main = _read(INGESTION / "main.tf")

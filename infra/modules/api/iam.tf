@@ -204,6 +204,16 @@ data "aws_iam_policy_document" "api" {
     resources = ["*"]
   }
 
+  # GET /status/slo: SLIs and burn rates from AWS/ApiGateway and AWS/Lambda
+  # metrics (read-only). GetMetricData supports no resource-level scoping;
+  # already allowed by the workload boundary (TriageReadOnly).
+  statement {
+    sid       = "SloMetricsReadOnly"
+    effect    = "Allow"
+    actions   = ["cloudwatch:GetMetricData"]
+    resources = ["*"]
+  }
+
   # GET /deployments (read-only history of the project's deployment groups).
   statement {
     sid       = "DeploymentHistory"

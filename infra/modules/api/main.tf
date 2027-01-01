@@ -17,6 +17,7 @@ locals {
     "GET /companies/{ticker}"    = false
     "GET /search/tickers"        = false
     "GET /status"                = false
+    "GET /status/slo"            = false
     "GET /deployments"           = false
     "POST /companies"            = true
     "DELETE /companies/{ticker}" = true
@@ -261,6 +262,13 @@ resource "aws_lambda_function" "api" {
       TRANSCRIPTS_QUEUE_URL = var.transcripts_queue_url
       TRANSCRIPTS_DLQ_URL   = var.transcripts_dlq_url
       AV_DAILY_REQUEST_CAP  = tostring(var.av_daily_request_cap)
+      # GET /status/slo: SLIs, error budgets and burn rates (CloudWatch
+      # GetMetricData over free AWS metrics, cached 5 minutes in DynamoDB).
+      # Never returned to clients; the console links are built from the region.
+      SLO_API_ID                  = aws_apigatewayv2_api.this.id
+      SLO_SCHEDULER_FUNCTION_NAME = var.scheduler_function_name
+      SLO_SCHEDULER_ALIAS_NAME    = var.scheduler_alias_name
+      OBSERVABILITY_DASHBOARD     = var.observability_dashboard_name
     })
   }
 

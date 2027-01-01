@@ -18,6 +18,16 @@ variable "api_function_name" {
   type        = string
 }
 
+variable "api_alias_name" {
+  description = "Alias API Gateway invokes (latency SLO: metrics scoped to Resource = <function>:<alias>)."
+  type        = string
+}
+
+variable "api_id" {
+  description = "HTTP API id (availability SLO: AWS/ApiGateway 5xx, dimension ApiId)."
+  type        = string
+}
+
 variable "ingest_function_name" {
   description = "SQS ingest worker Lambda."
   type        = string
@@ -25,6 +35,11 @@ variable "ingest_function_name" {
 
 variable "scheduler_function_name" {
   description = "Daily scheduler Lambda."
+  type        = string
+}
+
+variable "scheduler_alias_name" {
+  description = "Alias the daily schedule invokes (freshness SLO)."
   type        = string
 }
 
@@ -80,4 +95,41 @@ variable "ai_hard_stop_usd" {
   description = "Default monthly AI spend hard stop (runtime config version 0; the admin panel can change it)."
   type        = number
   default     = 5
+}
+
+variable "slo_alarm_names" {
+  description = "SLO alarms (modules/slo) shown in the SLO section."
+  type        = list(string)
+}
+
+# SLO targets: the same values as src/financial_analyst/api/slo.py and
+# modules/slo (tests/test_slo.py keeps them in sync).
+variable "slo_availability_target" {
+  description = "API availability SLO target (fraction of non-5xx requests, 30 days)."
+  type        = number
+  default     = 0.995
+}
+
+variable "slo_latency_target" {
+  description = "API latency SLO target (fraction of requests at or under slo_latency_threshold_ms, 30 days)."
+  type        = number
+  default     = 0.95
+}
+
+variable "slo_latency_threshold_ms" {
+  description = "API latency SLO threshold (the api-latency-p95 alarm threshold)."
+  type        = number
+  default     = 3000
+}
+
+variable "slo_fast_burn_rate" {
+  description = "Fast-burn threshold drawn on the burn-rate widgets."
+  type        = number
+  default     = 14.4
+}
+
+variable "slo_slow_burn_rate" {
+  description = "Slow-burn threshold drawn on the burn-rate widgets."
+  type        = number
+  default     = 6
 }

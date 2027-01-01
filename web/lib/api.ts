@@ -40,6 +40,7 @@ import type {
   DeploymentsResponse,
   HealthResponse,
   RemoveCompanyResponse,
+  SloStatusResponse,
   StatusResponse,
   TickerSearchResponse,
   TriggerAnalysisRequest,
@@ -144,6 +145,8 @@ export const api = {
   searchTickers: (q: string, signal?: AbortSignal) =>
     request<TickerSearchResponse>(`/search/tickers?q=${enc(q)}`, { signal }),
   status: (signal?: AbortSignal) => request<StatusResponse>("/status", { signal }),
+  /** SLIs, error budgets and burn rates (public; cached 5 minutes server-side). */
+  sloStatus: (signal?: AbortSignal) => request<SloStatusResponse>("/status/slo", { signal }),
   deployments: (signal?: AbortSignal) => request<DeploymentsResponse>("/deployments", { signal }),
   addCompany: (body: AddCompanyRequest, token: string) =>
     request<AddCompanyResponse>("/companies", { method: "POST", body, token }),

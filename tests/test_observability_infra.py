@@ -1,9 +1,15 @@
-"""Tracing configuration and the CloudWatch dashboard (Terraform text, no AWS, no Terraform)."""
+"""Tracing and the CloudWatch dashboard (Terraform text; rendered body via terraform console)."""
 
 from __future__ import annotations
 
+import json
+import os
 import re
+import shutil
+import subprocess
 from pathlib import Path
+
+import pytest
 
 from financial_analyst import tracing
 from financial_analyst.agent import settings, telemetry
@@ -99,7 +105,8 @@ def test_exactly_one_dashboard_with_the_expected_name_and_output():
 def test_dashboard_uses_free_or_existing_metrics_only():
     body = _read(DASHBOARD)
     namespaces = set(re.findall(r'\["(AWS/[A-Za-z]+)"', body))
-    assert namespaces == {"AWS/Lambda", "AWS/SQS", "AWS/States"}
+    # AWS/ApiGateway: the availability SLO section (5xx of the HTTP API).
+    assert namespaces == {"AWS/ApiGateway", "AWS/Lambda", "AWS/SQS", "AWS/States"}
     # Custom namespace only through the variable whose default is the agent's EMF namespace.
     variables = _read(MODULES / "observability" / "variables.tf")
     assert f'default     = "{settings.METRIC_NAMESPACE}"' in variables
@@ -138,6 +145,12 @@ def test_dashboard_covers_the_required_areas():
         "RUNNING_SUM(cost)",
         'type   = "alarm"',
         "var.hook_function_name",
+        # SLO section: SLIs, error budget remaining, burn rates, SLO alarm states.
+        'view                 = "singleValue"',
+        "Error budget remaining (%)",
+        "ratio1h / ${local.availability_budget}",
+        "(100 - fast1h) / ${local.latency_budget_pct}",
+        "var.slo_alarm_names",
     ):
         assert metric in body, metric
     wiring = _read(DEV / "observability.tf")
@@ -165,3 +178,159 @@ def test_dashboard_and_links_contain_no_account_specific_values():
     assert "execute-api" not in text and "@" not in text
     # Console links are region-only.
     assert "${local.console}/cloudwatch/home?region=${var.region}" in text
+
+
+# ---------------------------------------------------------------------------
+# Dashboard body vs the PutDashboard schema
+# ---------------------------------------------------------------------------
+# PutDashboard rejects a metric widget whose "metrics" is not an array of
+# arrays (strings, optionally followed by one rendering-options object).
+# Terraform's flatten() is recursive, so flatten([for ... : [[row], [row]]])
+# splats every row into loose strings: that is how the CD apply of PR #23 failed.
+def test_dashboard_module_never_uses_recursive_flatten():
+    module_text = "".join(_read(p) for p in (MODULES / "observability").glob("*.tf"))
+    assert "flatten(" not in module_text
+
+
+_DASHBOARD_VARS = {
+    "dashboard_name": "p-observability",
+    "region": "us-east-1",
+    "account_id": "000000000000",
+    "api_function_name": "p-api",
+    "api_alias_name": "live",
+    "api_id": "abc123",
+    "ingest_function_name": "p-ingest",
+    "scheduler_function_name": "p-scheduler",
+    "scheduler_alias_name": "live",
+    "agent_function_name": "p-agent",
+    "hook_function_name": "p-hook",
+    "queue_urls": {
+        "filings": "https://sqs.us-east-1.amazonaws.com/0/p-filings",
+        "filings-dlq": "https://sqs.us-east-1.amazonaws.com/0/p-filings-dlq",
+        "transcripts": "https://sqs.us-east-1.amazonaws.com/0/p-transcripts",
+        "transcripts-dlq": "https://sqs.us-east-1.amazonaws.com/0/p-transcripts-dlq",
+    },
+    "dlq_labels": ["filings-dlq", "transcripts-dlq"],
+    "state_machine_arn": "arn:aws:states:us-east-1:000000000000:stateMachine:p",
+    "alarm_names": ["p-api-errors", "p-filings-dlq-not-empty"],
+    "slo_alarm_names": ["p-slo-api-availability-fast-burn", "p-slo-ingestion-freshness"],
+}
+
+
+@pytest.fixture(scope="module")
+def dashboard_body(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    """Render the module's dashboard_body with ``terraform console`` (offline).
+
+    Only the locals and variables are copied (no resource, no provider), so no
+    ``terraform init``, no AWS credentials and no network are needed.
+    """
+    terraform = shutil.which("terraform")
+    if terraform is None:
+        pytest.skip("terraform CLI not installed")
+    main = _read(DASHBOARD)
+    resource_at = main.index('resource "aws_cloudwatch_dashboard" "this"')
+    resource = main[resource_at:]
+    body_expr = resource[resource.index("jsonencode(") : resource.rindex("\n}")].strip()
+    work = tmp_path_factory.mktemp("dashboard")
+    (work / "main.tf").write_text(main[:resource_at])
+    (work / "body.tf").write_text(f"locals {{\n  test_dashboard_body = {body_expr}\n}}\n")
+    (work / "variables.tf").write_text(_read(MODULES / "observability" / "variables.tf"))
+    (work / "test.auto.tfvars.json").write_text(json.dumps(_DASHBOARD_VARS))
+    result = subprocess.run(  # noqa: S603 (resolved terraform binary, fixed arguments)
+        [terraform, "console"],
+        input="local.test_dashboard_body\n",
+        cwd=work,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        env={**os.environ, "TF_IN_AUTOMATION": "1", "CHECKPOINT_DISABLE": "1", "NO_COLOR": "1"},
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(json.loads(result.stdout))  # console prints a quoted string
+
+
+_DURATION = re.compile(r"^-P(?:\d+[DWMY])*(?:T(?:\d+[HMS])+)?$")
+_METRIC_ID = re.compile(r"^[a-z][a-zA-Z0-9_]*$")
+
+
+def _check_metrics(title: str, props: dict) -> None:
+    metrics = props["metrics"]
+    assert isinstance(metrics, list) and metrics, title
+    ids = []
+    for row in metrics:
+        assert isinstance(row, list) and row, (title, row)
+        *head, last = row
+        options = last if isinstance(last, dict) else {}
+        strings = head if options else row
+        assert all(isinstance(s, str) for s in strings), (title, row)
+        if "expression" in options:
+            assert not strings and "id" in options, (title, row)
+        else:
+            assert strings and (strings[0] == "..." or len(strings) >= 2), (title, row)
+            # Dimensions come in name/value pairs (after namespace and metric).
+            if strings[0] != "...":
+                assert len(strings) % 2 == 0, (title, row)
+        if "id" in options:
+            assert _METRIC_ID.match(options["id"]), (title, options["id"])
+            ids.append(options["id"])
+        if "period" in options:
+            assert options["period"] % 60 == 0, (title, row)
+    assert len(ids) == len(set(ids)), title
+
+
+def test_rendered_dashboard_matches_the_put_dashboard_schema(dashboard_body):
+    assert _DURATION.match(dashboard_body["start"])
+    assert dashboard_body["periodOverride"] in ("auto", "inherit")
+    widgets = dashboard_body["widgets"]
+    cells: set[tuple[int, int]] = set()
+    for widget in widgets:
+        props = widget["properties"]
+        title = props.get("title", widget["type"])
+        assert widget["type"] in ("metric", "text", "log", "alarm"), title
+        for key in ("x", "y", "width", "height"):
+            assert isinstance(widget[key], int) and widget[key] >= 0, (title, key)
+        assert widget["width"] >= 1 and widget["x"] + widget["width"] <= 24, title
+        area = {
+            (x, y)
+            for x in range(widget["x"], widget["x"] + widget["width"])
+            for y in range(widget["y"], widget["y"] + widget["height"])
+        }
+        assert not area & cells, f"{title} overlaps another widget"
+        cells |= area
+        if widget["type"] == "metric":
+            assert props["region"] == _DASHBOARD_VARS["region"], title
+            _check_metrics(title, props)
+            if "period" in props:
+                assert props["period"] % 60 == 0, title
+            if "start" in props:
+                assert _DURATION.match(props["start"]), title
+            if "end" in props:
+                assert "start" in props, title
+            if props.get("setPeriodToTimeRange"):
+                assert props.get("view") in ("singleValue", "bar", "pie"), title
+        elif widget["type"] == "alarm":
+            alarms = props["alarms"]
+            assert 1 <= len(alarms) <= 100, title
+            assert all(a.startswith("arn:aws:cloudwatch:us-east-1:") for a in alarms), title
+        elif widget["type"] == "log":
+            assert props["region"] and props["query"].startswith("SOURCE '"), title
+        else:
+            assert props["markdown"], title
+
+
+def test_rendered_ingestion_widgets_keep_one_row_per_function_and_metric(dashboard_body):
+    widgets = {w["properties"].get("title"): w["properties"] for w in dashboard_body["widgets"]}
+    rows = widgets["Ingestion Lambdas: invocations and errors"]["metrics"]
+    assert [row[1:4] for row in rows] == [
+        ["Invocations", "FunctionName", "p-ingest"],
+        ["Errors", "FunctionName", "p-ingest"],
+        ["Invocations", "FunctionName", "p-scheduler"],
+        ["Errors", "FunctionName", "p-scheduler"],
+    ]
+    rows = widgets["Ingestion Lambdas: duration (ms)"]["metrics"]
+    assert [(row[3], row[4]["stat"]) for row in rows] == [
+        ("p-ingest", "Average"),
+        ("p-ingest", "Maximum"),
+        ("p-scheduler", "Average"),
+        ("p-scheduler", "Maximum"),
+    ]

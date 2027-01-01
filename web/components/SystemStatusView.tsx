@@ -40,6 +40,7 @@ import type {
   DeploymentView,
   StatusResponse,
 } from "@/lib/types";
+import { SloSection } from "./SloSection";
 import { ErrorState, Skeleton, StatusDot } from "./ui";
 
 const AUTO_REFRESH_MS = 60_000;
@@ -247,6 +248,9 @@ export function SystemStatusView() {
           </span>
         </div>
       </div>
+
+      {/* Own request (GET /status/slo): never blocks the pipeline status. */}
+      <SloSection />
 
       <section className="card panel">
         <div className="panel-head">

@@ -228,7 +228,8 @@ describe("incident helpers", () => {
   });
 
   test("alarms and faults mirror the backend", () => {
-    assert.equal(PROJECT_ALARMS.length, 7);
+    assert.equal(PROJECT_ALARMS.length, 10);
+    assert.ok(PROJECT_ALARMS.every((a) => alarmFullName(a.label).startsWith("financial-analyst-agent-")));
     assert.equal(alarmFullName("api-latency-p95"), "financial-analyst-agent-api-latency-p95");
     assert.equal(alarmFullName(MANUAL_HEALTH_CHECK), MANUAL_HEALTH_CHECK);
     assert.deepEqual(

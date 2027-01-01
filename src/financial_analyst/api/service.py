@@ -29,6 +29,7 @@ from typing import Any
 from boto3.dynamodb.conditions import Key
 
 from financial_analyst import __version__, config
+from financial_analyst.api.slo import SloSettings
 from financial_analyst.ingest import scheduler
 from financial_analyst.ingest.runtime import Deps, Settings
 from financial_analyst.ingest.sec_client import SecError
@@ -179,6 +180,8 @@ class ApiDeps:
     transcripts_queue_url: str = field(default="", repr=False)
     transcripts_dlq_url: str = field(default="", repr=False)
     av_daily_cap: int = 20
+    # GET /status/slo: metric dimensions and the region of the console links.
+    slo: SloSettings = field(default_factory=SloSettings)
     _sec: Any = field(default=None, repr=False)
     _bedrock: Any = field(default=None, repr=False)
     _lambda: Any = field(default=None, repr=False)

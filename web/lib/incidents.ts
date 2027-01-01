@@ -18,7 +18,7 @@ export const PROJECT_ALARM_PREFIX = "financial-analyst-agent-";
 /** Alarm of the admin "manual health check" (no real alarm behind it). */
 export const MANUAL_HEALTH_CHECK = "manual-health-check";
 
-/** The seven project alarms (infra/modules/*), in a stable order. */
+/** The ten project alarms (infra/modules/*: 7 service + 3 SLO alarms), in a stable order. */
 export const PROJECT_ALARMS: { label: string; title: string }[] = [
   { label: "api-errors", title: "API errors" },
   { label: "api-latency-p95", title: "API latency (p95)" },
@@ -27,6 +27,9 @@ export const PROJECT_ALARMS: { label: string; title: string }[] = [
   { label: "agent-errors", title: "AI analyst errors" },
   { label: "filings-dlq-not-empty", title: "Failed filing ingestions" },
   { label: "transcripts-dlq-not-empty", title: "Failed transcript ingestions" },
+  { label: "slo-api-availability-fast-burn", title: "API availability SLO: fast burn" },
+  { label: "slo-api-availability-slow-burn", title: "API availability SLO: slow burn" },
+  { label: "slo-ingestion-freshness", title: "Ingestion freshness SLO" },
 ];
 
 export function alarmFullName(label: string): string {
