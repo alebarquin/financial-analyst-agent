@@ -259,3 +259,23 @@ variable "transcript_backfill_quarters" {
     error_message = "transcript_backfill_quarters must be between 1 and 12."
   }
 }
+
+###############################################################################
+# Observability: OpenTelemetry tracing -> X-Ray (src/financial_analyst/tracing.py)
+###############################################################################
+variable "otel_enabled" {
+  description = "OpenTelemetry spans from every Lambda (exported to X-Ray through the Lambda X-Ray daemon). Requires the vendored packages (scripts/build_lambda_deps.py) for the zip Lambdas."
+  type        = bool
+  default     = true
+}
+
+variable "otel_trace_sample_ratio" {
+  description = "Sampling ratio of ROOT spans only (ParentBased): Lambda / Step Functions / SQS upstream decisions always win, so spans never add X-Ray traces of their own."
+  type        = number
+  default     = 0.1
+
+  validation {
+    condition     = var.otel_trace_sample_ratio >= 0 && var.otel_trace_sample_ratio <= 0.2
+    error_message = "otel_trace_sample_ratio must be between 0 and 0.2 (X-Ray free tier)."
+  }
+}

@@ -41,4 +41,7 @@ module "agent" {
   filings_dlq_url       = module.ingestion.dlq_url
   transcripts_queue_url = module.ingestion.transcripts_queue_url
   transcripts_dlq_url   = module.ingestion.transcripts_dlq_url
+
+  # OpenTelemetry tracing (see ingestion.tf local.otel_environment).
+  tracing_environment = local.otel_environment
 }

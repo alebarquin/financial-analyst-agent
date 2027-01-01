@@ -88,9 +88,9 @@ jobs:
           }
           {
             # web/scripts + web/vercel.json: tests/test_vercel_ignore.py covers them.
-            echo "python=$(match '^(src/|tests/|scripts/|web/scripts/|web/vercel\.json$|pyproject\.toml$|requirements-(dev|agent|remediation)\.txt$|Dockerfile\.agent$|\.dockerignore$|\.github/workflows/ci\.yml$)')"
+            echo "python=$(match '^(src/|tests/|scripts/|web/scripts/|web/vercel\.json$|pyproject\.toml$|requirements-(dev|agent|remediation|lambda)\.txt$|Dockerfile\.agent$|\.dockerignore$|\.github/workflows/ci\.yml$)')"
             echo "web=$(match '^(web/|\.github/workflows/ci\.yml$)')"
-            echo "infra=$(match '^(infra/|src/|\.github/workflows/ci\.yml$)')"
+            echo "infra=$(match '^(infra/|src/|requirements-lambda\.txt$|scripts/build_lambda_deps\.py$|\.github/workflows/ci\.yml$)')"
             echo "agent_image=$(match '^(Dockerfile\.agent$|requirements-agent\.txt$|\.dockerignore$|src/financial_analyst/|\.github/workflows/ci\.yml$)')"
           } | tee -a "$GITHUB_OUTPUT"
 
@@ -403,6 +403,17 @@ jobs:
         with:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
+
+      # The zip Lambdas' OpenTelemetry packages (hash-pinned, pure Python) that
+      # archive_file reads at plan time; the plan fails without them.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: steps.role.outputs.configured == 'true'
+        with:
+          python-version: "3.13"
+
+      - name: Vendor Lambda dependencies (OpenTelemetry)
+        if: steps.role.outputs.configured == 'true'
+        run: python scripts/build_lambda_deps.py
 
       - name: Configure AWS credentials (OIDC)
         if: steps.role.outputs.configured == 'true'

@@ -63,7 +63,7 @@ resource "aws_lambda_function" "agent" {
   publish = true
 
   environment {
-    variables = {
+    variables = merge(var.tracing_environment, {
       TABLE_NAME           = var.table_name
       BUCKET_NAME          = var.bucket_name
       BEDROCK_MODEL_ID     = var.bedrock_model_id
@@ -85,7 +85,7 @@ resource "aws_lambda_function" "agent" {
       FILINGS_DLQ_URL       = var.filings_dlq_url
       TRANSCRIPTS_QUEUE_URL = var.transcripts_queue_url
       TRANSCRIPTS_DLQ_URL   = var.transcripts_dlq_url
-    }
+    })
   }
 
   tracing_config {

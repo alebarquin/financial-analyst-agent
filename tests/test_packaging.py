@@ -8,6 +8,10 @@
 * Remediation runner (GitHub Actions only): ``remediation/runner.py`` may import
   ``claude_agent_sdk`` (requirements-remediation.txt), but only lazily inside
   functions, so importing the package never needs it.
+* Tracing: ``tracing.py`` (lazily) and ``xray_exporter.py`` may import
+  ``opentelemetry``, vendored into the zip from the hash-pinned
+  requirements-lambda.txt (same versions as requirements-agent.txt). The app
+  imports and runs without it (tracing then stays off).
 """
 
 import ast
@@ -42,6 +46,16 @@ SHARED_IMPORTS = {f"financial_analyst.agent.{m}" for m in SHARED_AGENT_MODULES[1
 SHARED_PATHS = [AGENT / f"{m}.py" for m in SHARED_AGENT_MODULES]
 REMEDIATION_RUNNER = PACKAGE / "remediation" / "runner.py"
 RUNNER_ONLY_THIRD_PARTY = {"claude_agent_sdk"}
+TRACING = PACKAGE / "tracing.py"
+XRAY_EXPORTER = PACKAGE / "xray_exporter.py"
+TRACING_THIRD_PARTY = {"opentelemetry"}
+OTEL_PACKAGES = {
+    "opentelemetry-api",
+    "opentelemetry-sdk",
+    "opentelemetry-semantic-conventions",
+    "opentelemetry-sdk-extension-aws",
+    "opentelemetry-propagator-aws-xray",
+}
 ZIP_MODULES = sorted([p for p in PACKAGE.rglob("*.py") if AGENT not in p.parents] + SHARED_PATHS)
 AGENT_MODULES = sorted(AGENT.rglob("*.py"))
 
@@ -71,6 +85,8 @@ def test_lambda_code_uses_only_stdlib_and_boto3(path):
     allowed = ALLOWED_THIRD_PARTY | (
         RUNNER_ONLY_THIRD_PARTY if path == REMEDIATION_RUNNER else set()
     )
+    if path in (TRACING, XRAY_EXPORTER):
+        allowed = allowed | TRACING_THIRD_PARTY
     unexpected = {
         n for n in _imports(path) if n not in sys.stdlib_module_names and n not in allowed
     }
@@ -248,3 +264,91 @@ def test_remediation_package_imports_without_the_sdk():
         check=False,
     )
     assert result.returncode == 0, result.stderr
+
+
+# ---------------------------------------------------------------------------
+# OpenTelemetry (tracing.py / xray_exporter.py)
+# ---------------------------------------------------------------------------
+def _pins(name: str) -> dict[str, str]:
+    """name -> version of a requirements file (hash continuation lines skipped)."""
+    pins = {}
+    for line in (ROOT / name).read_text().splitlines():
+        line = line.strip().rstrip("\\").strip()
+        if not line or line.startswith(("#", "--hash")):
+            continue
+        package, _, version = line.partition("==")
+        pins[package.strip().lower()] = version.strip()
+    return pins
+
+
+def test_opentelemetry_is_lazy_and_confined_to_the_tracing_modules():
+    assert "opentelemetry" in _imports(TRACING)
+    assert "opentelemetry" not in _module_level_imports(TRACING)
+    for path in ZIP_MODULES + AGENT_MODULES:
+        if path not in (TRACING, XRAY_EXPORTER):
+            assert "opentelemetry" not in _imports(path), path.name
+            # Only tracing.py imports the exporter (and only lazily).
+            assert "financial_analyst.xray_exporter" not in _full_imports(path), path.name
+    top_level = {
+        node.module
+        for node in ast.parse(TRACING.read_text()).body
+        if isinstance(node, ast.ImportFrom) and node.module
+    }
+    assert "financial_analyst.xray_exporter" not in top_level
+    assert "financial_analyst.xray_exporter" in _full_imports(TRACING)
+
+
+def test_lambda_requirements_are_hash_pinned_and_match_the_agent():
+    text = (ROOT / "requirements-lambda.txt").read_text()
+    lambda_pins = _pins("requirements-lambda.txt")
+    assert set(lambda_pins) == OTEL_PACKAGES | {"typing-extensions"}
+    assert all(lambda_pins.values()), "pin every zip dependency exactly"
+    assert text.count("--hash=sha256:") == len(lambda_pins)
+    agent_pins = _pins("requirements-agent.txt")
+    for package in OTEL_PACKAGES:
+        assert agent_pins.get(package) == lambda_pins[package], package
+    # No exporter / instrumentation packages (protobuf, requests, wrapt, grpc).
+    for name in ("requirements-lambda.txt", "requirements-agent.txt"):
+        for package in _pins(name):
+            assert "exporter" not in package and "instrumentation" not in package, package
+
+
+def test_terraform_zip_vendors_the_lambda_deps_with_a_freshness_check():
+    ingestion = (ROOT / "infra" / "envs" / "dev" / "ingestion.tf").read_text()
+    assert 'lambda_deps_dir          = "${path.root}/.build/lambda-deps"' in ingestion
+    assert "for_each = local.lambda_sources" in ingestion
+    assert "filesha256(local.lambda_requirements_path)" in ingestion
+    assert "scripts/build_lambda_deps.py" in ingestion
+    script = (ROOT / "scripts" / "build_lambda_deps.py").read_text()
+    assert '".faa-lambda-deps"' in script and "--require-hashes" in script
+    assert "--no-deps" in script and "--only-binary=:all:" in script
+
+
+def test_api_runs_with_tracing_on_but_opentelemetry_missing():
+    """A zip built without the vendored packages must still serve requests."""
+    code = (
+        "import sys\n"
+        "class Block:\n"
+        "    def find_spec(self, name, path=None, target=None):\n"
+        "        if name.split('.')[0] == 'opentelemetry':\n"
+        "            raise ImportError(name)\n"
+        "sys.meta_path.insert(0, Block())\n"
+        "from financial_analyst import tracing\n"
+        "from financial_analyst.api import handler\n"
+        "assert tracing.init() is False\n"
+        "with tracing.invocation('x') as span:\n"
+        "    span.set_attribute('k', 'v')\n"
+        "result = handler.handle({'rawPath': '/health'}, None)\n"
+        "assert result['statusCode'] in (200, 500), result\n"
+    )
+    env = {
+        **os.environ,
+        "PYTHONPATH": str(ROOT / "src"),
+        "AWS_LAMBDA_FUNCTION_NAME": "financial-analyst-agent-api",
+        "OTEL_ENABLED": "true",
+    }
+    result = subprocess.run(  # noqa: S603 - fixed interpreter and code
+        [sys.executable, "-c", code], cwd=ROOT, env=env, capture_output=True, text=True, check=False
+    )
+    assert result.returncode == 0, result.stderr
+    assert "tracing disabled: initialization failed" in result.stderr

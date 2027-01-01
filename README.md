@@ -101,7 +101,7 @@ flowchart LR
 | 3 | Agent: Step Functions + LangGraph on Bedrock: ratios, period comparison, red flags, MD&A / risk factors, SES report | **Done** (see [Phase 4: AI Analyst Agent](#phase-4-ai-analyst-agent)) |
 | 4 | Quality and supply chain: wider pytest coverage, Trivy (IaC + dependencies), packaging of Lambda artifacts | **In progress**: Trivy gate on the agent container image |
 | 5 | Delivery: CodeDeploy canary / blue-green for Lambda aliases with CloudWatch-alarm rollback, gated apply from GitHub Actions | **Done** (see [CI/CD](#cicd-githubworkflows)) |
-| 6 | Observability and secrets: OpenTelemetry → CloudWatch / X-Ray, dashboards and alarms, Secrets Manager / SSM | Planned (Secrets Manager already holds the Alpha Vantage key) |
+| 6 | Observability and secrets: OpenTelemetry → CloudWatch / X-Ray, dashboards and alarms, Secrets Manager / SSM | **In progress**: [OpenTelemetry tracing on every Lambda + CloudWatch dashboard](#observability-opentelemetry-tracing-and-the-cloudwatch-dashboard); Secrets Manager already holds the Alpha Vantage key |
 | 7 | AI operations: on-call triage agent, plus a Claude Agent SDK remediation agent that opens PRs | **Done**: [incident triage agent](#incident-triage-agent) and [remediation agent](#remediation-agent-claude-agent-sdk) |
 
 ## Repository layout
@@ -121,8 +121,11 @@ infra/
     codedeploy/         # CodeDeploy app + deployment groups, pre-traffic hook Lambda, service role
     ecr/                # Private ECR repository (scan on push, lifecycle: 5 tagged, untagged 1 day)
     agent/              # AI analyst: container Lambda, Step Functions, EventBridge bus/rule, SES, IAM
+    observability/      # CloudWatch dashboard financial-analyst-agent-observability
 src/financial_analyst/
   config.py             # SEC endpoints, User-Agent, defaults
+  tracing.py            # OpenTelemetry tracing: provider, sampler, propagation, botocore spans
+  xray_exporter.py      # span -> X-Ray segment document, UDP to the Lambda X-Ray daemon
   ingest/               # sec_client, filings, xbrl (normalization), store, scheduler, worker;
                         #   transcripts (quarter mapping, parsing, planning), alphavantage (client +
                         #   Secrets Manager key), transcript_store (claims, daily budget), transcript_worker
@@ -138,9 +141,11 @@ scripts/
   inspect_ingestion.py  # read-only end-to-end check (DynamoDB / S3 / SQS)
   deploy_lambdas.py     # CD: shift the live aliases through CodeDeploy, wait, report
   redact_tf_output.py   # CI/CD: redact Terraform output for public logs / PR comments
+  build_lambda_deps.py  # vendor requirements-lambda.txt (OpenTelemetry) for the Lambda zip
 tests/                  # pytest + moto, no network (fake Bedrock model for the agent)
 Dockerfile.agent        # agent Lambda container image (linux/arm64)
 requirements-agent.txt  # pinned agent runtime libraries (also installed for tests)
+requirements-lambda.txt # hash-pinned third-party packages of the zip Lambdas (OpenTelemetry only)
 web/                    # Next.js dashboard (Vercel, incl. the /admin panel); vercel.json = ignored build step
 .github/workflows/
   ci.yml                # PR / push checks with path filters, PR plan comment
@@ -608,11 +613,15 @@ applies this change locally.
 ### Packaging
 
 The Lambda zip is built by Terraform at **plan time** (`data "archive_file"` in
-`infra/envs/dev/ingestion.tf`). A clean checkout and CI can plan without a separate build
-step. It contains only `src/financial_analyst/**/*.py` (about 25 KB): no `__pycache__`, no
-tests, no dependencies (boto3 comes from the runtime). The build is reproducible: a fixed
-file mode (`0644`), zeroed timestamps and sorted inputs give the same SHA-256 on every
-machine. Both functions share the package (`python3.13`, `arm64`). The handlers are
+`infra/envs/dev/ingestion.tf`). It contains `src/financial_analyst/**/*.py` (about 25 KB, no
+`__pycache__`, no tests; boto3 comes from the runtime) plus the **vendored OpenTelemetry
+packages** of `requirements-lambda.txt` (about 1.75 MB unzipped, about 0.5 MB zipped, pure
+Python), which `scripts/build_lambda_deps.py` installs into the git-ignored
+`infra/envs/dev/.build/lambda-deps/` **before** `plan` / `apply` (CI and CD run it; a
+precondition fails the plan when the directory is missing or older than the requirements
+file). See [Observability](#observability-opentelemetry-tracing-and-the-cloudwatch-dashboard).
+The build is reproducible: a fixed file mode (`0644`), zeroed timestamps, sorted inputs and
+vendored files without install-time metadata give the same SHA-256 on every machine. Both functions share the package (`python3.13`, `arm64`). The handlers are
 `financial_analyst.ingest.scheduler.handler` and `financial_analyst.ingest.worker.handler`.
 The output goes to `infra/envs/dev/.build/`, which is git-ignored.
 
@@ -1019,6 +1028,9 @@ project bus only).
   alarms are used (incl. the transcripts DLQ alarm).
 * Logs are JSON and redacted (account ids, ARNs, e-mails, API hosts); responses never
   contain table or bucket names, ARNs or addresses.
+* OpenTelemetry spans per LangGraph node, Bedrock call (model, tokens, `faa.cost_usd`) and
+  tool call, in the same X-Ray trace as the API request that started the run (see
+  [Observability](#observability-opentelemetry-tracing-and-the-cloudwatch-dashboard)).
 
 ### Deployment: container Lambda + CodeDeploy
 
@@ -1734,6 +1746,168 @@ with a genuine unguarded division (`api/demo_probe.py`). `/companies`, `/inciden
    `409`; lowering `max_remediations_per_month` below this month's count makes the next run
    `SKIPPED` without a model call.
 
+## Observability: OpenTelemetry tracing and the CloudWatch dashboard
+
+Every workload Lambda (api, ingest, scheduler, agent) emits **OpenTelemetry spans into AWS
+X-Ray**. API → SQS → ingest and API → Step Functions → agent each show up as **one trace**.
+One CloudWatch dashboard (`financial-analyst-agent-observability`) shows health, queues,
+executions, AI usage and spend, and incident and deployment activity. The only new cost is
+a few KB of Lambda code. Tracing stays inside the X-Ray free tier, and the dashboard is the
+first of the 3 free ones.
+
+### Approach: OpenTelemetry SDK + X-Ray daemon exporter (no collector, no OTLP exporter)
+
+| Option | Why not (or why) |
+|---|---|
+| ADOT collector Lambda layer / extension | An extra process in every sandbox: tens of MB of layer, more cold start and memory. More than this project needs. |
+| SDK + `opentelemetry-exporter-otlp-proto-http` → `https://xray.<region>.amazonaws.com/v1/traces` (SigV4) | Works, but: (1) that endpoint stores spans in **CloudWatch Logs**, not in classic X-Ray. It writes to your own log group (`x-aws-log-group` / `x-aws-log-stream` headers, `logs:PutLogEvents`) or to `aws/spans`, the latter only with the account-level **Transaction Search** setting. Lambda Active tracing, Step Functions and SQS send classic X-Ray segments, so without Transaction Search each trace is split in two. Transaction Search moves the **whole account** to span ingestion billing. (2) It adds protobuf + requests + googleapis-common-protos, about 5 MB. (3) It needs a signed HTTPS request per flush inside every invocation. |
+| **SDK + a small X-Ray daemon exporter (chosen)** | Lambda already runs an X-Ray daemon for Active tracing (`AWS_XRAY_DAEMON_ADDRESS`). `xray_exporter.py` turns each finished span into an X-Ray segment document and sends it as one local UDP datagram, as the X-Ray SDKs do. The daemon uploads the documents with the function role (`xray:PutTraceSegments`). Spans join the segments Lambda, Step Functions and SQS already record, in classic X-Ray, billed **per trace, not per span**. No HTTPS, SigV4 or retry sits in the request path, and nothing is lost when Lambda freezes the process. |
+
+What I verified in the AWS docs (CloudWatch *OTLP endpoints* and *Sending spans to your own log
+group*): the traces endpoint is `https://xray.<region>.amazonaws.com/v1/traces`. It takes
+OTLP/HTTP only (no gRPC), binary protobuf or JSON, gzip or no compression. It accepts SigV4
+(service `xray`) or an X-Ray API key, and needs `xray:PutTraceSegments` (plus
+`logs:PutLogEvents` on the log group when the headers are used). It stores spans in CloudWatch
+Logs as described above. PR 2 can switch to it if the project ever enables Transaction Search.
+
+Packages (pure Python, `requirements-lambda.txt` is **hash-pinned**, the same versions are in
+`requirements-agent.txt`): `opentelemetry-api`, `opentelemetry-sdk` (with
+`opentelemetry-semantic-conventions`, `typing-extensions`), `opentelemetry-sdk-extension-aws`
+(X-Ray id generator) and `opentelemetry-propagator-aws-xray`. No exporter or instrumentation
+packages. `opentelemetry-instrumentation-botocore` would pull in `wrapt`, whose compiled
+extension is CPython-version specific (the zip is shared by python3.12 and python3.13) and
+cannot be read by `archive_file`. So `tracing.py` wraps `botocore.client.BaseClient._make_api_call`
+itself (about 60 lines, same technique).
+
+* **Size:** +1.75 MB unzipped / about 0.5 MB zipped per zip Lambda (281 text files). The agent
+  image grows by the same few MB.
+* **Cold start:** OpenTelemetry is imported lazily on the first traced invocation. Measured
+  on a workstation: about 55 ms with bytecode (the agent image is byte-compiled), about 110 ms
+  without (zip Lambdas, read-only file system). Warm invocations pay only span creation and a
+  UDP send (microseconds).
+
+### Trace propagation
+
+```mermaid
+flowchart LR
+    APIGW["HTTP API"] --> API["api Lambda<br/>server span GET /companies/{ticker}"]
+    API -- "SendMessage<br/>AWSTraceHeader" --> SQS[("SQS")]
+    SQS --> ING["ingest Lambda<br/>consumer span (same trace)"]
+    API -- "StartExecution<br/>traceHeader" --> SFN["Step Functions<br/>(tracing on)"]
+    SFN --> AG["agent Lambda<br/>node / Bedrock / tool spans"]
+    SCH["scheduler Lambda<br/>span per run"] -- "AWSTraceHeader" --> SQS
+    ING -- "PutEvents TraceHeader" --> EB["EventBridge"] --> SFN
+```
+
+* Invocation spans are children of the Lambda function segment (`_X_AMZN_TRACE_ID`, read
+  with the X-Ray propagator on every invocation).
+* The botocore hook injects the current context into `SendMessage` / `SendMessageBatch`
+  (SQS system attribute `AWSTraceHeader`, not a message attribute, so the 10-attribute limit
+  and the message bodies are untouched), `StartExecution` (`traceHeader`) and `PutEvents`
+  (`TraceHeader`). It never overwrites a value already set and never mutates the caller's
+  objects.
+* The ingest worker opens one consumer span per SQS record, with the record's
+  `AWSTraceHeader` as parent. The span is sent as its own X-Ray **segment**, so it appears
+  as a node after SQS in the trace map.
+* Step Functions continues the API's trace (`traceHeader`) and invokes the agent Lambda in
+  it.
+
+### Spans and attributes
+
+| Where | Span | Attributes |
+|---|---|---|
+| API | `GET /companies/{ticker}` (server, route template, never the raw path) | `http.request.method`, `http.route`, `http.response.status_code` (5xx = error) |
+| Every AWS call (DynamoDB, SQS, Step Functions, Bedrock, SES, S3, ...) | `DynamoDB.Query`, `SQS.SendMessage`, ... (client, X-Ray `namespace = aws`) | `rpc.*`, `cloud.region`, `aws.request_id`, status code. No table names, queue URLs or payloads |
+| Bedrock `Converse` | `Bedrock Runtime.Converse` | `gen_ai.system`, `gen_ai.request.model`, `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `faa.cost_usd` (allowlist prices, `catalog.py`) |
+| SEC EDGAR / Alpha Vantage | `GET data.sec.gov`, `GET www.alphavantage.co` (client, `namespace = remote`) | method, host, URL **without the query string** (the Alpha Vantage key is in it), status, attempt |
+| Ingest | `ingest batch`, then `filings process` / `transcripts process` per record | record count, failed records, `messaging.*` |
+| Scheduler | `scheduler run` / `plan_transcripts` / ... | `faa.action`, `faa.ok` |
+| Agent | `agent <action>`, then `analyst.<node>`, `transcript.<node>`, `triage.<node>`, `tool.<name>` | `faa.graph`, `faa.node`, model, tokens, `faa.cost_usd`, tool calls, status |
+
+X-Ray annotations (indexed, at most 50 per trace): `faa_action`, `faa_kind`, `faa_ticker`,
+`faa_graph`, `http_route`, `gen_ai_request_model`. Everything else is under
+`metadata.otel`. Example filter: `annotation.faa_graph = "triage"`. String attributes and
+exception messages go through `redact.py` and are truncated. Exceptions record the type and
+a redacted message, never a stack trace.
+
+### Sampling, cost and failure safety
+
+* **Sampler:** `ParentBased(TraceIdRatioBased(OTEL_TRACE_SAMPLE_RATIO))`, default **0.1**,
+  clamped to [0, 1] in code, [0, 0.2] in Terraform. An upstream decision always wins:
+  Lambda's `Sampled=` flag, the Step Functions header or the SQS `AWSTraceHeader`. Spans only
+  ever join traces X-Ray already records, so they **add no traces and no cost**. The ratio
+  only applies to root spans (no Lambda header).
+* **Free tier:** X-Ray bills per trace recorded (100,000 free per month) and per trace
+  retrieved or scanned (1,000,000 free). Lambda samples 1 request per second plus 5 %. At
+  this project's traffic (dashboard API requests, one daily scheduler run, a few hundred
+  ingest batches, a few agent runs), that is almost every invocation: a few thousand to tens
+  of thousands of traces per month. An agent run is **one** trace (Step Functions + 4 Lambda
+  steps). Switch it off with `otel_enabled = false` (Lambda segments stay) or set the Lambda
+  tracing mode to `PassThrough`.
+* **Never breaks the app:** each failure (packages missing, init, export, attribute,
+  propagation) is caught and logged once. The application code runs unchanged, and its own
+  exceptions propagate unchanged: the fault-injection and demo-probe errors still fail the
+  invocation and trip the alarms. `OTEL_ENABLED=false` (or `OTEL_SDK_DISABLED=true`)
+  disables tracing without importing OpenTelemetry. Outside Lambda (tests, scripts) tracing
+  is off unless `OTEL_ENABLED=true`.
+* **Flush:** a synchronous span processor sends every span when it ends. `invocation()`
+  still calls `force_flush` before returning, because Lambda freezes the process after the
+  response.
+
+### Configuration
+
+| Terraform (`infra/envs/dev`) | Lambda environment | Default |
+|---|---|---|
+| `otel_enabled` | `OTEL_ENABLED` | `true` |
+| `otel_trace_sample_ratio` | `OTEL_TRACE_SAMPLE_RATIO` | `0.1` (max 0.2) |
+| (function name) | service name `= AWS_LAMBDA_FUNCTION_NAME` | — |
+
+`tracing_config { mode = "Active" }` is now set on **all four** Lambdas (ingest and scheduler
+were `PassThrough`). The ingest and scheduler roles got `xray:PutTraceSegments` /
+`xray:PutTelemetryRecords`. The api and agent roles already had them, and the workload
+permissions boundary already allowed them. The CI roles need no change: the deploy role
+already manages `dashboard/<project>-*` and the plan role can read it.
+
+**Build step** (CI plan, CD apply and workstations), before `terraform plan` / `apply`:
+
+```bash
+python3 scripts/build_lambda_deps.py   # -> infra/envs/dev/.build/lambda-deps (git-ignored)
+```
+
+### Remediation runner (GitHub Actions): not instrumented
+
+GitHub-hosted runners have no X-Ray daemon. Tracing them would need the OTLP endpoint
+(SigV4, `xray:PutTraceSegments`) together with Transaction Search or a dedicated log group,
+plus new permissions on the remediation OIDC role. A run is already fully recorded in
+DynamoDB (status, tokens, cost, PR link) and in the workflow log, and runs are rare
+(manual, budget-capped). The cost and IAM surface are not worth it for now.
+
+### Dashboard `financial-analyst-agent-observability` (`infra/modules/observability`)
+
+| Row | Widgets (metric source) |
+|---|---|
+| Header | Links to the X-Ray trace map, traces and CodeDeploy deployments (region-only console URLs) |
+| API health | Invocations / errors / throttles; latency p50 / p95 / p99 (`AWS/Lambda`) |
+| Ingestion | Ingest + scheduler invocations / errors; duration avg / max (`AWS/Lambda`) |
+| Queues | Visible messages and oldest-message age of both queues and both DLQs (`AWS/SQS`) |
+| Step Functions and agent | Executions started / succeeded / failed / timed out / aborted (`AWS/States`); `AnalysisSuccess` / `AnalysisFailure` (EMF) and agent Lambda errors |
+| AI | Input / output tokens; **cumulative AI spend estimate vs the default $3 warning / $5 hard stop** (`RUNNING_SUM` over `EstimatedCostUsd`, EMF) |
+| Incidents | Alarm status of the 7 existing alarms; Logs Insights: triage starts, remediation requests, DLQ demos (API logs); AI runs by kind with cost (agent EMF records) |
+| Deployments | Pre-traffic hook invocations / errors (one run per deployment; an error blocks it) + how canary / rollback works |
+
+* **Cost:** 1 dashboard (3 free, 36 metrics of the 50 allowed per free dashboard). Metrics
+  are free AWS metrics or the 5 existing EMF metrics. **No new custom metric, alarm or
+  metric filter.** The two Logs Insights widgets are billed per GB scanned ($0.005) only when
+  the dashboard is opened, over log groups of a few MB.
+* The spend widget is an estimate over the selected time range, with lines at the
+  **default** thresholds. The authoritative month-to-date ledger and the thresholds
+  configured in `/admin` are on `GET /status` and the admin panel. Drawing the live
+  thresholds is left for PR 2.
+* CodeDeploy publishes no CloudWatch metrics, so the deployment row uses the hook Lambda's
+  free metrics plus a text widget.
+* Output: `observability_dashboard_name`. The console link is built at runtime from the
+  region only (PR 2): no account id in the repo or the UI.
+
 ## Cost notes
 
 * No NAT Gateway, no VPC-attached Lambdas, no EKS, no customer-managed KMS keys (SSE-S3).
@@ -1748,7 +1922,7 @@ with a genuine unguarded division (`api/demo_probe.py`). `/companies`, `/inciden
   alarms incl. the agent, API p95 latency), inside the 10 free alarms. The error alarms double as CodeDeploy rollback alarms instead of
   being duplicated.
 * CD is free on AWS: CodeDeploy for Lambda has no charge, Lambda versions only use code
-  storage (about 25 KB each; not billed, 75 GB quota) and the pre-traffic hook runs a few
+  storage (about 0.5 MB each for the zip Lambdas with the vendored OpenTelemetry packages; not billed, 75 GB quota) and the pre-traffic hook runs a few
   seconds per deployment.
 * The dashboard API is pay-per-request too: HTTP API ($1 per million requests), one arm64
   Lambda, and Cognito Lite (free up to 10,000 monthly active users). Cost Explorer calls
@@ -1773,6 +1947,10 @@ with a genuine unguarded division (`api/demo_probe.py`). `/companies`, `/inciden
   limit only catches loops, and the $10 AWS Budget alerts on the account as a whole.
   ECR storage for at most 5 tagged images is a few cents. The 5 EMF custom metrics are free
   inside the 10 free custom metrics (otherwise $0.30 each).
+* Observability: OpenTelemetry spans go into traces X-Ray already records (no extra traces,
+  100,000 free per month), and the single CloudWatch dashboard is free (3 dashboards free).
+  No new custom metric or alarm. See
+  [Observability](#observability-opentelemetry-tracing-and-the-cloudwatch-dashboard).
 
 ## Local development
 
@@ -1785,6 +1963,9 @@ python3 -m venv .venv
 .venv/bin/pip install -r requirements-dev.txt -e .
 .venv/bin/ruff check . && .venv/bin/ruff format --check .
 .venv/bin/pytest
+
+# Vendored OpenTelemetry packages of the zip Lambdas (needed before terraform plan/apply)
+.venv/bin/python scripts/build_lambda_deps.py
 
 # Terraform static checks (no AWS calls, but pin the dev profile anyway)
 export AWS_PROFILE=dev
@@ -1908,6 +2089,7 @@ take that flag out deliberately first.
 export AWS_PROFILE=dev
 cd infra/envs/dev
 AWS_PROFILE=dev terraform init -backend-config=backend.hcl
+python3 ../../../scripts/build_lambda_deps.py   # vendored OpenTelemetry for the zip Lambdas
 AWS_PROFILE=dev terraform plan -out=tfplan && AWS_PROFILE=dev terraform apply tfplan
 AWS_PROFILE=dev terraform output
 ```
@@ -1918,7 +2100,8 @@ confirmation.
 
 Phase 2 changes the `ci-read` policy of the CI roles (a `WATCHLIST`-only DynamoDB read), so
 this apply must be run by an administrator; CI cannot change its own policies. The Lambda
-zip is built during `plan` into `infra/envs/dev/.build/`.
+zip is built during `plan` into `infra/envs/dev/.build/` (run `scripts/build_lambda_deps.py`
+first; the plan fails with a clear message otherwise).
 
 After the first apply, start the backfill without waiting for the schedule:
 
@@ -1957,7 +2140,7 @@ The CI values must match `infra/envs/dev/terraform.tfvars`, or the CI plan shows
 **Checks.** `ci.yml` runs on every pull request and on every push to `main`. It never uses
 `pull_request_target`. A fast `changes` job uses `git diff` to work out which areas
 changed, and only the matching jobs run. `secret-scan` always runs. `cd.yml` runs on
-pushes to `main` that touch `infra/**`, `src/**`, `Dockerfile.agent`, `requirements-agent.txt`, `.dockerignore` or `cd.yml` itself, and can also be started
+pushes to `main` that touch `infra/**`, `src/**`, `Dockerfile.agent`, `requirements-agent.txt`, `requirements-lambda.txt`, `scripts/build_lambda_deps.py`, `.dockerignore` or `cd.yml` itself, and can also be started
 manually (`workflow_dispatch`). It repeats the checks, then applies and deploys.
 
 ```mermaid

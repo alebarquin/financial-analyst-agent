@@ -161,3 +161,9 @@ variable "transcripts_dlq_url" {
   type        = string
   default     = ""
 }
+
+variable "tracing_environment" {
+  description = "OpenTelemetry tracing settings (OTEL_ENABLED, OTEL_TRACE_SAMPLE_RATIO) merged into the Lambda environment."
+  type        = map(string)
+  default     = {}
+}

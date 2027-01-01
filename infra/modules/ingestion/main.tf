@@ -139,7 +139,7 @@ resource "aws_lambda_function" "scheduler" {
   publish = true
 
   environment {
-    variables = merge(local.common_env, {
+    variables = merge(local.common_env, var.tracing_environment, {
       QUEUE_URL   = aws_sqs_queue.filings.url
       SEC_MAX_RPS = tostring(var.scheduler_sec_rps)
       # Transcript planning (end of every daily run). Empty = disabled.
@@ -148,6 +148,12 @@ resource "aws_lambda_function" "scheduler" {
       TRANSCRIPT_BACKFILL_QUARTERS = tostring(var.transcript_backfill_quarters)
       TRANSCRIPT_MAX_ATTEMPTS      = tostring(var.transcript_max_attempts)
     })
+  }
+
+  # Active: Lambda records a segment per sampled invocation and runs the X-Ray
+  # daemon that receives the OpenTelemetry spans (financial_analyst/tracing.py).
+  tracing_config {
+    mode = "Active"
   }
 
   logging_config {
@@ -185,7 +191,7 @@ resource "aws_lambda_function" "ingest" {
   publish = true
 
   environment {
-    variables = merge(local.common_env, {
+    variables = merge(local.common_env, var.tracing_environment, {
       BUCKET_NAME      = var.bucket_name
       SEC_MAX_RPS      = tostring(var.ingest_sec_rps)
       MIN_REMAINING_MS = tostring(min(60000, floor(var.ingest_timeout * 1000 / 4)))
@@ -198,6 +204,12 @@ resource "aws_lambda_function" "ingest" {
       AV_MIN_INTERVAL_MS      = tostring(var.av_min_interval_ms)
       TRANSCRIPT_MAX_ATTEMPTS = tostring(var.transcript_max_attempts)
     })
+  }
+
+  # Active: Lambda records a segment per sampled invocation and runs the X-Ray
+  # daemon that receives the OpenTelemetry spans (financial_analyst/tracing.py).
+  tracing_config {
+    mode = "Active"
   }
 
   logging_config {

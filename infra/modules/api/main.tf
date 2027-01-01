@@ -230,7 +230,7 @@ resource "aws_lambda_function" "api" {
   publish = true
 
   environment {
-    variables = {
+    variables = merge(var.tracing_environment, {
       DATA_TABLE_NAME   = var.table_name
       DATA_BUCKET_NAME  = var.bucket_name
       FILINGS_QUEUE_URL = var.queue_url
@@ -261,7 +261,7 @@ resource "aws_lambda_function" "api" {
       TRANSCRIPTS_QUEUE_URL = var.transcripts_queue_url
       TRANSCRIPTS_DLQ_URL   = var.transcripts_dlq_url
       AV_DAILY_REQUEST_CAP  = tostring(var.av_daily_request_cap)
-    }
+    })
   }
 
   tracing_config {

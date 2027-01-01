@@ -262,3 +262,9 @@ variable "secret_recovery_window_days" {
     error_message = "secret_recovery_window_days must be 0 or between 7 and 30."
   }
 }
+
+variable "tracing_environment" {
+  description = "OpenTelemetry tracing settings (OTEL_ENABLED, OTEL_TRACE_SAMPLE_RATIO) merged into the Lambda environment."
+  type        = map(string)
+  default     = {}
+}

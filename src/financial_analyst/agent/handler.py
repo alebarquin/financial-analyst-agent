@@ -69,7 +69,7 @@ from typing import Any
 
 from botocore.exceptions import BotoCoreError, ClientError
 
-from financial_analyst import __version__
+from financial_analyst import __version__, tracing
 from financial_analyst import config as app_config
 from financial_analyst.agent import email_report, graph_spec
 from financial_analyst.agent.ai_spend import (
@@ -1346,7 +1346,36 @@ ACTIONS = {
 }
 
 
+TRACED_ACTIONS = frozenset({*ACTIONS, "healthcheck", "get_graph"})
+
+
+def _span_attributes(event: Any) -> tuple[str, dict[str, Any]]:
+    """Span name + low-cardinality attributes of an invocation (no payloads)."""
+    if not isinstance(event, dict):
+        return "unknown", {}
+    merged = flatten_event(event)
+    action = merged.get("action")
+    action = action if action in TRACED_ACTIONS else "unknown"
+    attrs: dict[str, Any] = {"faa.action": action}
+    for key, name in (("kind", "faa.kind"), ("ticker", "faa.ticker")):
+        value = merged.get(key)
+        if isinstance(value, str) and len(value) <= 32:
+            attrs[name] = value
+    return action, attrs
+
+
 def handler(event: Any, context: Any = None) -> dict[str, Any]:
+    """Lambda entry point: one span per invocation (Step Functions step or dry run).
+
+    Step Functions started by the API with ``traceHeader`` invokes this Lambda in
+    the same X-Ray trace, so API -> Step Functions -> agent is one trace.
+    """
+    action, attributes = _span_attributes(event)
+    with tracing.invocation(f"agent {action}", attributes=attributes):
+        return _handle(event, context)
+
+
+def _handle(event: Any, context: Any = None) -> dict[str, Any]:
     if not isinstance(event, dict):
         raise BadRequestError("event must be a JSON object")
     event = flatten_event(event)

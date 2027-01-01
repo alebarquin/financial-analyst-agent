@@ -33,7 +33,7 @@ import logging
 from datetime import UTC, date, datetime
 from typing import Any
 
-from financial_analyst import config
+from financial_analyst import config, tracing
 from financial_analyst.ingest import filings as fl
 from financial_analyst.ingest import transcripts as tr
 from financial_analyst.ingest.runtime import Deps, Settings, build_deps
@@ -392,7 +392,17 @@ def handle(event: Any, deps: Deps | None, today: date | None = None) -> dict[str
     }
 
 
+TRACED_ACTIONS = frozenset(
+    {"run", "plan_transcripts", "add_company", "reingest_company", HEALTHCHECK_ACTION}
+)
+
+
 def handler(event: Any, context: Any) -> dict[str, Any]:  # Lambda entry point
-    if _is_healthcheck(event):
-        return handle(event, None)  # no AWS clients, no SEC client
-    return handle(event, build_deps())
+    action = event.get("action", "run") if isinstance(event, dict) else "run"
+    action = action if action in TRACED_ACTIONS else "unknown"
+    # One span per scheduled run (the SQS sends inside carry its trace context).
+    with tracing.invocation(f"scheduler {action}", attributes={"faa.action": action}) as span:
+        # A healthcheck needs no AWS clients and no SEC client.
+        result = handle(event, None if _is_healthcheck(event) else build_deps())
+        span.set_attribute("faa.ok", result.get("ok"))
+        return result

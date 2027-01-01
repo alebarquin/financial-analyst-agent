@@ -46,7 +46,7 @@ from langchain_core.tools import BaseTool
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field, ValidationError
 
-from financial_analyst import faults
+from financial_analyst import faults, tracing
 from financial_analyst.agent import graph_spec
 from financial_analyst.agent import triage_tools as tt
 from financial_analyst.agent.graph import (
@@ -55,6 +55,7 @@ from financial_analyst.agent.graph import (
     StructuredOutputError,
     TokenBudgetExceededError,
     _message_text,
+    run_node,
 )
 from financial_analyst.agent.graph_spec import (
     LOAD_ALARM_CONTEXT,
@@ -616,12 +617,15 @@ def _source_of(tool_name: str, args: dict[str, Any]) -> str:
 def run_tool(tools: dict[str, BaseTool], name: str, args: dict[str, Any]) -> str:
     """Invoke one tool; unknown tools and invalid arguments come back as errors."""
     selected = tools.get(name)
-    if selected is None:
-        return json.dumps({"error": f"unknown tool {name!r}; tools: {', '.join(tools)}"})
-    try:
-        return str(selected.invoke(args or {}))
-    except Exception as exc:  # pydantic argument errors etc.: never fail the run
-        return json.dumps({"error": f"invalid arguments ({type(exc).__name__})"})
+    with tracing.span(f"tool.{name}", attributes={"faa.tool": name}) as span:
+        if selected is None:
+            span.set_error("unknown tool")
+            return json.dumps({"error": f"unknown tool {name!r}; tools: {', '.join(tools)}"})
+        try:
+            return str(selected.invoke(args or {}))
+        except Exception as exc:  # pydantic argument errors etc.: never fail the run
+            span.set_error(type(exc).__name__)
+            return json.dumps({"error": f"invalid arguments ({type(exc).__name__})"})
 
 
 # ---------------------------------------------------------------------------
@@ -1053,14 +1057,7 @@ def build_triage_graph(
         effort = config.node_effort(node) if is_llm else None
 
         def run(state: TriageState) -> dict[str, Any]:
-            entry = tracker.begin(node, model_id, effort)
-            try:
-                out = fn(state)
-            except Exception as exc:
-                tracker.end(entry, "error", f"{type(exc).__name__}: {exc}")
-                raise
-            tracker.end(entry, "ok")
-            return out
+            return run_node("triage", node, tracker, fn, state, model_id, effort)
 
         return run
 
