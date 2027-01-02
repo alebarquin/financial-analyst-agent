@@ -4,7 +4,6 @@ import {
   Bell,
   Bot,
   CalendarClock,
-  CircleCheck,
   Database,
   DollarSign,
   FileText,
@@ -16,6 +15,7 @@ import {
   Siren,
   Sparkles,
   TriangleAlert,
+  Workflow,
 } from "lucide-react";
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
@@ -30,7 +30,7 @@ import {
   friendlyAlarmName,
   friendlyModelName,
 } from "@/lib/format";
-import { budgetFillClass, isBudget, SKIP_REASON_LABELS } from "@/lib/budget";
+import { isBudget, SKIP_REASON_LABELS } from "@/lib/budget";
 import { useAsync, useNow } from "@/lib/hooks";
 import type {
   AgentRun,
@@ -40,6 +40,7 @@ import type {
   DeploymentView,
   StatusResponse,
 } from "@/lib/types";
+import { DataBar, InfoPopover } from "./primitives";
 import { SloSection } from "./SloSection";
 import { ErrorState, Skeleton, StatusDot } from "./ui";
 
@@ -115,26 +116,33 @@ export function SystemStatusView() {
     return () => window.clearInterval(id);
   }, [reload]);
 
-  const refreshButton = (
-    <button type="button" className="btn" onClick={() => reload(true)} disabled={status.loading}>
-      <RefreshCw size={15} className={status.loading ? "spin" : undefined} /> Refresh
-    </button>
-  );
+  const s = status.data;
+  const health = s ? overallHealth(s) : null;
 
   const head = (
-    <div className="page-head">
-      <div>
+    <div className="page-head page-head-compact">
+      <span className="row wrap" style={{ gap: "0.6rem" }}>
         <h1 className="page-title">System status</h1>
-        <p className="page-sub">
-          Live view of the ingestion pipeline, the AI analyst and their deployments.
-          {loadedAt && <> Updated {formatRelative(new Date(loadedAt).toISOString(), now)}.</>}
-        </p>
-      </div>
-      {refreshButton}
+        {health && (
+          <span className={`pill pill-${health.level === "ok" ? "ok" : health.level}`} aria-live="polite">
+            <StatusDot status={health.level} title={health.title} /> {health.title}
+          </span>
+        )}
+      </span>
+      <span className="row">
+        {loadedAt && (
+          <span className="muted" style={{ fontSize: "0.8rem" }} title={new Date(loadedAt).toLocaleString("en-US")}>
+            Updated {formatRelative(new Date(loadedAt).toISOString(), now)}
+          </span>
+        )}
+        <button type="button" className="btn btn-sm" onClick={() => reload(true)} disabled={status.loading}>
+          <RefreshCw size={14} className={status.loading ? "spin" : undefined} /> Refresh
+        </button>
+      </span>
     </div>
   );
 
-  if (status.error && !status.data) {
+  if (status.error && !s) {
     return (
       <>
         {head}
@@ -143,40 +151,41 @@ export function SystemStatusView() {
     );
   }
 
-  const s = status.data;
-  if (!s) {
+  if (!s || !health) {
     return (
       <>
         {head}
-        <Skeleton height={84} />
+        <Skeleton height={160} />
         <div className="tele-grid">
-          {Array.from({ length: 5 }, (_, i) => (
-            <Skeleton key={i} height={140} />
+          {Array.from({ length: 4 }, (_, i) => (
+            <Skeleton key={i} height={110} />
           ))}
         </div>
       </>
     );
   }
 
-  const health = overallHealth(s);
-  const HealthIcon = health.level === "ok" ? CircleCheck : health.level === "warn" ? LoaderCircle : Siren;
+  const HealthIcon = health.level === "warn" ? LoaderCircle : Siren;
+  const attention = s.alarms_available ? s.alarms.filter((a) => a.state !== "OK") : [];
+  const healthy = s.alarms_available ? s.alarms.filter((a) => a.state === "OK") : [];
 
   return (
     <>
       {head}
 
-      <section className={`health-banner ${health.level}`} aria-live="polite">
-        <span className="health-icon">
-          <HealthIcon size={22} className={health.level === "warn" ? "spin" : undefined} />
-        </span>
-        <div style={{ flex: 1, minWidth: 200 }}>
-          <div className="health-title">{health.title}</div>
-          <div className="muted" style={{ fontSize: "0.88rem" }}>
-            {health.detail}
+      {health.level !== "ok" && (
+        <section className={`health-banner ${health.level}`} role="status">
+          <span className="health-icon">
+            <HealthIcon size={22} className={health.level === "warn" ? "spin" : undefined} />
+          </span>
+          <div style={{ flex: 1, minWidth: 200 }}>
+            <div className="health-title">{health.title}</div>
+            <div className="muted" style={{ fontSize: "0.88rem" }}>
+              {health.detail}
+            </div>
           </div>
-        </div>
-        <StatusDot status={health.level} title={health.title} />
-      </section>
+        </section>
+      )}
 
       {status.error && (
         <div className="notice notice-warn">
@@ -185,81 +194,109 @@ export function SystemStatusView() {
         </div>
       )}
 
-      <div className="tele-grid">
-        <div className="card tele-card">
-          <span className="tele-head">
-            <CalendarClock size={15} /> Last scheduler run
-          </span>
-          <span className="tele-value">{formatRelative(s.last_scheduler_run, now)}</span>
-          <span className="tele-foot">{formatDateTime(s.last_scheduler_run)} · runs daily</span>
-        </div>
-
-        <div className="card tele-card">
-          <span className="tele-head">
-            <Database size={15} /> Watchlist
-          </span>
-          <span className="tele-value">
-            {s.ready_companies}
-            <span className="muted" style={{ fontSize: "1rem" }}>
-              {" "}
-              / {s.watchlist_count}
-            </span>
-          </span>
-          <span className="tele-foot">
-            ready{s.ingesting_companies > 0 ? ` · ${s.ingesting_companies} ingesting` : ""}
-          </span>
-        </div>
-
-        <div className="card tele-card">
-          <span className="tele-head">
-            <FileText size={15} /> Filings normalized
-          </span>
-          <span className="tele-value">{formatCount(s.total_filings)}</span>
-          <span className="tele-foot">10-K and 10-Q in the filing index</span>
-        </div>
-
-        <div className="card tele-card">
-          <span className="tele-head">
-            <Inbox size={15} /> SQS queue depth
-          </span>
-          <div className="queue-bars">
-            <QueueCell label="Visible" value={s.queue.visible} hot={(s.queue.visible ?? 0) > 0} />
-            <QueueCell label="In flight" value={s.queue.in_flight} hot={(s.queue.in_flight ?? 0) > 0} />
-            <QueueCell label="DLQ" value={s.queue.dlq} bad={(s.queue.dlq ?? 0) > 0} />
+      {attention.length > 0 && (
+        <section className="card panel" aria-label="Alarms needing attention">
+          <div className="panel-head">
+            <h2 className="panel-title">
+              <Siren size={17} color="var(--danger)" /> Alarms needing attention
+            </h2>
+            <Link href="/incidents" className="link" style={{ fontSize: "0.8rem" }}>
+              Open incidents
+            </Link>
           </div>
-          <span className="tele-foot">
-            {(s.queue.dlq ?? 0) > 0 ? "Dead-lettered messages need a look" : "Dead-letter queue empty"}
-          </span>
-        </div>
-
-        {s.transcripts && <TranscriptsCard t={s.transcripts} now={now} />}
-
-        <AiBudgetCard budget={s.ai_budget} />
-
-        <div className="card tele-card">
-          <span className="tele-head">
-            <DollarSign size={15} /> AWS cost, month to date
-          </span>
-          <span className="tele-value">{formatMoney(s.cost_mtd.amount_usd, s.cost_mtd.currency)}</span>
-          <span className="tele-foot">
-            {s.cost_mtd.source === "unavailable"
-              ? "Cost Explorer unavailable right now"
-              : `Since ${formatDate(s.cost_mtd.period_start)} · cached ${formatRelative(s.cost_mtd.cached_at, now)}, refreshed every 24h`}
-          </span>
-        </div>
-      </div>
+          <div className="alarm-grid">
+            {attention.map((a) => (
+              <AlarmCard key={a.name ?? a.updated_at} alarm={a} now={now} />
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Own request (GET /status/slo): never blocks the pipeline status. */}
       <SloSection />
 
-      <section className="card panel">
+      <section className="card panel" aria-label="Pipeline">
+        <div className="panel-head">
+          <h2 className="panel-title">
+            <Workflow size={17} /> Pipeline
+          </h2>
+        </div>
+        <div className="stat-grid">
+          <StatTile
+            icon={<CalendarClock size={14} />}
+            label="Scheduler"
+            value={formatRelative(s.last_scheduler_run, now)}
+            foot="last run · daily"
+            title={formatDateTime(s.last_scheduler_run)}
+          />
+          <StatTile
+            icon={<Database size={14} />}
+            label="Watchlist"
+            value={
+              <>
+                {s.ready_companies}
+                <span className="muted"> / {s.watchlist_count}</span>
+              </>
+            }
+            foot={`ready${s.ingesting_companies > 0 ? ` · ${s.ingesting_companies} ingesting` : ""}`}
+          >
+            <DataBar
+              value={s.watchlist_count > 0 ? (s.ready_companies / s.watchlist_count) * 100 : null}
+              tone={s.ingesting_companies > 0 ? "warn" : "ok"}
+            />
+          </StatTile>
+          <StatTile
+            icon={<FileText size={14} />}
+            label="Filings normalized"
+            value={formatCount(s.total_filings)}
+            info="10-K and 10-Q filings in the filing index."
+          />
+          <StatTile
+            icon={<Inbox size={14} />}
+            label="SQS queue depth"
+            info="Filing ingestion queue: visible messages, messages in flight and the dead-letter queue."
+            foot={(s.queue.dlq ?? 0) > 0 ? <span className="text-danger">Dead-lettered messages need a look</span> : "DLQ empty"}
+          >
+            <div className="queue-bars">
+              <QueueCell label="Visible" value={s.queue.visible} hot={(s.queue.visible ?? 0) > 0} />
+              <QueueCell label="In flight" value={s.queue.in_flight} hot={(s.queue.in_flight ?? 0) > 0} />
+              <QueueCell label="DLQ" value={s.queue.dlq} bad={(s.queue.dlq ?? 0) > 0} />
+            </div>
+          </StatTile>
+          {s.transcripts && <TranscriptsTile t={s.transcripts} now={now} />}
+        </div>
+      </section>
+
+      <section className="card panel" aria-label="Costs">
+        <div className="panel-head">
+          <h2 className="panel-title">
+            <DollarSign size={17} /> Costs
+          </h2>
+        </div>
+        <div className="stat-grid stat-grid-2">
+          <AiBudgetTile budget={s.ai_budget} />
+          <StatTile
+            icon={<DollarSign size={14} />}
+            label="AWS cost MTD"
+            value={formatMoney(s.cost_mtd.amount_usd, s.cost_mtd.currency)}
+            foot={s.cost_mtd.source === "unavailable" ? "Cost Explorer unavailable right now" : `since ${formatDate(s.cost_mtd.period_start)}`}
+            info={
+              s.cost_mtd.source === "unavailable"
+                ? "Cost Explorer is unavailable right now."
+                : `Account-wide AWS cost from Cost Explorer, cached ${formatRelative(s.cost_mtd.cached_at, now)} and refreshed every 24h.`
+            }
+          />
+        </div>
+      </section>
+
+      <section className="card panel" aria-label="CloudWatch alarms">
         <div className="panel-head">
           <h2 className="panel-title">
             <Bell size={17} /> CloudWatch alarms
           </h2>
           {s.alarms_available && (
             <span className="muted" style={{ fontSize: "0.8rem" }}>
-              {s.alarms.filter((a) => a.state === "OK").length} of {s.alarms.length} OK
+              {healthy.length} of {s.alarms.length} OK
             </span>
           )}
         </div>
@@ -271,10 +308,22 @@ export function SystemStatusView() {
           <div className="chart-empty" style={{ height: 80 }}>
             No alarms configured
           </div>
+        ) : healthy.length === 0 ? (
+          <p className="muted" style={{ fontSize: "0.82rem", margin: 0 }}>
+            No alarm is OK right now (see above).
+          </p>
         ) : (
-          <div className="alarm-grid">
-            {s.alarms.map((a) => (
-              <AlarmCard key={a.name ?? a.updated_at} alarm={a} now={now} />
+          <div className="alarm-chips" role="list" aria-label="Healthy alarms">
+            {healthy.map((a) => (
+              <span
+                key={a.name ?? a.updated_at}
+                role="listitem"
+                className="alarm-chip"
+                title={`Within threshold · updated ${formatRelative(a.updated_at, now)} (${formatDateTime(a.updated_at)})`}
+              >
+                <StatusDot status="ok" title="OK" />
+                {friendlyAlarmName(a.name)}
+              </span>
             ))}
           </div>
         )}
@@ -301,48 +350,77 @@ function runTone(r: AgentRun): "ok" | "warn" | "danger" {
   return "warn";
 }
 
-function AiBudgetCard({ budget }: { budget: StatusResponse["ai_budget"] | undefined }) {
-  if (!isBudget(budget)) {
-    return (
-      <div className="card tele-card">
-        <span className="tele-head">
-          <Sparkles size={15} /> AI spend, month to date
+function StatTile({
+  icon,
+  label,
+  value,
+  foot,
+  info,
+  title,
+  children,
+}: {
+  icon: React.ReactNode;
+  label: string;
+  value?: React.ReactNode;
+  foot?: React.ReactNode;
+  info?: React.ReactNode;
+  title?: string;
+  children?: React.ReactNode;
+}) {
+  return (
+    <div className="stat-tile">
+      <span className="tele-head">
+        {icon} {label}
+        {info && (
+          <InfoPopover label={`About ${label}`} width={260}>
+            <p>{info}</p>
+          </InfoPopover>
+        )}
+      </span>
+      {value !== undefined && (
+        <span className="stat-value" title={title}>
+          {value}
         </span>
-        <span className="tele-value">—</span>
-        <span className="tele-foot">AI spend is unavailable right now</span>
-      </div>
-    );
+      )}
+      {children}
+      {foot && <span className="tele-foot">{foot}</span>}
+    </div>
+  );
+}
+
+function AiBudgetTile({ budget }: { budget: StatusResponse["ai_budget"] | undefined }) {
+  if (!isBudget(budget)) {
+    return <StatTile icon={<Sparkles size={14} />} label="AI spend MTD" value="—" foot="AI spend is unavailable right now" />;
   }
   const pct = budget.hard_stop_usd > 0 ? Math.min(100, (budget.month_to_date_usd / budget.hard_stop_usd) * 100) : 0;
-  const tone = budget.state === "hard_stop" ? "text-danger" : budget.state === "warning" ? "text-warn" : "muted";
+  const tone = budget.state === "hard_stop" ? "danger" : budget.state === "warning" ? "warn" : "ok";
   return (
-    <div className="card tele-card">
-      <span className="tele-head">
-        <Sparkles size={15} /> AI spend, month to date
-      </span>
-      <span className="tele-value">
-        {formatCostUsd(budget.month_to_date_usd)}
-        <span className="muted" style={{ fontSize: "1rem" }}>
-          {" "}
-          / {formatCostUsd(budget.hard_stop_usd)}
-        </span>
-      </span>
-      <div className="progress-track" aria-label={`${pct.toFixed(1)}% of the monthly AI hard stop`}>
-        <div
-          className={`progress-fill ${budgetFillClass(budget.state)}`}
-          style={{ width: `${Math.max(pct, budget.month_to_date_usd > 0 ? 1 : 0)}%` }}
-        />
-      </div>
-      <span className={`tele-foot ${tone}`}>
-        {budget.state === "hard_stop"
-          ? "Hard stop reached: automatic analyses paused until next month (UTC)"
-          : budget.state === "warning"
-            ? `Warning: over ${formatCostUsd(budget.warning_usd)} this month`
-            : `Bedrock tokens · warning at ${formatCostUsd(budget.warning_usd)}`}
-        {" · "}
-        {budget.analyses_today} / {budget.daily_safety_limit} analyses today
-      </span>
-    </div>
+    <StatTile
+      icon={<Sparkles size={14} />}
+      label="AI spend MTD"
+      value={
+        <>
+          {formatCostUsd(budget.month_to_date_usd)}
+          <span className="muted"> / {formatCostUsd(budget.hard_stop_usd)}</span>
+        </>
+      }
+      info={`Bedrock tokens this UTC month. Warning at ${formatCostUsd(budget.warning_usd)}; at the ${formatCostUsd(budget.hard_stop_usd)} hard stop automatic analyses pause until next month.`}
+      foot={
+        <>
+          <span className={tone === "ok" ? undefined : `text-${tone}`}>
+            {budget.state === "hard_stop" ? "Hard stop reached" : budget.state === "warning" ? "Over the warning" : "Within budget"}
+          </span>
+          {" · "}
+          {budget.analyses_today} / {budget.daily_safety_limit} analyses today
+        </>
+      }
+    >
+      <DataBar
+        value={Math.max(pct, budget.month_to_date_usd > 0 ? 1 : 0)}
+        tone={tone}
+        title={`${pct.toFixed(1)}% of the monthly AI hard stop`}
+      />
+    </StatTile>
   );
 }
 
@@ -357,7 +435,7 @@ function AgentRunsPanel({ data, error, now }: { data: AgentRunsResponse | null; 
         </h2>
         {runs.length > 0 && (
           <span className="muted" style={{ fontSize: "0.8rem" }}>
-            Step Functions · last {runs.length} · {formatCostUsd(spent)} in tokens
+            last {runs.length} · {formatCostUsd(spent)}
           </span>
         )}
       </div>
@@ -372,34 +450,32 @@ function AgentRunsPanel({ data, error, now }: { data: AgentRunsResponse | null; 
           No analyses yet: new 10-K / 10-Q filings and earnings calls trigger one automatically
         </div>
       ) : (
-        <div className="alarm-grid">
+        <ol className="event-timeline">
           {runs.map((r) => (
-            <AgentRunCard key={r.run_id} run={r} now={now} />
+            <AgentRunItem key={r.run_id} run={r} now={now} />
           ))}
-        </div>
+        </ol>
       )}
     </section>
   );
 }
 
-function AgentRunCard({ run: r, now }: { run: AgentRun; now: number }) {
+function AgentRunItem({ run: r, now }: { run: AgentRun; now: number }) {
   const tone = runTone(r);
   const status = r.status ?? "Unknown";
   const tokens =
-    r.input_tokens !== null || r.output_tokens !== null
-      ? `${formatCount(r.input_tokens)} in / ${formatCount(r.output_tokens)} out`
-      : null;
+    r.input_tokens !== null || r.output_tokens !== null ? formatCount((r.input_tokens ?? 0) + (r.output_tokens ?? 0)) : null;
   return (
-    <div className={`alarm-card${tone === "danger" ? " alarm" : ""}`} title={r.error ?? r.detail ?? undefined}>
-      <div className="row" style={{ justifyContent: "space-between", gap: "0.5rem" }}>
-        <span className="row">
-          <StatusDot status={tone} title={status} />
+    <li className={`ev-item ev-${tone}`}>
+      <span className="ev-dot" aria-hidden="true" />
+      <div className="ev-card">
+        <span className="ev-main">
           {r.ticker ? (
             <Link href={`/company/${encodeURIComponent(r.ticker)}`} className="link">
-              <strong style={{ fontSize: "0.9rem" }}>{r.ticker}</strong>
+              <strong>{r.ticker}</strong>
             </Link>
           ) : (
-            <strong style={{ fontSize: "0.9rem" }}>—</strong>
+            <strong>—</strong>
           )}
           {r.kind === "triage" ? (
             <Link href="/incidents" className="pill pill-info" title="Incident triage run">
@@ -412,32 +488,33 @@ function AgentRunCard({ run: r, now }: { run: AgentRun; now: number }) {
           ) : (
             r.form && <span className="pill pill-mono">{r.form}</span>
           )}
+          <span className={`pill pill-${tone}`}>{status}</span>
+          <span className="spacer" />
+          <span className="ev-time" title={formatDateTime(r.started_at)}>
+            {formatRelative(r.started_at, now)}
+          </span>
         </span>
-        <span className={`pill pill-${tone === "ok" ? "ok" : tone === "danger" ? "danger" : "warn"}`}>{status}</span>
+        <span className="ev-meta">
+          {r.model_id && (
+            <span className="pill" title={r.model_id}>
+              {friendlyModelName(r.model_id)}
+              {r.effort ? ` · ${r.effort}` : ""}
+            </span>
+          )}
+          {tokens && (
+            <span className="num" title={`${formatCount(r.input_tokens)} in / ${formatCount(r.output_tokens)} out`}>
+              {tokens} tok · {formatCostUsd(r.estimated_cost_usd)}
+            </span>
+          )}
+          {r.status === "SKIPPED" && r.reason && <span>{SKIP_REASON_LABELS[r.reason] ?? r.reason}</span>}
+        </span>
+        {r.error && (
+          <span className="ev-error" title={r.error}>
+            {r.error}
+          </span>
+        )}
       </div>
-      {r.model_id && (
-        <span className="muted" style={{ fontSize: "0.78rem" }} title={r.model_id}>
-          {friendlyModelName(r.model_id)}
-          {r.effort ? ` · ${r.effort} effort` : ""}
-        </span>
-      )}
-      {tokens && (
-        <span className="num" style={{ fontSize: "0.8rem" }}>
-          {tokens} · {formatCostUsd(r.estimated_cost_usd)}
-        </span>
-      )}
-      <span className="muted" style={{ fontSize: "0.78rem" }}>
-        Started {formatDateTime(r.started_at)} ({formatRelative(r.started_at, now)})
-      </span>
-      {r.status === "SKIPPED" && r.reason && (
-        <span className="muted" style={{ fontSize: "0.78rem" }}>
-          {SKIP_REASON_LABELS[r.reason] ?? r.reason}
-        </span>
-      )}
-      {r.error && (
-        <span style={{ fontSize: "0.75rem", color: "var(--danger)", overflowWrap: "anywhere" }}>{r.error}</span>
-      )}
-    </div>
+    </li>
   );
 }
 
@@ -482,63 +559,59 @@ function DeploymentsPanel({
           No deployments yet
         </div>
       ) : (
-        <div className="alarm-grid">
+        <ol className="event-timeline">
           {list.map((d, i) => (
-            <DeploymentCard key={d.id ?? `deployment-${i}`} deployment={d} now={now} />
+            <DeploymentItem key={d.id ?? `deployment-${i}`} deployment={d} now={now} />
           ))}
-        </div>
+        </ol>
       )}
     </section>
   );
 }
 
-function DeploymentCard({ deployment: d, now }: { deployment: DeploymentView; now: number }) {
+function DeploymentItem({ deployment: d, now }: { deployment: DeploymentView; now: number }) {
   const tone = deploymentTone(d);
   const status = d.status ?? "Unknown";
   const service = SERVICE_LABELS[d.service ?? ""] ?? d.service ?? "Unknown";
-  const versions =
-    d.previous_version || d.version ? `v${d.previous_version ?? "?"} → v${d.version ?? "?"}` : "—";
   return (
-    <div className={`alarm-card${tone === "danger" ? " alarm" : ""}`} title={d.rollback_reason ?? undefined}>
-      <div className="row" style={{ justifyContent: "space-between", gap: "0.5rem" }}>
-        <span className="row">
-          <StatusDot status={tone} title={status} />
-          <strong style={{ fontSize: "0.9rem" }}>
-            {service}
-            {d.is_rollback ? " (rollback)" : ""}
-          </strong>
+    <li className={`ev-item ev-${tone}`}>
+      <span className="ev-dot" aria-hidden="true" />
+      <div className="ev-card">
+        <span className="ev-main">
+          <strong>{service}</strong>
+          {d.is_rollback && <span className="pill pill-warn">rollback deploy</span>}
+          {(d.previous_version || d.version) && (
+            <span className="pill pill-mono">
+              v{d.previous_version ?? "?"} → v{d.version ?? "?"}
+            </span>
+          )}
+          <span className={`pill pill-${tone}`}>{status}</span>
+          {d.rolled_back && <span className="pill pill-danger">Rolled back</span>}
+          <span className="spacer" />
+          <span className="ev-time" title={formatDateTime(d.started_at)}>
+            {formatRelative(d.started_at, now)}
+          </span>
+          <InfoPopover label={`${service} deployment details`} align="end" width={290}>
+            <dl className="popover-dl">
+              <dt>Started</dt>
+              <dd>{formatDateTime(d.started_at)}</dd>
+              <dt>Ended</dt>
+              <dd>{d.ended_at ? formatDateTime(d.ended_at) : "In progress"}</dd>
+              {d.id && (
+                <>
+                  <dt>Deployment</dt>
+                  <dd className="mono" style={{ overflowWrap: "anywhere" }}>
+                    {d.id}
+                  </dd>
+                </>
+              )}
+            </dl>
+          </InfoPopover>
         </span>
-        <span className={`pill pill-${tone === "ok" ? "ok" : tone === "danger" ? "danger" : "warn"}`}>{status}</span>
+        {!d.ended_at && <span className="ev-meta">In progress</span>}
+        {d.rolled_back && d.rollback_reason && <span className="ev-error">{d.rollback_reason}</span>}
       </div>
-      <span className="pill pill-mono" style={{ alignSelf: "flex-start" }}>
-        {versions}
-      </span>
-      <span className="muted" style={{ fontSize: "0.78rem" }}>
-        Started {formatDateTime(d.started_at)} ({formatRelative(d.started_at, now)})
-      </span>
-      <span className="muted" style={{ fontSize: "0.78rem" }}>
-        {d.ended_at ? `Ended ${formatDateTime(d.ended_at)}` : "In progress"}
-      </span>
-      <span
-        style={{
-          fontSize: "0.82rem",
-          color: d.rolled_back ? "var(--danger)" : undefined,
-        }}
-        className={d.rolled_back ? undefined : "muted"}
-      >
-        Rolled back: {d.rolled_back ? "yes" : "no"}
-      </span>
-      {d.rolled_back && d.rollback_reason && (
-        <span className="muted" style={{ fontSize: "0.75rem" }}>
-          {d.rollback_reason}
-        </span>
-      )}
-      {d.id && (
-        <span className="muted pill-mono" style={{ fontSize: "0.72rem" }}>
-          {d.id}
-        </span>
-      )}
-    </div>
+    </li>
   );
 }
 
@@ -554,7 +627,7 @@ const FETCH_OUTCOMES: Record<string, string> = {
   error: "last request failed",
 };
 
-function TranscriptsCard({ t, now }: { t: StatusResponse["transcripts"]; now: number }) {
+function TranscriptsTile({ t, now }: { t: StatusResponse["transcripts"]; now: number }) {
   const pending = t.counts.pending + t.counts.queued + t.counts.not_available + t.counts.error;
   const foot = !t.enabled
     ? "Transcript ingestion disabled"
@@ -564,27 +637,26 @@ function TranscriptsCard({ t, now }: { t: StatusResponse["transcripts"]; now: nu
         ? `${FETCH_OUTCOMES[t.last_fetch_outcome] ?? t.last_fetch_outcome} · ${formatRelative(t.last_fetch_at, now)}`
         : `Planned ${formatRelative(t.last_plan_at, now)}`;
   return (
-    <div className="card tele-card">
-      <span className="tele-head">
-        <Mic size={15} /> Earnings call transcripts
-      </span>
-      <span className="tele-value">
-        {formatCount(t.counts.stored)}
-        <span className="muted" style={{ fontSize: "1rem" }}>
-          {" "}
-          stored · {formatCount(t.analyzed)} analyzed
-        </span>
-      </span>
+    <StatTile
+      icon={<Mic size={14} />}
+      label="Transcripts"
+      value={
+        <>
+          {formatCount(t.counts.stored)}
+          <span className="muted"> stored · {formatCount(t.analyzed)} analyzed</span>
+        </>
+      }
+      info={`Earnings call transcripts: ${t.requests_today} of ${t.daily_cap} API requests used today${
+        t.counts.unavailable > 0 ? `; ${t.counts.unavailable} calls unavailable` : ""
+      }.`}
+      foot={<span className={t.rate_limited_today ? "text-warn" : undefined}>{foot}</span>}
+    >
       <div className="queue-bars">
         <QueueCell label={`Req. / ${t.daily_cap}`} value={t.requests_today} hot={t.requests_today >= t.daily_cap} />
         <QueueCell label="Pending" value={pending} hot={pending > 0} />
         <QueueCell label="DLQ" value={t.queue.dlq} bad={(t.queue.dlq ?? 0) > 0} />
       </div>
-      <span className={`tele-foot${t.rate_limited_today ? " text-warn" : ""}`}>
-        {foot}
-        {t.counts.unavailable > 0 ? ` · ${t.counts.unavailable} unavailable` : ""}
-      </span>
-    </div>
+    </StatTile>
   );
 }
 
@@ -602,7 +674,7 @@ function AlarmCard({ alarm, now }: { alarm: AlarmView; now: number }) {
   const summary =
     state === "OK" ? "Within threshold" : state === "ALARM" ? "Threshold breached" : "Waiting for data";
   return (
-    <div className={`alarm-card${state === "ALARM" ? " alarm" : ""}`} title={alarm.reason ?? undefined}>
+    <div className={`alarm-card${state === "ALARM" ? " alarm" : ""}`}>
       <div className="row">
         <StatusDot status={state === "OK" ? "ok" : state === "ALARM" ? "danger" : "warn"} title={summary} />
         <strong style={{ fontSize: "0.9rem" }}>{friendlyAlarmName(alarm.name)}</strong>
@@ -610,8 +682,13 @@ function AlarmCard({ alarm, now }: { alarm: AlarmView; now: number }) {
       <span className={state === "ALARM" ? "" : "muted"} style={{ fontSize: "0.82rem", color: state === "ALARM" ? "var(--danger)" : undefined }}>
         {summary}
       </span>
-      <span className="muted" style={{ fontSize: "0.75rem" }}>
-        Updated {formatRelative(alarm.updated_at, now)}
+      {alarm.reason && (
+        <span className="muted" style={{ fontSize: "0.76rem", overflowWrap: "anywhere" }}>
+          {alarm.reason}
+        </span>
+      )}
+      <span className="muted" style={{ fontSize: "0.75rem" }} title={formatDateTime(alarm.updated_at)}>
+        Since {formatRelative(alarm.updated_at, now)}
       </span>
     </div>
   );

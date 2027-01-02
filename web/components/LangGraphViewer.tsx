@@ -16,6 +16,8 @@ import {
   type TraceHighlight,
 } from "@/lib/adminConfig";
 import { formatCostUsd, formatCount, friendlyModelName } from "@/lib/format";
+import { ConfigNumberField } from "./adminUi";
+import { Collapsible, InfoPopover } from "./primitives";
 import type {
   AdminLimits,
   AdminRun,
@@ -442,6 +444,19 @@ function NodeInspector({
         <span className="row" style={{ gap: "0.35rem" }}>
           <span className="pill pill-mono">{node.kind}</span>
           <span className={`pill ${node.optional ? "pill-info" : "pill-violet"}`}>{node.optional ? "Optional" : "Core"}</span>
+          <InfoPopover label={`About the ${node.optional ? "optional" : "core"} node`} align="end" width={270}>
+            {node.optional ? (
+              <p>Optional node: the conditional edge routes around it when disabled.</p>
+            ) : (
+              <p>Core node: always runs. Topology changes go through Git, CI and the CodeDeploy canary.</p>
+            )}
+            {isLlm && !editable && (
+              <p>
+                Runs on the default model ({friendlyModelName(draft.default_model_id)}) within the global token caps. Its
+                prompt is built in (changes go through Git, CI and the CodeDeploy canary).
+              </p>
+            )}
+          </InfoPopover>
         </span>
       </div>
       <p className="muted" style={{ fontSize: "0.84rem", margin: "0 0 0.8rem" }}>
@@ -507,30 +522,33 @@ function NodeInspector({
             />
             <span>
               <strong>{enabled ? "Enabled" : "Disabled"}</strong>
-              <span className="muted" style={{ display: "block", fontSize: "0.78rem" }}>
-                Optional node: the conditional edge routes around it when disabled.
+              <span className="muted" style={{ display: "block", fontSize: "0.76rem" }}>
+                {enabled ? "Runs in the draft" : "Routed around in the draft"}
               </span>
             </span>
           </label>
         )}
-        {!node.optional && !isLlm && (
-          <p className="muted" style={{ fontSize: "0.8rem", margin: 0 }}>
-            Core node: always runs. Topology changes go through Git, CI and the CodeDeploy canary.
-          </p>
-        )}
 
         {isLlm && !editable && (
           <>
-            <p className="muted" style={{ fontSize: "0.8rem", margin: 0 }}>
-              Runs on the default model ({friendlyModelName(draft.default_model_id)}) within the global token caps. Its
-              prompt is built in (changes go through Git, CI and the CodeDeploy canary).
+            <p className="muted" style={{ fontSize: "0.78rem", margin: 0 }}>
+              Default model · {friendlyModelName(draft.default_model_id)}
             </p>
-            <label className="field">
-              <span className="field-label">
-                Built-in system prompt <span className="pill">read-only</span>
-              </span>
-              <textarea className="textarea" value={node.default_prompt} rows={10} readOnly spellCheck={false} />
-            </label>
+            <Collapsible
+              size="sm"
+              title="Built-in system prompt"
+              badge={<span className="pill">read-only</span>}
+              summary={`${node.default_prompt.length.toLocaleString("en-US")} chars`}
+            >
+              <textarea
+                className="textarea textarea-readonly"
+                value={node.default_prompt}
+                rows={10}
+                readOnly
+                spellCheck={false}
+                aria-label={`Built-in system prompt of ${node.label}`}
+              />
+            </Collapsible>
           </>
         )}
 
@@ -626,38 +644,31 @@ function countTools(calls: string[]): [string, number][] {
 
 function CapsEditor({ bounds, draft, active, onChange }: Props) {
   return (
-    <section className="card panel">
-      <div className="panel-head" style={{ marginBottom: "0.6rem" }}>
-        <h3 className="panel-title">Global caps</h3>
-        <span className="muted" style={{ fontSize: "0.75rem" }}>
-          Hard server-side bounds
-        </span>
+    <section className="card panel caps-card">
+      <div className="panel-head" style={{ marginBottom: "0.5rem" }}>
+        <h3 className="panel-title" style={{ fontSize: "0.92rem" }}>
+          Global caps
+          <InfoPopover label="About the global caps" width={260}>
+            <p>Hard server-side bounds shared by every graph. Saved with the rest of the draft.</p>
+          </InfoPopover>
+        </h3>
       </div>
       <div className="caps-grid">
         {CAP_FIELDS.map(({ name, label, hint }) => {
           const { min, max } = bounds[name];
-          const value = draft[name];
-          const invalid = !Number.isInteger(value) || value < min || value > max;
           return (
-            <label key={name} className="field">
-              <span className="field-label">
-                {label}
-                {value !== active[name] && <span className="pill pill-warn" style={{ marginLeft: 4 }}>changed</span>}
-              </span>
-              <input
-                type="number"
-                className={`input num${invalid ? " input-invalid" : ""}`}
-                min={min}
-                max={max}
-                step={1}
-                value={Number.isFinite(value) ? value : ""}
-                onChange={(e) => onChange({ ...draft, [name]: e.target.value === "" ? Number.NaN : Number(e.target.value) })}
-                aria-invalid={invalid}
-              />
-              <span className={invalid ? "text-danger" : "muted"} style={{ fontSize: "0.72rem" }}>
-                {hint} · {min.toLocaleString("en-US")}–{max.toLocaleString("en-US")}
-              </span>
-            </label>
+            <ConfigNumberField
+              key={name}
+              label={label}
+              hint={hint}
+              min={min}
+              max={max}
+              step={1}
+              integer
+              value={draft[name]}
+              changed={draft[name] !== active[name]}
+              onChange={(v) => onChange({ ...draft, [name]: v })}
+            />
           );
         })}
       </div>

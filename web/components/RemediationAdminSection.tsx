@@ -4,15 +4,20 @@ import {
   Ban,
   Bot,
   Brain,
+  Bug,
   ChevronDown,
   ChevronRight,
   CircleCheck,
+  CircleX,
+  Clock,
   Coins,
   ExternalLink,
   GitBranch,
   GitPullRequest,
+  Inbox,
   Info,
   LoaderCircle,
+  Play,
   RefreshCw,
   ShieldCheck,
   TriangleAlert,
@@ -37,13 +42,28 @@ import { useAsync, useNow } from "@/lib/hooks";
 import { incidentHref, prLabel, remediationStatusHint, remediationTone, safePrUrl } from "@/lib/incidents";
 import type {
   AdminConfigResponse,
+  AdminRemediationsResponse,
   EditableAIConfig,
   RemediationEffort,
   RemediationModel,
   RemediationRun,
 } from "@/lib/types";
+import type { AsyncState } from "@/lib/hooks";
+import { AdminLink, ConfigNumberField, SavedWithConfigInfo, StepStrip, type Step } from "./adminUi";
+import { Collapsible, DataBar, InfoPopover } from "./primitives";
 
 const REFRESH_MS = 30_000;
+
+/** GET /admin/remediations, polled; shared by the KPI strip and the Remediation tab. */
+export function useRemediations(token: () => Promise<string>): AsyncState<AdminRemediationsResponse> {
+  const state = useAsync(async (signal) => adminApi.remediations(await token(), signal, 20), "remediation-admin-runs");
+  const { reload } = state;
+  useEffect(() => {
+    const id = window.setInterval(() => reload(true), REFRESH_MS);
+    return () => window.clearInterval(id);
+  }, [reload]);
+  return state;
+}
 
 /* ================================================================== config */
 
@@ -70,14 +90,21 @@ export function RemediationConfigCard({
   const errors = remediationErrors(draft, data.bounds, models);
   const typical = data.remediation_catalog?.typical_run_tokens_by_effort?.[draft.remediation_effort];
 
+  const maxCost = Math.max(0, ...models.map((m) => m.estimated_run_cost_usd_by_effort[draft.remediation_effort] ?? 0));
+  const monthly =
+    estimate !== null && Number.isFinite(draft.max_remediations_per_month)
+      ? formatRunEstimate(estimate * draft.max_remediations_per_month)
+      : null;
+
   return (
     <section className="card panel" aria-label="Remediation agent settings" id="remediation-config">
       <div className="panel-head" style={{ marginBottom: "0.6rem" }}>
         <h3 className="panel-title">
-          <Bot size={16} /> Remediation Agent (Claude Agent SDK)
+          <Bot size={16} /> Remediation agent settings
         </h3>
-        <span className="muted" style={{ fontSize: "0.75rem" }}>
-          Saved with the config (versioned, audited, rollback) · read by the GitHub Actions runner at run time
+        <span className="row" style={{ gap: "0.35rem" }}>
+          <span className="pill pill-mono">Claude Agent SDK</span>
+          <SavedWithConfigInfo extra={<p>The GitHub Actions runner reads them at run time; nothing is redeployed.</p>} />
         </span>
       </div>
 
@@ -92,6 +119,7 @@ export function RemediationConfigCard({
               key={m.model_id}
               model={m}
               effort={draft.remediation_effort}
+              maxCost={maxCost}
               selected={m.model_id === draft.remediation_model_id}
               active={m.model_id === data.config.remediation_model_id}
               onPick={() => setDraft({ ...draft, remediation_model_id: m.model_id })}
@@ -136,17 +164,35 @@ export function RemediationConfigCard({
             <Coins size={12} /> Est. {formatRunEstimate(estimate)} / run
           </span>
         </div>
-        <p className="muted" style={{ fontSize: "0.76rem", margin: 0 }}>
-          Extended thinking: <strong>{thinkingLabel(draft.remediation_effort, budgets)}</strong> (
-          <code className="mono">MAX_THINKING_TOKENS</code>; thinking bills as output). Worst case per run is bounded by
-          the token cap below ({formatCount(draft.remediation_max_tokens)} tokens) and the monthly cap (
-          {Number.isFinite(draft.max_remediations_per_month) ? draft.max_remediations_per_month : "—"} runs
-          {estimate !== null && Number.isFinite(draft.max_remediations_per_month)
-            ? `, ≈${formatRunEstimate(estimate * draft.max_remediations_per_month)} / month at typical usage`
-            : ""}
-          ). Active: {friendlyModelName(data.config.remediation_model_id)} · {data.config.remediation_effort} ·{" "}
-          {formatRunEstimate(activeEstimate)} / run.
-        </p>
+        <dl className="kv-strip">
+          <div>
+            <dt>Thinking</dt>
+            <dd>{thinkingLabel(draft.remediation_effort, budgets)}</dd>
+          </div>
+          <div>
+            <dt>Monthly at typical usage</dt>
+            <dd className="num">{monthly ?? "—"}</dd>
+          </div>
+          <div>
+            <dt>Active</dt>
+            <dd>
+              {friendlyModelName(data.config.remediation_model_id)} · {data.config.remediation_effort} ·{" "}
+              {formatRunEstimate(activeEstimate)} / run
+            </dd>
+          </div>
+          <div className="kv-info">
+            <InfoPopover label="How the remediation cost is bounded" align="end" width={300}>
+              <p>
+                Extended thinking is set with <code className="mono">MAX_THINKING_TOKENS</code>; thinking bills as output.
+              </p>
+              <p>
+                Worst case per run is bounded by the token cap below ({formatCount(draft.remediation_max_tokens)} tokens)
+                and the monthly cap ({Number.isFinite(draft.max_remediations_per_month) ? draft.max_remediations_per_month : "—"}{" "}
+                runs). Estimates come from the API catalog.
+              </p>
+            </InfoPopover>
+          </div>
+        </dl>
         {selected?.budget_warning && defaultModel && (
           <div className="notice notice-warn">
             <Coins size={16} />
@@ -162,32 +208,19 @@ export function RemediationConfigCard({
       <div className="caps-grid" style={{ marginTop: "0.8rem" }}>
         {REMEDIATION_CAP_FIELDS.map(({ name, label, hint, step }) => {
           const { min, max } = remediationBounds(data.bounds, name);
-          const value = draft[name];
-          const invalid = !Number.isInteger(value) || value < min || value > max;
           return (
-            <label key={name} className="field">
-              <span className="field-label">
-                {label}
-                {value !== data.config[name] && (
-                  <span className="pill pill-warn" style={{ marginLeft: 4 }}>
-                    changed
-                  </span>
-                )}
-              </span>
-              <input
-                type="number"
-                className={`input num${invalid ? " input-invalid" : ""}`}
-                min={min}
-                max={max}
-                step={step}
-                value={Number.isFinite(value) ? value : ""}
-                onChange={(e) => setDraft({ ...draft, [name]: e.target.value === "" ? Number.NaN : Number(e.target.value) })}
-                aria-invalid={invalid}
-              />
-              <span className={invalid ? "text-danger" : "muted"} style={{ fontSize: "0.72rem" }}>
-                {hint} ({min.toLocaleString("en-US")}–{max.toLocaleString("en-US")})
-              </span>
-            </label>
+            <ConfigNumberField
+              key={name}
+              label={label}
+              hint={hint}
+              min={min}
+              max={max}
+              step={step}
+              integer
+              value={draft[name]}
+              changed={draft[name] !== data.config[name]}
+              onChange={(v) => setDraft({ ...draft, [name]: v })}
+            />
           );
         })}
       </div>
@@ -197,8 +230,8 @@ export function RemediationConfigCard({
         </p>
       )}
       <p className="muted" style={{ fontSize: "0.74rem", margin: "0.5rem 0 0" }}>
-        Review and save these with the rest of the draft in <a href="#graph" className="link">Draft vs active</a>. The next
-        remediation run reads the new version; nothing is redeployed.
+        Saved with the rest of the draft (<AdminLink anchor="draft">Draft vs active</AdminLink>); the next run reads the new
+        version.
       </p>
     </section>
   );
@@ -207,17 +240,21 @@ export function RemediationConfigCard({
 function RemediationModelCard({
   model: m,
   effort,
+  maxCost,
   selected,
   active,
   onPick,
 }: {
   model: RemediationModel;
   effort: RemediationEffort;
+  /** Most expensive typical run at this effort (scales the cost bar). */
+  maxCost: number;
   selected: boolean;
   active: boolean;
   onPick: () => void;
 }) {
   const cost = m.estimated_run_cost_usd_by_effort[effort];
+  const share = typeof cost === "number" && maxCost > 0 ? (cost / maxCost) * 100 : null;
   return (
     <div className={`model-card${selected ? " selected" : ""}${m.enabled ? "" : " disabled"}`}>
       <button
@@ -237,20 +274,14 @@ function RemediationModelCard({
             {m.default && <span className="pill">Default</span>}
           </span>
         </span>
-        <span className="mono muted" style={{ fontSize: "0.7rem" }}>
-          {m.model_id}
-        </span>
-        <span className="model-prices num">
-          <span>
-            ${m.input_per_million_usd} <em>in</em>
-          </span>
-          <span>
-            ${m.output_per_million_usd} <em>out</em>
-          </span>
-          <span className={!m.enabled ? "muted" : m.budget_warning ? "text-warn" : "text-ok"}>
-            {formatRunEstimate(cost)} <em>/ run ({effort})</em>
-          </span>
-        </span>
+        <DataBar
+          className="model-cost"
+          value={share}
+          tone={!m.enabled ? "neutral" : m.budget_warning ? "warn" : "ok"}
+          label={`Typical run (${effort})`}
+          display={formatRunEstimate(cost)}
+          title={share === null ? undefined : `${Math.round(share)}% of the most expensive model`}
+        />
         <span className="row" style={{ gap: "0.3rem", flexWrap: "wrap" }}>
           {!m.enabled ? (
             <span className="pill pill-danger">
@@ -264,26 +295,50 @@ function RemediationModelCard({
           {m.enabled && m.budget_warning && <span className="pill pill-warn">Higher cost</span>}
         </span>
       </button>
+      <div className="model-test row">
+        <span className="model-prices num">
+          <span>
+            ${m.input_per_million_usd} <em>in</em>
+          </span>
+          <span>
+            ${m.output_per_million_usd} <em>out</em>
+          </span>
+        </span>
+        <InfoPopover label={`${m.name} model ID`} align="end" width={280}>
+          <p className="mono" style={{ overflowWrap: "anywhere", color: "var(--text)" }}>
+            {m.model_id}
+          </p>
+          <p>Prices per 1M tokens; the estimate is the API catalog&apos;s typical run at the selected effort.</p>
+        </InfoPopover>
+      </div>
     </div>
   );
 }
 
 /* ==================================================================== runs */
 
+const WORKFLOW_STEPS: Step[] = [
+  { label: "Code bug", icon: <Bug size={13} />, hint: "triage flag or Propose fix", state: "info" },
+  { label: "Queued", icon: <Inbox size={13} />, hint: "PENDING", state: "info" },
+  { label: "Agent", icon: <Bot size={13} />, hint: "Claude Agent SDK", state: "info" },
+  { label: "Safety gate", icon: <ShieldCheck size={13} />, hint: "deterministic checks", state: "info" },
+  { label: "PR review", icon: <GitPullRequest size={13} />, hint: "a human merges", state: "info" },
+];
+
 /**
  * Remediation runs (GET /admin/remediations): monthly usage vs the cap, the
  * active model / effort and every run with its PR, tokens, cost and trace.
  */
-export function RemediationAdminSection({ token }: { token: () => Promise<string> }) {
-  const state = useAsync(async (signal) => adminApi.remediations(await token(), signal, 20), "remediation-admin-runs");
+export function RemediationAdminSection({
+  token,
+  state,
+}: {
+  token: () => Promise<string>;
+  state: AsyncState<AdminRemediationsResponse>;
+}) {
   const { reload } = state;
   const now = useNow();
   const [open, setOpen] = useState<string | null>(null);
-
-  useEffect(() => {
-    const id = window.setInterval(() => reload(true), REFRESH_MS);
-    return () => window.clearInterval(id);
-  }, [reload]);
 
   // Deep link: /admin?remediation=<id>#remediation expands that run.
   useEffect(() => {
@@ -297,7 +352,7 @@ export function RemediationAdminSection({ token }: { token: () => Promise<string
   const atCap = usage ? usage.count >= usage.cap : false;
 
   return (
-    <section className="card panel" id="remediation" style={{ marginTop: "1rem" }}>
+    <section className="card panel" id="remediation">
       <div className="panel-head">
         <h2 className="panel-title">
           <Wrench size={17} /> Remediation agent runs
@@ -314,16 +369,20 @@ export function RemediationAdminSection({ token }: { token: () => Promise<string
         </span>
       </div>
 
-      <p className="muted" style={{ fontSize: "0.8rem", margin: "0 0 0.75rem" }}>
-        Incidents the triage agent flags as code bugs (or that an admin sends with <strong>Propose fix</strong> on{" "}
-        <Link href="/incidents" className="link">
-          /incidents
-        </Link>
-        ) are queued as <span className="pill pill-info">PENDING</span>. The <code className="mono">remediate</code> GitHub
-        Actions workflow picks them up every 15 minutes (or immediately via <code className="mono">workflow_dispatch</code>{" "}
-        with the incident id), runs the Claude Agent SDK on Amazon Bedrock and opens a <code className="mono">remediation/*</code>{" "}
-        PR only if the deterministic safety gate passes. A human always reviews and merges.
-      </p>
+      <StepStrip steps={WORKFLOW_STEPS} label="Remediation workflow" />
+      <Collapsible title="How it works" size="sm" className="remediation-how">
+        <p className="muted" style={{ fontSize: "0.8rem", margin: 0 }}>
+          Incidents the triage agent flags as code bugs (or that an admin sends with <strong>Propose fix</strong> on{" "}
+          <Link href="/incidents" className="link">
+            /incidents
+          </Link>
+          ) are queued as <span className="pill pill-info">PENDING</span>. The <code className="mono">remediate</code> GitHub
+          Actions workflow picks them up every 15 minutes (or immediately via <code className="mono">workflow_dispatch</code>{" "}
+          with the incident id), runs the Claude Agent SDK on Amazon Bedrock and opens a{" "}
+          <code className="mono">remediation/*</code> PR only if the deterministic safety gate passes. A human always reviews
+          and merges.
+        </p>
+      </Collapsible>
 
       {usage && (
         <div className="row wrap" style={{ gap: "0.4rem", marginBottom: "0.75rem" }}>
@@ -465,54 +524,48 @@ export function RemediationAdminSection({ token }: { token: () => Promise<string
   );
 }
 
+function runTimeline(r: RemediationRun, now: number): Step[] {
+  const failed = r.status === "FAILED" || r.status === "SKIPPED";
+  const pr = safePrUrl(r.pr_url);
+  const at = (iso: string | null | undefined) => (iso ? formatRelative(iso, now) : undefined);
+  return [
+    { label: "Created", icon: <Clock size={12} />, hint: at(r.created_at), title: formatDateTime(r.created_at), state: "done" },
+    {
+      label: "Started",
+      icon: <Play size={12} />,
+      hint: at(r.started_at) ?? (r.status === "PENDING" ? "waiting for the runner" : undefined),
+      title: r.started_at ? formatDateTime(r.started_at) : undefined,
+      state: r.started_at ? (r.finished_at ? "done" : "current") : r.status === "RUNNING" ? "current" : "pending",
+    },
+    {
+      label: pr ? `${prLabel(r.pr_number, pr)} opened` : failed ? r.status : r.status === "NO_FIX" ? "No fix" : "Completed",
+      icon: pr ? <GitPullRequest size={12} /> : failed ? <CircleX size={12} /> : <CircleCheck size={12} />,
+      hint: at(r.finished_at),
+      title: r.finished_at ? formatDateTime(r.finished_at) : undefined,
+      state: r.finished_at || pr ? (failed ? "failed" : "done") : failed ? "failed" : "pending",
+    },
+  ];
+}
+
 /** Full run (GET /admin/remediations/{id}), falling back to the row from the list. */
 function RunDetail({ run: initial, token }: { run: RemediationRun; token: () => Promise<string> }) {
   const detail = useAsync(
     async (signal) => adminApi.remediation(initial.remediation_id, await token(), signal),
     `remediation:${initial.remediation_id}`,
   );
+  const now = useNow();
   const r = detail.data?.remediation ?? initial;
   const trace = r.trace_summary ?? null;
   const tools = trace ? Object.entries(trace.tools_used) : [];
+  const checks = r.checks ?? [];
+  const files = r.changed_files ?? [];
 
   return (
     <div className="incident-detail" style={{ borderTop: "none", paddingTop: 0 }}>
-      <dl className="trace-grid incident-run-grid">
-        <dt>Run</dt>
-        <dd className="mono" style={{ fontSize: "0.74rem", overflowWrap: "anywhere" }}>
-          {r.remediation_id}
-          {detail.loading && <LoaderCircle size={12} className="spin" style={{ marginLeft: 6 }} aria-label="Loading" />}
-        </dd>
-        <dt>Branch</dt>
-        <dd className="mono" style={{ fontSize: "0.74rem" }}>
-          <GitBranch size={12} style={{ verticalAlign: "-2px" }} /> {r.branch ?? "—"}
-        </dd>
-        <dt>Timeline</dt>
-        <dd>
-          created {formatDateTime(r.created_at)}
-          {r.started_at ? ` · started ${formatDateTime(r.started_at)}` : ""}
-          {r.finished_at ? ` · finished ${formatDateTime(r.finished_at)}` : ""}
-        </dd>
-        <dt>Requested by</dt>
-        <dd>
-          {r.trigger === "auto" ? "triage agent (auto)" : (r.requested_by ?? "admin")}
-          {r.override_budget ? " · monthly AI hard stop overridden" : ""}
-        </dd>
-        <dt>Tokens</dt>
-        <dd className="num">
-          {formatCount(r.input_tokens)} in / {formatCount(r.output_tokens)} out · cache {formatCount(r.cache_read_tokens)} read /{" "}
-          {formatCount(r.cache_write_tokens)} write · {formatCostUsd(r.cost_usd)}
-        </dd>
-        <dt>Limits</dt>
-        <dd>
-          {r.effort ?? "—"} effort · ≤ {r.max_turns ?? "—"} turns · ≤ {formatCount(r.max_tokens ?? null)} tokens
-          {r.token_budget_exceeded ? " · token budget exceeded" : ""}
-        </dd>
-        <dt>Delivery</dt>
-        <dd>
-          CI dispatched: {r.ci_dispatched ? "yes" : "no"} · e-mail: {r.email_sent ? "sent" : "no"}
-        </dd>
-      </dl>
+      <div className="row wrap" style={{ justifyContent: "space-between", gap: "0.5rem" }}>
+        <StepStrip steps={runTimeline(r, now)} label="Remediation run timeline" />
+        {detail.loading && <LoaderCircle size={13} className="spin" aria-label="Loading" />}
+      </div>
 
       {r.error && (
         <div className="notice notice-danger">
@@ -523,84 +576,124 @@ function RunDetail({ run: initial, token }: { run: RemediationRun; token: () => 
         </div>
       )}
 
-      {r.summary && (
+      <div className="memo-sections memo-sections-2">
         <section className="memo-section">
           <h4>
             <Info size={14} /> Summary
           </h4>
           <p className="memo-text" style={{ margin: 0, fontSize: "0.84rem", whiteSpace: "pre-wrap" }}>
-            {r.summary}
+            {r.summary || <span className="muted">No summary yet.</span>}
           </p>
         </section>
-      )}
-
-      {trace && (
         <section className="memo-section">
           <h4>
-            <Bot size={14} /> Agent trace summary
+            <ShieldCheck size={14} /> Safety-gate checks
+            {checks.length > 0 && (
+              <span className={`pill ${checks.every((c) => c.passed) ? "pill-ok" : "pill-danger"}`}>
+                {checks.filter((c) => c.passed).length} / {checks.length} passed
+              </span>
+            )}
           </h4>
-          <div className="row wrap" style={{ gap: "0.35rem", marginBottom: "0.4rem" }}>
-            <span className="pill pill-mono">{trace.turns} turns</span>
-            <span className="pill pill-mono">{trace.tool_calls} tool calls</span>
-            <span className="pill pill-mono">{formatCount(trace.total_tokens)} tokens</span>
-            {trace.is_error && <span className="pill pill-danger">agent error</span>}
-            {trace.timed_out && <span className="pill pill-danger">timed out</span>}
-            {trace.token_budget_exceeded && <span className="pill pill-warn">token budget exceeded</span>}
-            {trace.budget_stopped && <span className="pill pill-warn">stopped by the runner</span>}
-            {trace.reached_max_turns && <span className="pill pill-warn">reached max turns</span>}
-          </div>
-          {tools.length > 0 && (
-            <p className="muted" style={{ margin: "0 0 0.4rem", fontSize: "0.78rem" }}>
-              Tools: {tools.map(([name, n]) => `${name} × ${n}`).join(", ")}
+          {checks.length === 0 ? (
+            <p className="muted" style={{ margin: 0, fontSize: "0.8rem" }}>
+              Not run.
             </p>
-          )}
-          {trace.final_summary && (
-            <p className="memo-text" style={{ margin: 0, fontSize: "0.82rem", whiteSpace: "pre-wrap" }}>
-              {trace.final_summary}
-            </p>
+          ) : (
+            <ul className="check-list">
+              {checks.map((c) => (
+                <li key={c.name} className="row" style={{ gap: "0.4rem" }}>
+                  {c.passed ? (
+                    <CircleCheck size={13} color="var(--ok)" aria-label="passed" />
+                  ) : (
+                    <CircleX size={13} color="var(--danger)" aria-label="failed" />
+                  )}
+                  <code className="mono">{c.command}</code>
+                </li>
+              ))}
+            </ul>
           )}
         </section>
-      )}
+      </div>
 
-      {((r.changed_files?.length ?? 0) > 0 || (r.checks?.length ?? 0) > 0) && (
+      {(trace || files.length > 0) && (
         <div className="memo-sections memo-sections-2">
+          {trace && (
+            <section className="memo-section">
+              <h4>
+                <Bot size={14} /> Agent trace summary
+              </h4>
+              <div className="row wrap" style={{ gap: "0.35rem", marginBottom: "0.4rem" }}>
+                <span className="pill pill-mono">{trace.turns} turns</span>
+                <span className="pill pill-mono">{trace.tool_calls} tool calls</span>
+                <span className="pill pill-mono">{formatCount(trace.total_tokens)} tokens</span>
+                {trace.is_error && <span className="pill pill-danger">agent error</span>}
+                {trace.timed_out && <span className="pill pill-danger">timed out</span>}
+                {trace.token_budget_exceeded && <span className="pill pill-warn">token budget exceeded</span>}
+                {trace.budget_stopped && <span className="pill pill-warn">stopped by the runner</span>}
+                {trace.reached_max_turns && <span className="pill pill-warn">reached max turns</span>}
+              </div>
+              {tools.length > 0 && (
+                <p className="muted" style={{ margin: "0 0 0.4rem", fontSize: "0.78rem" }}>
+                  Tools: {tools.map(([name, n]) => `${name} × ${n}`).join(", ")}
+                </p>
+              )}
+              {trace.final_summary && (
+                <p className="memo-text" style={{ margin: 0, fontSize: "0.82rem", whiteSpace: "pre-wrap" }}>
+                  {trace.final_summary}
+                </p>
+              )}
+            </section>
+          )}
           <section className="memo-section">
             <h4>
               <GitBranch size={14} /> Changed files
             </h4>
-            {(r.changed_files ?? []).length === 0 ? (
+            {files.length === 0 ? (
               <p className="muted" style={{ margin: 0, fontSize: "0.8rem" }}>
                 None.
               </p>
             ) : (
               <ul style={{ margin: 0, paddingLeft: "1.1rem", fontSize: "0.78rem" }} className="mono">
-                {(r.changed_files ?? []).map((f) => (
+                {files.map((f) => (
                   <li key={f}>{f}</li>
-                ))}
-              </ul>
-            )}
-          </section>
-          <section className="memo-section">
-            <h4>
-              <ShieldCheck size={14} /> Safety-gate checks
-            </h4>
-            {(r.checks ?? []).length === 0 ? (
-              <p className="muted" style={{ margin: 0, fontSize: "0.8rem" }}>
-                Not run.
-              </p>
-            ) : (
-              <ul style={{ margin: 0, paddingLeft: 0, listStyle: "none", fontSize: "0.78rem" }}>
-                {(r.checks ?? []).map((c) => (
-                  <li key={c.name} className="row" style={{ gap: "0.4rem" }}>
-                    <span className={`pill ${c.passed ? "pill-ok" : "pill-danger"}`}>{c.passed ? "passed" : "failed"}</span>
-                    <code className="mono">{c.command}</code>
-                  </li>
                 ))}
               </ul>
             )}
           </section>
         </div>
       )}
+
+      <Collapsible title="Run metadata" size="sm">
+        <dl className="trace-grid incident-run-grid">
+          <dt>Run ID</dt>
+          <dd className="mono" style={{ fontSize: "0.74rem", overflowWrap: "anywhere" }}>
+            {r.remediation_id}
+          </dd>
+          <dt>Branch</dt>
+          <dd className="mono" style={{ fontSize: "0.74rem" }}>
+            <GitBranch size={12} style={{ verticalAlign: "-2px" }} /> {r.branch ?? "—"}
+          </dd>
+          <dt>Requested by</dt>
+          <dd>
+            {r.trigger === "auto" ? "triage agent (auto)" : (r.requested_by ?? "admin")}
+            {r.override_budget ? " · monthly AI hard stop overridden" : ""}
+          </dd>
+          <dt>Tokens</dt>
+          <dd className="num">
+            {formatCount(r.input_tokens)} in / {formatCount(r.output_tokens)} out · cache {formatCount(r.cache_read_tokens)} read /{" "}
+            {formatCount(r.cache_write_tokens)} write · {formatCostUsd(r.cost_usd)}
+          </dd>
+          <dt>Limits</dt>
+          <dd>
+            {r.effort ?? "—"} effort · ≤ {r.max_turns ?? "—"} turns · ≤ {formatCount(r.max_tokens ?? null)} tokens
+            {r.token_budget_exceeded ? " · token budget exceeded" : ""}
+          </dd>
+          <dt>Delivery</dt>
+          <dd>
+            CI dispatched: {r.ci_dispatched ? "yes" : "no"} · e-mail: {r.email_sent ? "sent" : "no"}
+          </dd>
+        </dl>
+      </Collapsible>
 
       {detail.error && (
         <p className="text-warn" style={{ margin: 0, fontSize: "0.76rem" }}>

@@ -5,13 +5,13 @@ import {
   ChevronDown,
   ChevronRight,
   CircleCheck,
+  CircleDot,
   Clock,
   ExternalLink,
   FlaskConical,
   GitBranch,
   GitCommitHorizontal,
   GitPullRequest,
-  Info,
   ListChecks,
   LoaderCircle,
   Lock,
@@ -52,11 +52,16 @@ import type {
   PublicIncidentSummary,
   RequestRemediationResponse,
   TraceEntry,
+  TriageToday,
 } from "@/lib/types";
 import { useAuth } from "./AuthProvider";
+import { StepStrip, type Step } from "./adminUi";
+import { Collapsible, DataBar, InfoPopover, Tabs, type TabItem } from "./primitives";
 import { ErrorState, Skeleton } from "./ui";
 
 const AUTO_REFRESH_MS = 60_000;
+
+type Filter = "all" | "open" | "resolved" | "code_bug";
 
 /** What the card header needs, from either view. */
 interface CardHead {
@@ -112,11 +117,19 @@ function adminHead(i: AdminIncident): CardHead {
   };
 }
 
+function matches(filter: Filter, status: string, codeBug: boolean | null): boolean {
+  if (filter === "open") return status === "OPEN";
+  if (filter === "resolved") return status === "RESOLVED";
+  if (filter === "code_bug") return codeBug === true;
+  return true;
+}
+
 /* ------------------------------------------------------------------ view -- */
 export function IncidentsView() {
-  const { ready, isAdmin, getIdToken } = useAuth();
+  const { ready, isAdmin, isAuthenticated, configured, openSignIn, getIdToken } = useAuth();
   const params = useSearchParams();
   const deepId = params.get("id");
+  const [filter, setFilter] = useState<Filter>("all");
 
   const token = useCallback(async () => {
     const t = await getIdToken();
@@ -144,23 +157,45 @@ export function IncidentsView() {
   const kpis = useMemo(() => incidentKpis(heads, heads.map((h) => h.code_bug)), [heads]);
 
   const head = (
-    <div className="page-head">
-      <div>
-        <span className="eyebrow">AI operations</span>
+    <div className="page-head page-head-compact">
+      <span className="row wrap" style={{ gap: "0.6rem" }}>
         <h1 className="page-title">Incidents</h1>
-        <p className="page-sub">
-          CloudWatch alarms triaged by a read-only LangGraph agent on Amazon Bedrock, resolved automatically when the alarm
-          returns to OK.
-        </p>
-      </div>
+        {mode && (
+          <span className={`pill ${mode === "admin" ? "pill-ok" : "pill-info"}`}>
+            {mode === "admin" ? <CircleCheck size={12} /> : <Lock size={12} />} {mode === "admin" ? "Admin" : "Public"}
+          </span>
+        )}
+        <InfoPopover label="About this page" width={320}>
+          <p>
+            CloudWatch alarms triaged by a read-only LangGraph agent on Amazon Bedrock, resolved automatically when the
+            alarm returns to OK.
+          </p>
+          {mode === "admin" ? (
+            <p>
+              Admin view: full root-cause analysis, evidence with AWS Console links, next steps, the per-node LangGraph
+              trace of every triage run and the remediation agent&apos;s fix PRs. Click an incident to expand it.
+            </p>
+          ) : (
+            <p>
+              Public view: sanitized summaries only (no resource names, logs or costs). Admin sign-in unlocks the full
+              root-cause analysis, evidence and triage traces.
+            </p>
+          )}
+        </InfoPopover>
+      </span>
       <span className="row wrap">
+        {mode === "public" && configured && !isAuthenticated && (
+          <button type="button" className="btn btn-sm" onClick={openSignIn}>
+            <Lock size={13} /> Admin sign-in
+          </button>
+        )}
         {mode === "admin" && (
-          <Link href="/admin#triage" className="btn">
-            <SlidersHorizontal size={15} /> Triage &amp; fault demo
+          <Link href="/admin#triage" className="btn btn-sm">
+            <SlidersHorizontal size={14} /> Triage &amp; fault demo
           </Link>
         )}
-        <button type="button" className="btn" onClick={() => reload(true)} disabled={state.loading || !mode}>
-          <RefreshCw size={15} className={state.loading ? "spin" : undefined} /> Refresh
+        <button type="button" className="btn btn-sm" onClick={() => reload(true)} disabled={state.loading || !mode}>
+          <RefreshCw size={14} className={state.loading ? "spin" : undefined} /> Refresh
         </button>
       </span>
     </div>
@@ -185,29 +220,45 @@ export function IncidentsView() {
   }
 
   const triage = adm.data?.triage_today;
+  const shown = heads.filter((h) => matches(filter, h.status, h.code_bug));
   return (
     <>
       {head}
-      <AccessBanner admin={mode === "admin"} />
       {state.error && (
         <div className="notice notice-warn">
           <ShieldAlert size={16} /> Refresh failed: {state.error.message}
         </div>
       )}
 
-      <section className="kpi-strip" aria-label="Incident summary">
-        <Kpi label="Open incidents" value={kpis.open} tone={kpis.open > 0 ? "text-danger" : undefined} />
-        <Kpi label="Resolved incidents" value={kpis.resolved} tone={kpis.resolved > 0 ? "text-ok" : undefined} />
-        <Kpi label="Total recorded" value={kpis.total} hint="Latest 20 · 90-day retention" />
-        <Kpi
-          label="Code-bug flagged"
+      <section className="kpi-strip incident-filters" aria-label="Incident summary and filters">
+        <FilterKpi id="all" filter={filter} onPick={setFilter} label="All" value={kpis.total} hint="Latest 20 · 90-day retention" />
+        <FilterKpi
+          id="open"
+          filter={filter}
+          onPick={setFilter}
+          label="Open"
+          value={kpis.open}
+          tone={kpis.open > 0 ? "text-danger" : undefined}
+        />
+        <FilterKpi
+          id="resolved"
+          filter={filter}
+          onPick={setFilter}
+          label="Resolved"
+          value={kpis.resolved}
+          tone={kpis.resolved > 0 ? "text-ok" : undefined}
+        />
+        <FilterKpi
+          id="code_bug"
+          filter={filter}
+          onPick={setFilter}
+          label="Code bugs"
           value={mode === "admin" ? kpis.codeBugs : null}
           tone={kpis.codeBugs > 0 ? "text-warn" : undefined}
-          hint={mode === "admin" ? "Candidates for automated remediation" : "Admin only"}
+          hint={mode === "admin" ? "Remediation candidates" : "Admin only"}
+          disabled={mode !== "admin"}
         />
-        {triage && (
-          <Kpi label="Triage runs today" value={triage.count} suffix={` / ${triage.cap}`} hint={`UTC day ${triage.day}`} />
-        )}
+        {triage && <TriageKpi triage={triage} />}
       </section>
 
       {heads.length === 0 ? (
@@ -220,7 +271,10 @@ export function IncidentsView() {
         </section>
       ) : mode === "admin" ? (
         <AdminIncidentList
-          incidents={adm.data?.incidents ?? []}
+          incidents={(adm.data?.incidents ?? []).filter((i) => matches(filter, i.status, i.looks_like_code_bug))}
+          allIncidents={adm.data?.incidents ?? []}
+          filtered={filter !== "all"}
+          onClearFilter={() => setFilter("all")}
           deepId={deepId}
           token={token}
           now={now}
@@ -228,7 +282,8 @@ export function IncidentsView() {
         />
       ) : (
         <div className="incident-list">
-          {heads.map((h) => (
+          {shown.length === 0 && <FilterEmpty onClear={() => setFilter("all")} />}
+          {shown.map((h) => (
             <article key={h.incident_id} className={`card incident-card incident-${h.status.toLowerCase()}`}>
               <IncidentHeader head={h} now={now} />
             </article>
@@ -239,69 +294,77 @@ export function IncidentsView() {
   );
 }
 
-function AccessBanner({ admin }: { admin: boolean }) {
-  const { configured, openSignIn } = useAuth();
-  if (admin) {
-    return (
-      <div className="notice notice-ok">
-        <CircleCheck size={16} />
-        <span>
-          Admin view: full root-cause analysis, evidence with AWS Console links, next steps, the per-node LangGraph trace
-          of every triage run and the remediation agent&apos;s fix PRs. Click an incident to expand it.
-        </span>
-      </div>
-    );
-  }
-  return (
-    <div className="notice notice-info">
-      <Info size={16} />
-      <span>
-        Public view: sanitized summaries only (no resource names, logs or costs). Signing in as admin unlocks the full
-        root-cause analysis, evidence quotes with AWS Console links and the LangGraph triage traces.
-        {configured && (
-          <>
-            {" "}
-            <button type="button" className="btn btn-sm" onClick={openSignIn} style={{ marginLeft: "0.35rem" }}>
-              <Lock size={13} /> Admin sign-in
-            </button>
-          </>
-        )}
-      </span>
-    </div>
-  );
-}
-
-function Kpi({
+function FilterKpi({
+  id,
+  filter,
+  onPick,
   label,
   value,
-  suffix,
   hint,
   tone,
+  disabled = false,
 }: {
+  id: Filter;
+  filter: Filter;
+  onPick: (f: Filter) => void;
   label: string;
   value: number | null;
-  suffix?: string;
   hint?: string;
   tone?: string;
+  disabled?: boolean;
 }) {
+  const active = filter === id;
   return (
-    <div className="card kpi">
+    <button
+      type="button"
+      className={`card kpi kpi-filter${active ? " active" : ""}`}
+      aria-pressed={active}
+      disabled={disabled}
+      onClick={() => onPick(active ? "all" : id)}
+      title={active && id !== "all" ? "Show all incidents" : `Show ${label.toLowerCase()} incidents`}
+    >
       <span className="kpi-label">{label}</span>
-      <span className={`kpi-value${tone ? ` ${tone}` : ""}`}>
-        {value === null ? "—" : value}
-        {suffix && value !== null && <span className="muted" style={{ fontSize: "0.95rem" }}>{suffix}</span>}
-      </span>
+      <span className={`kpi-value${tone ? ` ${tone}` : ""}`}>{value === null ? "—" : value}</span>
       {hint && (
         <span className="muted" style={{ fontSize: "0.72rem" }}>
           {hint}
         </span>
       )}
+    </button>
+  );
+}
+
+function TriageKpi({ triage }: { triage: TriageToday }) {
+  const pct = triage.cap > 0 ? (triage.count / triage.cap) * 100 : 0;
+  return (
+    <div className="card kpi" title={`UTC day ${triage.day}`}>
+      <span className="kpi-label">Triage runs today</span>
+      <span className="kpi-value">
+        {triage.count}
+        <span className="muted" style={{ fontSize: "0.95rem" }}>
+          {" "}
+          / {triage.cap}
+        </span>
+      </span>
+      <DataBar value={pct} tone={triage.count >= triage.cap ? "danger" : pct >= 75 ? "warn" : "info"} />
+    </div>
+  );
+}
+
+function FilterEmpty({ onClear }: { onClear: () => void }) {
+  return (
+    <div className="card chart-empty" style={{ height: 90, gap: "0.6rem" }}>
+      No incidents match this filter.
+      <button type="button" className="btn btn-sm btn-ghost" onClick={onClear}>
+        Show all
+      </button>
     </div>
   );
 }
 
 /* ---------------------------------------------------------------- header -- */
-function IncidentHeader({ head: h, now }: { head: CardHead; now: number }) {
+function IncidentHeader({ head: h, now, clamp = false }: { head: CardHead; now: number; clamp?: boolean }) {
+  const exact = `Opened ${formatDateTime(h.opened_at)}${h.resolved_at ? ` · resolved ${formatDateTime(h.resolved_at)}` : ""}`;
   return (
     <span className="incident-head">
       <span className="row wrap" style={{ justifyContent: "space-between", gap: "0.5rem" }}>
@@ -326,21 +389,27 @@ function IncidentHeader({ head: h, now }: { head: CardHead; now: number }) {
           )}
         </span>
         <span className="row wrap" style={{ gap: "0.35rem" }}>
+          <span className="incident-when" title={exact}>
+            <Clock size={12} aria-hidden="true" /> {formatRelative(h.opened_at, now)}
+            {h.resolved_at ? (
+              <span className="text-ok"> · lasted {formatDuration(h.duration_seconds)}</span>
+            ) : h.status === "OPEN" && h.opened_at ? (
+              <span className="text-danger">
+                {" "}
+                · open {formatDuration(Math.max(0, (now - Date.parse(h.opened_at)) / 1000))}
+              </span>
+            ) : null}
+            <span className="sr-only">. {exact}</span>
+          </span>
           <span className="pill pill-info">{h.component}</span>
           {h.alarm_label && <span className="pill pill-mono">{h.alarm_label}</span>}
         </span>
       </span>
-      {h.summary && <span className="incident-summary">{h.summary}</span>}
-      <span className="incident-times muted">
-        <span title={formatDateTime(h.opened_at)}>
-          <Clock size={12} /> Opened {formatDateTime(h.opened_at)} ({formatRelative(h.opened_at, now)})
+      {h.summary && (
+        <span className={`incident-summary${clamp ? " clamp-1" : ""}`} title={clamp ? h.summary : undefined}>
+          {h.summary}
         </span>
-        {h.resolved_at && (
-          <span className="text-ok">
-            <CircleCheck size={12} /> Resolved {formatDateTime(h.resolved_at)} · lasted {formatDuration(h.duration_seconds)}
-          </span>
-        )}
-      </span>
+      )}
     </span>
   );
 }
@@ -348,12 +417,18 @@ function IncidentHeader({ head: h, now }: { head: CardHead; now: number }) {
 /* ------------------------------------------------------------ admin list -- */
 function AdminIncidentList({
   incidents,
+  allIncidents,
+  filtered,
+  onClearFilter,
   deepId,
   token,
   now,
   onChanged,
 }: {
   incidents: AdminIncident[];
+  allIncidents: AdminIncident[];
+  filtered: boolean;
+  onClearFilter: () => void;
   deepId: string | null;
   token: () => Promise<string>;
   now: number;
@@ -361,7 +436,7 @@ function AdminIncidentList({
 }) {
   const [open, setOpen] = useState<string | null>(deepId);
   const [queued, setQueued] = useState<RequestRemediationResponse | null>(null);
-  const deepMissing = deepId !== null && !incidents.some((i) => i.incident_id === deepId);
+  const deepMissing = deepId !== null && !allIncidents.some((i) => i.incident_id === deepId);
 
   useEffect(() => {
     if (!deepId) return;
@@ -375,25 +450,7 @@ function AdminIncidentList({
 
   return (
     <div className="incident-list">
-      {queued && (
-        <div className="notice notice-ok" role="status">
-          <CircleCheck size={16} />
-          <span>
-            Remediation <code className="mono">{queued.remediation_id}</code> queued as <strong>PENDING</strong> for{" "}
-            <code className="mono">{queued.incident_id}</code> (branch <code className="mono">{queued.branch}</code>,{" "}
-            {friendlyModelName(queued.model_id)}
-            {queued.override_budget ? ", budget override" : ""}). The <code className="mono">remediate</code> GitHub Actions
-            workflow picks it up within 15 minutes; to start it now, run it with <code className="mono">workflow_dispatch</code>{" "}
-            and this incident id. The fix arrives as a pull request for human review.{" "}
-            <Link href={remediationAdminHref(queued.remediation_id)} className="link">
-              Track it in /admin
-            </Link>
-            <button type="button" className="btn btn-sm btn-ghost" style={{ marginLeft: "0.5rem" }} onClick={() => setQueued(null)}>
-              Dismiss
-            </button>
-          </span>
-        </div>
-      )}
+      {queued && <QueuedNotice queued={queued} onDismiss={() => setQueued(null)} />}
       {deepMissing && deepId && (
         <article id={`incident-${deepId}`} className="card incident-card incident-open-detail">
           <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
@@ -402,6 +459,7 @@ function AdminIncidentList({
           <IncidentDetail incidentId={deepId} token={token} now={now} withHeader />
         </article>
       )}
+      {filtered && incidents.length === 0 && <FilterEmpty onClear={onClearFilter} />}
       {incidents.map((i) => {
         const expanded = open === i.incident_id;
         return (
@@ -420,7 +478,7 @@ function AdminIncidentList({
               <span className="incident-chevron" aria-hidden="true">
                 {expanded ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
               </span>
-              <IncidentHeader head={adminHead(i)} now={now} />
+              <IncidentHeader head={adminHead(i)} now={now} clamp={!expanded} />
             </button>
             <RemediationBar
               incident={i}
@@ -439,6 +497,53 @@ function AdminIncidentList({
           </article>
         );
       })}
+    </div>
+  );
+}
+
+function QueuedNotice({ queued, onDismiss }: { queued: RequestRemediationResponse; onDismiss: () => void }) {
+  return (
+    <div className="notice notice-ok queued-notice" role="status">
+      <CircleCheck size={16} />
+      <span className="queued-body">
+        <span className="row wrap" style={{ gap: "0.45rem" }}>
+          <strong>Fix queued</strong>
+          <span className="muted">· within 15 min →</span>
+          <Link href={remediationAdminHref(queued.remediation_id)} className="link">
+            Track
+          </Link>
+          <span className="spacer" />
+          <button type="button" className="btn btn-sm btn-ghost" onClick={onDismiss}>
+            Dismiss
+          </button>
+        </span>
+        <Collapsible title="Run details" size="sm">
+          <dl className="trace-grid incident-run-grid">
+            <dt>Run ID</dt>
+            <dd className="mono" style={{ fontSize: "0.74rem", overflowWrap: "anywhere" }}>
+              {queued.remediation_id}
+            </dd>
+            <dt>Incident</dt>
+            <dd className="mono" style={{ fontSize: "0.74rem", overflowWrap: "anywhere" }}>
+              {queued.incident_id}
+            </dd>
+            <dt>Branch</dt>
+            <dd className="mono" style={{ fontSize: "0.74rem" }}>
+              {queued.branch}
+            </dd>
+            <dt>Model</dt>
+            <dd>
+              {friendlyModelName(queued.model_id)}
+              {queued.override_budget ? " · budget override" : ""}
+            </dd>
+            <dt>Start now</dt>
+            <dd>
+              Run the <code className="mono">remediate</code> workflow with <code className="mono">workflow_dispatch</code>{" "}
+              and this incident id. The fix arrives as a pull request for human review.
+            </dd>
+          </dl>
+        </Collapsible>
+      </span>
     </div>
   );
 }
@@ -522,8 +627,13 @@ function RemediationBar({
           <input type="checkbox" checked={override} disabled={busy} onChange={(e) => setOverride(e.target.checked)} />
           Override monthly budget
         </label>
-        <span className="muted" style={{ fontSize: "0.74rem" }}>
-          Queues a Claude Agent SDK run in GitHub Actions; it only ever opens a PR for human review.
+        <span className="row" style={{ gap: "0.1rem" }}>
+          <span className="pill pill-violet">
+            <GitPullRequest size={11} /> Needs your review
+          </span>
+          <InfoPopover label="What Propose fix does" width={280}>
+            <p>Queues a Claude Agent SDK run in GitHub Actions; it only ever opens a PR for human review.</p>
+          </InfoPopover>
         </span>
       </div>
       {error && (
@@ -536,6 +646,45 @@ function RemediationBar({
 }
 
 /* ---------------------------------------------------------------- detail -- */
+function incidentTimeline(i: AdminIncident, now: number): Step[] {
+  const opened = i.opened_at ?? i.started_at;
+  const at = (iso: string | null | undefined) => (iso ? formatRelative(iso, now) : undefined);
+  const triaged = Boolean(i.run_id || i.report_source || i.probable_root_cause);
+  const steps: Step[] = [
+    { label: "Opened", icon: <CircleDot size={12} />, hint: at(opened), title: formatDateTime(opened), state: "done" },
+    {
+      label: "Triaged",
+      icon: <Workflow size={12} />,
+      hint: triaged ? (i.model_id ? friendlyModelName(i.model_id) : (i.report_source ?? undefined)) : "pending",
+      state: triaged ? "done" : "current",
+    },
+  ];
+  const rem = i.remediation;
+  if (rem) {
+    const pr = safePrUrl(rem.pr_url);
+    const failed = rem.status === "FAILED" || rem.status === "NO_FIX" || rem.status === "SKIPPED";
+    steps.push({
+      label: pr ? `Fix ${prLabel(rem.pr_number, pr)}` : `Fix ${rem.status.toLowerCase().replace("_", " ")}`,
+      icon: <GitPullRequest size={12} />,
+      hint: at(rem.updated_at),
+      title: remediationStatusHint(rem.status),
+      state: pr ? "done" : failed ? "failed" : "current",
+    });
+  }
+  if (i.resolved_at) {
+    steps.push({
+      label: "Resolved",
+      icon: <CircleCheck size={12} />,
+      hint: `${at(i.resolved_at) ?? ""} · ${formatDuration(i.duration_seconds)}`,
+      title: formatDateTime(i.resolved_at),
+      state: "done",
+    });
+  }
+  return steps;
+}
+
+type DetailTab = "evidence" | "deploy" | "trace";
+
 function IncidentDetail({
   incidentId,
   token,
@@ -553,6 +702,7 @@ function IncidentDetail({
     async (signal) => adminApi.incident(incidentId, await token(), signal),
     `incident:${incidentId}`,
   );
+  const [tab, setTab] = useState<DetailTab>("evidence");
   const incident = detail.data?.incident ?? initial ?? null;
 
   if (!incident) {
@@ -568,9 +718,133 @@ function IncidentDetail({
 
   const run = detail.data?.run ?? null;
   const trace = detail.data?.trace ?? run?.trace ?? [];
+  const tabs: TabItem<DetailTab>[] = [
+    { id: "evidence", label: "Evidence", icon: <ScrollText size={13} aria-hidden="true" />, count: incident.evidence.length },
+    { id: "deploy", label: "Deploy & code-bug", icon: <GitCommitHorizontal size={13} aria-hidden="true" /> },
+    { id: "trace", label: "Triage trace", icon: <Workflow size={13} aria-hidden="true" />, count: trace.length || null },
+  ];
+
+  const renderPanel = (id: DetailTab) => {
+    if (id === "evidence") {
+      return incident.evidence.length === 0 ? (
+        <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
+          No evidence items stored.
+        </p>
+      ) : (
+        <ul className="evidence-list">
+          {incident.evidence.map((e, idx) => (
+            <li key={`${e.source}-${idx}`} className="flag-card flag-low">
+              <span className="row wrap" style={{ justifyContent: "space-between", gap: "0.4rem" }}>
+                <span className="row wrap" style={{ gap: "0.35rem" }}>
+                  <span className="pill pill-mono">{e.source || "evidence"}</span>
+                  {e.resource_label && <span className="muted" style={{ fontSize: "0.78rem" }}>{e.resource_label}</span>}
+                </span>
+                {e.aws_console_url && (
+                  <a href={e.aws_console_url} target="_blank" rel="noopener noreferrer" className="link" style={{ fontSize: "0.78rem" }}>
+                    AWS Console <ExternalLink size={12} style={{ verticalAlign: "-1px" }} />
+                  </a>
+                )}
+              </span>
+              {e.quote && (
+                <code className="flag-evidence" style={{ display: "block" }}>
+                  {e.quote}
+                </code>
+              )}
+            </li>
+          ))}
+        </ul>
+      );
+    }
+    if (id === "deploy") {
+      return (
+        <div className="memo-sections memo-sections-2">
+          <section className="memo-section">
+            <h4>
+              <GitCommitHorizontal size={14} /> Deploy correlation
+            </h4>
+            <p className="memo-text" style={{ margin: 0, fontSize: "0.86rem" }}>
+              {incident.deploy_correlation || "No recent deployment found."}
+            </p>
+          </section>
+          <section className="memo-section">
+            <h4>
+              <Bug size={14} /> Code-bug assessment
+            </h4>
+            <span className={`pill ${incident.looks_like_code_bug ? "pill-warn" : "pill-ok"}`}>
+              {incident.looks_like_code_bug ? "Looks like a code bug" : "Not a code bug"}
+            </span>
+            {incident.looks_like_code_bug && (
+              <p className="text-warn" style={{ margin: "0.45rem 0 0", fontSize: "0.8rem" }}>
+                Candidate for automated remediation (the triage agent queues a fix automatically).
+              </p>
+            )}
+            {incident.code_bug_rationale && (
+              <p className="memo-text" style={{ margin: "0.45rem 0 0", fontSize: "0.84rem" }}>
+                {incident.code_bug_rationale}
+              </p>
+            )}
+          </section>
+        </div>
+      );
+    }
+    return (
+      <div className="stack-fields">
+        <dl className="kv-strip">
+          <div>
+            <dt>Model</dt>
+            <dd title={incident.model_id ?? undefined}>{friendlyModelName(incident.model_id)}</dd>
+          </div>
+          <div>
+            <dt>Tokens</dt>
+            <dd className="num">
+              {formatCount(incident.input_tokens)} in / {formatCount(incident.output_tokens)} out
+              {incident.llm_calls !== null ? ` · ${incident.llm_calls} calls` : ""}
+            </dd>
+          </div>
+          <div>
+            <dt>Cost</dt>
+            <dd className="num">{formatCostUsd(incident.cost_usd)}</dd>
+          </div>
+          <div>
+            <dt>Report</dt>
+            <dd>
+              {incident.report_source ?? "—"} · {incident.source === "admin" ? "admin (manual)" : (incident.source ?? "—")}
+            </dd>
+          </div>
+          {incident.run_id && (
+            <div className="kv-info">
+              <InfoPopover label="Triage run ID" align="end" width={280}>
+                <p className="mono" style={{ overflowWrap: "anywhere", color: "var(--text)" }}>
+                  {incident.run_id}
+                </p>
+              </InfoPopover>
+            </div>
+          )}
+        </dl>
+        {detail.loading && trace.length === 0 && <Skeleton height={80} />}
+        {trace.length > 0 && <TraceTable trace={trace} />}
+        {detail.error && (
+          <p className="text-warn" style={{ margin: 0, fontSize: "0.78rem" }}>
+            Trace unavailable: {detail.error.message}
+          </p>
+        )}
+        {incident.run_id && (
+          <Link href={triageTraceHref(incident.run_id)} className="btn btn-sm" style={{ alignSelf: "flex-start" }}>
+            <Workflow size={13} /> Inspect the full LangGraph trace in /admin
+          </Link>
+        )}
+      </div>
+    );
+  };
+
   return (
     <div className="incident-detail">
       {withHeader && <IncidentHeader head={adminHead(incident)} now={now} />}
+
+      <span className="row wrap" style={{ justifyContent: "space-between" }}>
+        <StepStrip steps={incidentTimeline(incident, now)} label="Incident timeline" />
+        {detail.loading && <LoaderCircle size={13} className="spin" aria-label="Loading details" />}
+      </span>
 
       <div className="memo-sections memo-sections-2">
         <section className="memo-section">
@@ -588,51 +862,6 @@ function IncidentDetail({
         </section>
         <section className="memo-section">
           <h4>
-            <GitCommitHorizontal size={14} /> Deploy correlation
-          </h4>
-          <p className="memo-text" style={{ margin: 0, fontSize: "0.86rem" }}>
-            {incident.deploy_correlation || "No recent deployment found."}
-          </p>
-        </section>
-      </div>
-
-      <section className="memo-section">
-        <h4>
-          <ScrollText size={14} /> Evidence
-        </h4>
-        {incident.evidence.length === 0 ? (
-          <p className="muted" style={{ margin: 0, fontSize: "0.82rem" }}>
-            No evidence items stored.
-          </p>
-        ) : (
-          <ul className="evidence-list">
-            {incident.evidence.map((e, idx) => (
-              <li key={`${e.source}-${idx}`} className="flag-card flag-low">
-                <span className="row wrap" style={{ justifyContent: "space-between", gap: "0.4rem" }}>
-                  <span className="row wrap" style={{ gap: "0.35rem" }}>
-                    <span className="pill pill-mono">{e.source || "evidence"}</span>
-                    {e.resource_label && <span className="muted" style={{ fontSize: "0.78rem" }}>{e.resource_label}</span>}
-                  </span>
-                  {e.aws_console_url && (
-                    <a href={e.aws_console_url} target="_blank" rel="noopener noreferrer" className="link" style={{ fontSize: "0.78rem" }}>
-                      AWS Console <ExternalLink size={12} style={{ verticalAlign: "-1px" }} />
-                    </a>
-                  )}
-                </span>
-                {e.quote && (
-                  <code className="flag-evidence" style={{ display: "block" }}>
-                    {e.quote}
-                  </code>
-                )}
-              </li>
-            ))}
-          </ul>
-        )}
-      </section>
-
-      <div className="memo-sections memo-sections-2">
-        <section className="memo-section">
-          <h4>
             <ListChecks size={14} /> Suggested next steps
           </h4>
           {incident.suggested_next_steps.length === 0 ? (
@@ -647,79 +876,36 @@ function IncidentDetail({
             </ol>
           )}
         </section>
-        <section className="memo-section">
-          <h4>
-            <Bug size={14} /> Code-bug assessment
-          </h4>
-          <span className={`pill ${incident.looks_like_code_bug ? "pill-warn" : "pill-ok"}`}>
-            {incident.looks_like_code_bug ? "Looks like a code bug" : "Not a code bug"}
-          </span>
-          {incident.looks_like_code_bug && (
-            <p className="text-warn" style={{ margin: "0.45rem 0 0", fontSize: "0.8rem" }}>
-              Candidate for automated remediation (the triage agent queues a fix automatically).
-            </p>
-          )}
-          {incident.code_bug_rationale && (
-            <p className="memo-text" style={{ margin: "0.45rem 0 0", fontSize: "0.84rem" }}>
-              {incident.code_bug_rationale}
-            </p>
-          )}
-        </section>
       </div>
 
-      <section className="memo-section">
-        <h4>
-          <Workflow size={14} /> Triage run
-          {detail.loading && <LoaderCircle size={13} className="spin" aria-label="Loading trace" />}
-        </h4>
-        <dl className="trace-grid incident-run-grid">
-          <dt>Model</dt>
-          <dd title={incident.model_id ?? undefined}>{friendlyModelName(incident.model_id)}</dd>
-          <dt>Tokens</dt>
-          <dd className="num">
-            {formatCount(incident.input_tokens)} in / {formatCount(incident.output_tokens)} out
-            {incident.llm_calls !== null ? ` · ${incident.llm_calls} LLM calls` : ""}
-          </dd>
-          <dt>Cost</dt>
-          <dd className="num">{formatCostUsd(incident.cost_usd)}</dd>
-          <dt>Report</dt>
-          <dd>
-            {incident.report_source ?? "—"} · triggered by {incident.source === "admin" ? "admin (manual)" : (incident.source ?? "—")}
-          </dd>
-          {incident.run_id && (
-            <>
-              <dt>Run</dt>
-              <dd className="mono" style={{ fontSize: "0.74rem", overflowWrap: "anywhere" }}>
-                {incident.run_id}
-              </dd>
-            </>
-          )}
-        </dl>
-        {trace.length > 0 && <TraceTable trace={trace} />}
-        {detail.error && (
-          <p className="text-warn" style={{ margin: "0.4rem 0 0", fontSize: "0.78rem" }}>
-            Trace unavailable: {detail.error.message}
-          </p>
-        )}
-        {incident.run_id && (
-          <Link href={triageTraceHref(incident.run_id)} className="btn btn-sm" style={{ marginTop: "0.6rem" }}>
-            <Workflow size={13} /> Inspect the LangGraph trace in /admin
-          </Link>
-        )}
-      </section>
+      <Tabs
+        label="Incident details"
+        tabs={tabs}
+        value={tab}
+        onChange={setTab}
+        renderPanel={renderPanel}
+        variant="pill"
+        className="incident-tabs"
+      />
     </div>
   );
 }
 
+function formatMs(ms: number | null): string {
+  if (ms === null) return "—";
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms} ms`;
+}
+
 function TraceTable({ trace }: { trace: TraceEntry[] }) {
+  const slowest = Math.max(0, ...trace.map((e) => e.duration_ms ?? 0));
   return (
-    <div className="table-wrap" style={{ marginTop: "0.6rem" }}>
-      <table className="data-table">
+    <div className="table-wrap">
+      <table className="data-table trace-table">
         <thead>
           <tr>
             <th className="left">Node</th>
             <th className="left">Status</th>
-            <th>Duration</th>
+            <th className="left">Duration</th>
             <th>Tokens</th>
             <th className="left">Tool calls</th>
           </tr>
@@ -731,7 +917,14 @@ function TraceTable({ trace }: { trace: TraceEntry[] }) {
               <td className="left">
                 <span className={`pill ${e.status === "error" ? "pill-danger" : e.status === "skipped" ? "" : "pill-ok"}`}>{e.status}</span>
               </td>
-              <td>{e.duration_ms === null ? "—" : e.duration_ms >= 1000 ? `${(e.duration_ms / 1000).toFixed(1)} s` : `${e.duration_ms} ms`}</td>
+              <td className="left trace-duration">
+                <DataBar
+                  value={e.duration_ms !== null && slowest > 0 ? (e.duration_ms / slowest) * 100 : null}
+                  tone={e.status === "error" ? "danger" : "info"}
+                  display={formatMs(e.duration_ms)}
+                  title={e.duration_ms !== null && slowest > 0 ? `${Math.round((e.duration_ms / slowest) * 100)}% of the slowest node` : undefined}
+                />
+              </td>
               <td>{e.input_tokens === null && e.output_tokens === null ? "—" : formatCount((e.input_tokens ?? 0) + (e.output_tokens ?? 0))}</td>
               <td className="left text" style={{ fontSize: "0.76rem" }}>
                 {e.tool_calls.length > 0 ? e.tool_calls.join(", ") : "—"}
