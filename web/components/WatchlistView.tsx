@@ -21,10 +21,11 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useEffect, useMemo, useState } from "react";
 import { api } from "@/lib/api";
-import { formatPct, formatUsd, periodBadge } from "@/lib/format";
+import { formatGrowth, formatPct, formatUsd, periodBadge } from "@/lib/format";
 import { useAsync } from "@/lib/hooks";
 import type { CompanySummary } from "@/lib/types";
 import { useAuth } from "./AuthProvider";
+import { DataBar } from "./primitives";
 import { Sparkline } from "./Sparkline";
 import { Delta, ErrorState, Skeleton, StatusDot } from "./ui";
 import { useRemoveCompany } from "./useRemoveCompany";
@@ -86,6 +87,11 @@ export function WatchlistView() {
 
   const companies = useMemo(() => list.data?.companies ?? [], [list.data]);
   const sectors = list.data?.summary.sectors ?? [];
+  const sectorCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const c of companies) counts.set(c.sector, (counts.get(c.sector) ?? 0) + 1);
+    return counts;
+  }, [companies]);
   const activeSector = sector !== "All" && !sectors.includes(sector) ? "All" : sector;
 
   const visible = useMemo(() => {
@@ -121,25 +127,17 @@ export function WatchlistView() {
 
   return (
     <>
-      <div className="page-head">
-        <div>
-          <h1 className="page-title">Watchlist</h1>
-          <p className="page-sub">Latest SEC filings, normalized into comparable financials.</p>
+      <div className="page-head watch-head">
+        <h1 className="page-title">Watchlist</h1>
+        <div className="stat-pills" aria-label="Watchlist summary">
+          <StatPill value={summary?.total_companies} label="Companies" />
+          <StatPill value={summary?.ready_count} label="Ready" dot={<StatusDot status="ready" />} />
+          {ingesting > 0 && <StatPill value={ingesting} label="Ingesting" dot={<StatusDot status="ingesting" />} />}
+          <StatPill value={summary?.sectors.length} label="Sectors" />
+          <Link href="/status" className="stat-pill stat-link">
+            <Activity size={14} /> System status <ArrowRight size={13} />
+          </Link>
         </div>
-      </div>
-
-      <div className="glass telemetry" aria-label="Watchlist summary">
-        <TelemetryItem value={summary?.total_companies} label="Companies" />
-        <TelemetryItem
-          value={summary?.ready_count}
-          label="Ready"
-          dot={<StatusDot status="ready" />}
-        />
-        {ingesting > 0 && <TelemetryItem value={ingesting} label="Ingesting" dot={<StatusDot status="ingesting" />} />}
-        <TelemetryItem value={summary?.sectors.length} label="Sectors" />
-        <Link href="/status" className="telemetry-link">
-          <Activity size={15} /> System status <ArrowRight size={14} />
-        </Link>
       </div>
 
       <div className="glass toolbar">
@@ -181,9 +179,6 @@ export function WatchlistView() {
               <Table2 size={14} /> Table
             </button>
           </div>
-          <button type="button" className="btn btn-primary" onClick={openAddCompany}>
-            <Plus size={16} /> Add Company
-          </button>
         </div>
         {sectors.length > 0 && (
           <div className="chips" role="group" aria-label="Sector filter">
@@ -196,6 +191,7 @@ export function WatchlistView() {
                 onClick={() => setSector(s)}
               >
                 {s}
+                <span className="chip-count num">{s === "All" ? companies.length : (sectorCounts.get(s) ?? 0)}</span>
               </button>
             ))}
           </div>
@@ -269,14 +265,19 @@ export function WatchlistView() {
   );
 }
 
-function TelemetryItem({ value, label, dot }: { value: number | undefined; label: string; dot?: React.ReactNode }) {
+function StatPill({ value, label, dot }: { value: number | undefined; label: string; dot?: React.ReactNode }) {
   return (
-    <div className="telemetry-item">
+    <span className="stat-pill">
       {dot}
-      <span className="telemetry-value">{value ?? "–"}</span>
-      <span className="telemetry-label">{label}</span>
-    </div>
+      <span className="stat-value num">{value ?? "–"}</span>
+      <span className="stat-label">{label}</span>
+    </span>
   );
+}
+
+/** Margin as a thin bar + value; 0.253 -> 25.3%. */
+function MarginBar({ label, value }: { label: string; value: number | null }) {
+  return <DataBar label={label} display={formatPct(value)} value={value === null ? null : value * 100} />;
 }
 
 function RemoveControl({
@@ -382,24 +383,22 @@ function CompanyCard({
             <div className="metric-grid">
               <div>
                 <div className="metric-label">Revenue</div>
-                <div className="metric-value metric-value-lg">{formatUsd(latest.revenue)}</div>
+                <div className="metric-with-delta">
+                  <span className="metric-value metric-value-lg">{formatUsd(latest.revenue)}</span>
+                  <span title="Revenue vs prior year" aria-label={`Revenue YoY ${formatGrowth(latest.revenue_yoy)}`}>
+                    <Delta value={latest.revenue_yoy} />
+                  </span>
+                </div>
               </div>
               <div>
                 <div className="metric-label">Net income</div>
                 <div className="metric-value metric-value-lg">{formatUsd(latest.net_income)}</div>
               </div>
-              <div>
-                <div className="metric-label">YoY revenue</div>
-                <div style={{ marginTop: "0.2rem" }}>
-                  <Delta value={latest.revenue_yoy} />
-                </div>
-              </div>
-              <div>
-                <div className="metric-label">Net margin</div>
-                <div className="metric-value">{formatPct(latest.net_margin)}</div>
-              </div>
-              {c.is_bank ? (
-                <>
+            </div>
+            {c.is_bank ? (
+              <>
+                <MarginBar label="Net margin" value={latest.net_margin} />
+                <div className="metric-grid">
                   <div>
                     <div className="metric-label">Net interest income</div>
                     <div className="metric-value">{formatUsd(latest.net_interest_income)}</div>
@@ -408,20 +407,15 @@ function CompanyCard({
                     <div className="metric-label">Deposits</div>
                     <div className="metric-value">{formatUsd(latest.total_deposits)}</div>
                   </div>
-                </>
-              ) : (
-                <>
-                  <div>
-                    <div className="metric-label">Gross margin</div>
-                    <div className="metric-value">{formatPct(latest.gross_margin)}</div>
-                  </div>
-                  <div>
-                    <div className="metric-label">Operating margin</div>
-                    <div className="metric-value">{formatPct(latest.operating_margin)}</div>
-                  </div>
-                </>
-              )}
-            </div>
+                </div>
+              </>
+            ) : (
+              <div className="margin-bars">
+                <MarginBar label="Net margin" value={latest.net_margin} />
+                <MarginBar label="Gross margin" value={latest.gross_margin} />
+                <MarginBar label="Operating margin" value={latest.operating_margin} />
+              </div>
+            )}
             <Sparkline points={c.sparkline} ariaLabel={`${c.ticker} revenue trend`} />
           </>
         ) : (
@@ -507,7 +501,12 @@ function CompanyTable({
                   <Delta value={l?.revenue_yoy} />
                 </td>
                 <td>{formatUsd(l?.net_income)}</td>
-                <td>{formatPct(l?.net_margin)}</td>
+                <td>
+                  <div className="cell-bar">
+                    {formatPct(l?.net_margin)}
+                    <DataBar value={typeof l?.net_margin === "number" ? l.net_margin * 100 : null} thickness={3} />
+                  </div>
+                </td>
                 <td title={c.is_bank ? "Net interest income" : "Gross margin"}>
                   {c.is_bank ? formatUsd(l?.net_interest_income) : formatPct(l?.gross_margin)}
                 </td>

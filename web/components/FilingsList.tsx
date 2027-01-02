@@ -47,55 +47,65 @@ export function FilingsList({ filings }: { filings: Filing[] }) {
         <h2 className="panel-title">
           <FileText size={17} /> SEC filings
         </h2>
-        <span className="muted" style={{ fontSize: "0.8rem" }}>
-          {filings.length} in index
-        </span>
+        <div className="row wrap" style={{ gap: "0.75rem", fontSize: "0.76rem" }}>
+          <span className="legend-item muted">
+            <span className="tl-legend tl-annual" aria-hidden="true" /> 10-K
+          </span>
+          <span className="legend-item muted">
+            <span className="tl-legend tl-quarterly" aria-hidden="true" /> 10-Q
+          </span>
+          <span className="muted">
+            <span className="num">{filings.length}</span> in index
+          </span>
+        </div>
       </div>
       {filings.length === 0 ? (
         <div className="chart-empty" style={{ height: 80 }}>
           No filings indexed yet
         </div>
       ) : (
-        <div className="filing-list">
-          <div className="filing-row head">
-            <span>Form</span>
-            <span>Filed</span>
-            <span>Period</span>
-            <span className="hide-md">Fiscal</span>
-            <span className="hide-md">Status</span>
-            <span />
-          </div>
-          {shown.map((f) => (
-            <div className="filing-row" key={f.accession}>
-              <span>
-                <span className={`pill pill-mono ${f.form?.startsWith("10-K") ? "pill-violet" : "pill-info"}`}>
-                  {f.form ?? "—"}
-                </span>
-              </span>
-              <span className="num">{formatDate(f.filing_date)}</span>
-              <span className="num muted">{formatDate(f.report_date)}</span>
-              <span className="num muted hide-md">
-                {f.fiscal_period && f.fiscal_year ? `${f.fiscal_period} ${f.fiscal_year}` : "—"}
-              </span>
-              <span className="hide-md">{statusPill(f.status)}</span>
-              <span>
-                {f.sec_url && (
-                  <a
-                    href={f.sec_url}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="icon-btn"
-                    style={{ color: "var(--cyan)" }}
-                    aria-label={`Open ${f.form ?? "filing"} filed ${formatDate(f.filing_date)} on SEC EDGAR`}
-                    title="Open on SEC EDGAR"
-                  >
-                    <ExternalLink size={14} />
-                  </a>
-                )}
-              </span>
-            </div>
-          ))}
-        </div>
+        <ol className="filing-timeline">
+          {shown.map((f) => {
+            const kind = f.form?.startsWith("10-K") ? "annual" : f.form?.startsWith("10-Q") ? "quarterly" : "other";
+            return (
+              <li key={f.accession} className={`tl-item tl-${kind}`}>
+                <span className="tl-node" aria-hidden="true" />
+                <div className="tl-card">
+                  <span className={`pill pill-mono ${kind === "annual" ? "pill-violet" : "pill-info"}`}>{f.form ?? "—"}</span>
+                  <div className="tl-main">
+                    <span className="tl-date">
+                      Filed <strong className="num">{formatDate(f.filing_date)}</strong>
+                    </span>
+                    <span className="tl-meta">
+                      Period end <span className="num">{formatDate(f.report_date)}</span>
+                      {f.fiscal_period && f.fiscal_year ? (
+                        <>
+                          {" "}
+                          · <span className="num">{`${f.fiscal_period} ${f.fiscal_year}`}</span>
+                        </>
+                      ) : null}
+                    </span>
+                  </div>
+                  <span className="tl-status">{statusPill(f.status)}</span>
+                  {f.sec_url ? (
+                    <a
+                      href={f.sec_url}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="icon-btn tl-link"
+                      aria-label={`Open ${f.form ?? "filing"} filed ${formatDate(f.filing_date)} on SEC EDGAR`}
+                      title="Open on SEC EDGAR"
+                    >
+                      <ExternalLink size={14} />
+                    </a>
+                  ) : (
+                    <span className="tl-link" />
+                  )}
+                </div>
+              </li>
+            );
+          })}
+        </ol>
       )}
       {sorted.length > PREVIEW && (
         <button type="button" className="btn btn-sm" style={{ marginTop: "0.75rem" }} onClick={() => setExpanded((v) => !v)}>

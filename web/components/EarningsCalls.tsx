@@ -1,12 +1,13 @@
 "use client";
 
 import {
-  BookOpenText,
   Bot,
   CircleCheck,
   Compass,
+  Cpu,
   GitCompare,
   History,
+  Landmark,
   LoaderCircle,
   MessageSquareQuote,
   MessagesSquare,
@@ -14,124 +15,52 @@ import {
   Play,
   Scale,
   Smile,
+  Sparkles,
   Tags,
   Target,
   TriangleAlert,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { adminApi, api, ApiRequestError } from "@/lib/api";
-import { formatCostUsd, formatCount, formatDate, formatDateTime, formatRelative, friendlyModelName } from "@/lib/format";
+import { matchCallPeriod, type CallPeriodMatch } from "@/lib/callPeriod";
+import { formatCostUsd, formatCount, formatDate, formatDateTime, formatRelative, friendlyModelName, periodLabel } from "@/lib/format";
 import { skipMessage } from "@/lib/budget";
-import { useAiBudget, useAsync, useNow } from "@/lib/hooks";
+import { useAiBudget, useAsync, useNow, type AsyncState } from "@/lib/hooks";
 import type {
   CallAnalysis,
+  CallAnalysisSummary,
   CallGuidance,
   CallSentiment,
-  CallTone,
+  CompanyGuidanceResponse,
   CompanyTranscriptsResponse,
   Confidence,
-  ConsistencyAssessment,
-  DirectionVsPrior,
-  EarningsCall,
-  GuidanceDirection,
+  FinancialRow,
   GuidanceItem,
   QuarterGuidance,
 } from "@/lib/types";
 import { useAuth } from "./AuthProvider";
-import { BudgetOverride } from "./BudgetOverride";
+import { BudgetNotices, RunOptions } from "./BudgetOverride";
+import {
+  CONSISTENCY_LABEL,
+  CONSISTENCY_PILL,
+  formatScore,
+  GuidanceStatusPill,
+  metricName,
+  NO_FORMAL_GUIDANCE,
+  periodName,
+  TONE_LABEL,
+  TONE_PILL,
+  VsPriorBadge,
+} from "./callBadges";
+import { BridgeFlow, BridgeHead, OutlookSummary, ReportedKpis } from "./FinancialBridge";
+import { Collapsible, DivergingBar, InfoPopover, Tabs } from "./primitives";
 import { Skeleton } from "./ui";
 
 const POLL_MS = 8_000;
 const GIVE_UP_MS = 15 * 60_000;
 
-const TONE_LABEL: Record<CallTone, string> = {
-  positive: "Positive",
-  cautiously_positive: "Cautiously positive",
-  neutral: "Neutral",
-  mixed: "Mixed",
-  cautious: "Cautious",
-  negative: "Negative",
-};
-const TONE_PILL: Record<CallTone, string> = {
-  positive: "pill-ok",
-  cautiously_positive: "pill-ok",
-  neutral: "pill-info",
-  mixed: "pill-warn",
-  cautious: "pill-warn",
-  negative: "pill-danger",
-};
-const GUIDANCE_LABEL: Record<GuidanceDirection, string> = {
-  raised: "Raised",
-  maintained: "Maintained",
-  lowered: "Lowered",
-  initiated: "Initiated",
-  withdrawn: "Withdrawn",
-  not_provided: "Not provided",
-  unclear: "Unclear",
-};
-const GUIDANCE_PILL: Record<GuidanceDirection, string> = {
-  raised: "pill-ok",
-  maintained: "pill-info",
-  lowered: "pill-danger",
-  initiated: "pill-violet",
-  withdrawn: "pill-danger",
-  not_provided: "pill-mono",
-  unclear: "pill-warn",
-};
-const VS_PRIOR_LABEL: Record<DirectionVsPrior, string> = {
-  raised: "Raised",
-  maintained: "Maintained",
-  lowered: "Lowered",
-  initiated: "Initiated",
-  withdrawn: "Withdrawn",
-  unknown: "Unknown",
-};
-const VS_PRIOR_PILL: Record<DirectionVsPrior, string> = {
-  raised: "pill-ok",
-  maintained: "pill-info",
-  lowered: "pill-danger",
-  initiated: "pill-violet",
-  withdrawn: "pill-danger",
-  unknown: "pill-mono",
-};
-const METRIC_LABEL: Record<string, string> = {
-  revenue: "Revenue",
-  segment_revenue: "Segment revenue",
-  eps: "EPS",
-  gross_margin: "Gross margin",
-  operating_margin: "Operating margin",
-  operating_income: "Operating income",
-  operating_expenses: "Operating expenses",
-  net_income: "Net income",
-  ebitda: "EBITDA",
-  free_cash_flow: "Free cash flow",
-  operating_cash_flow: "Operating cash flow",
-  capex: "Capex",
-  units: "Units / deliveries",
-  tax_rate: "Tax rate",
-  interest: "Interest",
-  share_count: "Share count",
-  capital_return: "Capital return",
-  other: "Other",
-};
-const PERIOD_LABEL: Record<string, string> = { next_quarter: "Next quarter", fiscal_year: "Fiscal year", other: "Other" };
-const NO_FORMAL_GUIDANCE = "No formal guidance given";
 const HISTORY_QUARTERS = 6;
 const WRAP: React.CSSProperties = { whiteSpace: "normal", minWidth: 120 };
-const CONSISTENCY_LABEL: Record<ConsistencyAssessment, string> = {
-  consistent: "Consistent",
-  mostly_consistent: "Mostly consistent",
-  mixed: "Mixed",
-  inconsistent: "Inconsistent",
-  not_assessable: "Not assessable",
-};
-const CONSISTENCY_PILL: Record<ConsistencyAssessment, string> = {
-  consistent: "pill-ok",
-  mostly_consistent: "pill-ok",
-  mixed: "pill-warn",
-  inconsistent: "pill-danger",
-  not_assessable: "pill-mono",
-};
 const CONFIDENCE_PILL: Record<Confidence, string> = { high: "pill-ok", medium: "pill-warn", low: "pill-danger" };
 const STATUS_TEXT: Record<string, { pill: string; label: string; detail: string }> = {
   STORED: { pill: "pill-ok", label: "Stored", detail: "" },
@@ -170,6 +99,9 @@ const FIGURE_LABELS: Record<string, string> = {
   provision_for_credit_losses: "Credit provisions",
 };
 
+type CallTab = "guidance" | "insights" | "quotes";
+type GuidanceState = { data: CompanyGuidanceResponse | null; error: Error | null };
+
 type Tracking =
   | { phase: "idle" }
   | { phase: "starting" }
@@ -180,23 +112,88 @@ type Tracking =
   | { phase: "timeout" };
 
 
-export function EarningsCallsCard({ ticker }: { ticker: string }) {
+/** One earnings call of the transcripts list (with its analysis summary, if any). */
+export type CallListItem = CompanyTranscriptsResponse["transcripts"][number];
+
+/** Transcripts list + guidance, shared by the Overview bridge and the Earnings calls tab. */
+export interface EarningsCallsData {
+  list: AsyncState<CompanyTranscriptsResponse>;
+  guidance: AsyncState<CompanyGuidanceResponse>;
+  /** Bumped after an on-demand analysis so every view refetches. */
+  version: number;
+  reload: () => void;
+}
+
+export function useEarningsCallsData(ticker: string): EarningsCallsData {
   const [version, setVersion] = useState(0);
-  const list = useAsync((signal) => api.companyTranscripts(ticker, signal), `transcripts:${ticker}:${version}`);
+  const list = useAsync(
+    (signal) => api.companyTranscripts(ticker, signal),
+    ticker ? `transcripts:${ticker}:${version}` : null,
+  );
+  const guidance = useAsync(
+    (signal) => api.companyGuidance(ticker, signal),
+    ticker ? `guidance:${ticker}:${version}` : null,
+  );
+  const reload = useCallback(() => setVersion((v) => v + 1), []);
+  return { list, guidance, version, reload };
+}
+
+/** Guidance shell built from a list summary (before / without the full review). */
+export function summaryGuidance(s: CallAnalysisSummary): CallGuidance {
+  return {
+    formal_guidance_given: s.formal_guidance_given,
+    notice: null,
+    summary: s.guidance_summary,
+    direction: s.guidance_direction,
+    items: [],
+    qualitative_outlook: [],
+  };
+}
+
+export function EarningsCallsCard({
+  ticker,
+  data,
+  quarterly,
+  annual,
+  isBank,
+}: {
+  ticker: string;
+  data: EarningsCallsData;
+  quarterly: FinancialRow[];
+  annual: FinancialRow[];
+  isBank: boolean;
+}) {
+  const { list, guidance, version, reload } = data;
   const [chosen, setChosen] = useState<string | null>(null);
   const calls = list.data?.transcripts ?? [];
   const selected = pickCall(list.data, chosen);
-  const reload = useCallback(() => setVersion((v) => v + 1), []);
+  const guidanceState: GuidanceState = { data: guidance.data, error: guidance.error };
+  const period = selected ? matchCallPeriod(selected, quarterly, annual) : null;
 
   return (
     <section className="card panel" aria-label="Earnings calls">
       <div className="panel-head">
         <h2 className="panel-title">
           <Mic size={17} /> Earnings calls
+          <InfoPopover label="About earnings call reviews" title="About these reviews" width={330}>
+            <p>AI review + short quotes. Transcripts come from Alpha Vantage and are never republished.</p>
+            <p>
+              Quotes are short verbatim excerpts (40 words each). Guidance values are copied as stated and checked
+              against the call; reported numbers come from the SEC filing, computed in Python.
+            </p>
+            <p>
+              The newest call of each company is analyzed automatically; older quarters are analyzed on demand by an
+              admin (guardrails → reported metrics → chunks → map → synthesis → verification), checked every{" "}
+              {POLL_MS / 1000} seconds.
+            </p>
+            <p>Not investment advice.</p>
+          </InfoPopover>
         </h2>
-        <span className="muted" style={{ fontSize: "0.78rem" }}>
-          AI review + short quotes · transcripts via Alpha Vantage, never republished
-        </span>
+        {list.data && list.data.stored_count > 0 && (
+          <span className="muted" style={{ fontSize: "0.78rem" }}>
+            <span className="num">{list.data.stored_count}</span> stored
+          </span>
+        )}
       </div>
 
       {!list.data && !list.error ? (
@@ -211,27 +208,25 @@ export function EarningsCallsCard({ ticker }: { ticker: string }) {
         </div>
       ) : (
         <>
-          <GuidanceBlock ticker={ticker} version={version} />
-          <div className="row wrap" style={{ gap: "0.4rem", marginBottom: "0.75rem" }} role="group" aria-label="Fiscal quarter">
+          <div className="quarter-strip" role="group" aria-label="Fiscal quarter">
             {calls.map((c) => {
               const st = STATUS_TEXT[c.status] ?? { pill: "pill-mono", label: c.status, detail: "" };
+              const active = selected?.quarter === c.quarter;
+              const state = c.analysis ? "analyzed" : c.status === "STORED" ? "stored" : "waiting";
               return (
                 <button
                   key={c.quarter}
                   type="button"
-                  className={`btn btn-sm${selected?.quarter === c.quarter ? " btn-primary" : " btn-ghost"}`}
-                  aria-pressed={selected?.quarter === c.quarter}
+                  className={`quarter-pill quarter-${state}`}
+                  aria-pressed={active}
                   onClick={() => setChosen(c.quarter)}
                   title={`${c.label} · ${st.label}${c.analysis ? " · analyzed" : ""}`}
                 >
+                  <span className="quarter-node" aria-hidden="true">
+                    {c.analysis ? <Bot size={11} /> : null}
+                  </span>
                   <span className="num">{c.label}</span>
-                  {c.analysis ? (
-                    <Bot size={12} />
-                  ) : c.status !== "STORED" ? (
-                    <span className={`pill ${st.pill}`} style={{ fontSize: "0.62rem", padding: "0 0.35rem" }}>
-                      {st.label}
-                    </span>
-                  ) : null}
+                  <span className="quarter-state">{c.analysis ? "Analyzed" : st.label}</span>
                 </button>
               );
             })}
@@ -243,7 +238,9 @@ export function EarningsCallsCard({ ticker }: { ticker: string }) {
               call={selected}
               version={version}
               onChanged={reload}
-              guidanceAbove={selected.quarter === list.data.latest_analyzed_quarter}
+              guidance={guidanceState}
+              period={period}
+              isBank={isBank}
             />
           )}
         </>
@@ -252,7 +249,7 @@ export function EarningsCallsCard({ ticker }: { ticker: string }) {
   );
 }
 
-function pickCall(data: CompanyTranscriptsResponse | null, chosen: string | null): EarningsCall | null {
+function pickCall(data: CompanyTranscriptsResponse | null, chosen: string | null): CallListItem | null {
   const calls = data?.transcripts ?? [];
   return (
     calls.find((c) => c.quarter === chosen) ??
@@ -268,13 +265,17 @@ function CallDetail({
   call,
   version,
   onChanged,
-  guidanceAbove,
+  guidance,
+  period,
+  isBank,
 }: {
   ticker: string;
-  call: EarningsCall;
+  call: CallListItem;
   version: number;
   onChanged: () => void;
-  guidanceAbove: boolean;
+  guidance: GuidanceState;
+  period: CallPeriodMatch | null;
+  isBank: boolean;
 }) {
   const stored = call.status === "STORED";
   const detail = useAsync(
@@ -284,67 +285,159 @@ function CallDetail({
   const now = useNow();
   const st = STATUS_TEXT[call.status] ?? { pill: "pill-mono", label: call.status, detail: "" };
   const analysis = detail.data?.analysis ?? null;
+  const bridged = period !== null;
 
   return (
-    <div>
-      <div className="meta-row" style={{ marginBottom: "0.6rem" }}>
+    <div className="call-detail">
+      <div className="call-head">
         <span className={`pill ${st.pill}`}>{st.label}</span>
-        <span>
-          <strong>{call.label}</strong>
+        <strong>
+          {call.label}
           {call.fiscal_period === "FY" ? " (annual call)" : ""}
-        </span>
+        </strong>
         {call.form && (
-          <span>
-            {call.form} filed <strong>{formatDate(call.filing_date)}</strong>
+          <span className="muted">
+            {call.form} filed <span className="num">{formatDate(call.filing_date)}</span>
           </span>
         )}
         {stored && (
-          <>
-            <span>
-              <strong className="num">{formatCount(call.turn_count)}</strong> turns
-            </span>
-            <span>
-              <strong className="num">{formatCount(call.word_count)}</strong> words
-            </span>
-            <span title={formatDateTime(call.fetched_at)}>Fetched {formatRelative(call.fetched_at, now)}</span>
-          </>
+          <InfoPopover label="Transcript details" title="Transcript" width={230}>
+            <dl className="popover-dl">
+              <dt>Turns</dt>
+              <dd className="num">{formatCount(call.turn_count)}</dd>
+              <dt>Words</dt>
+              <dd className="num">{formatCount(call.word_count)}</dd>
+              <dt>Fetched</dt>
+              <dd title={formatDateTime(call.fetched_at)}>{formatRelative(call.fetched_at, now)}</dd>
+            </dl>
+          </InfoPopover>
         )}
-        {call.next_attempt_on && !stored && <span>Next attempt {formatDate(call.next_attempt_on)}</span>}
+        {call.next_attempt_on && !stored && <span className="muted">Next attempt {formatDate(call.next_attempt_on)}</span>}
       </div>
+      {stored && detail.data && (
+        <AdminAnalyze ticker={ticker} quarter={call.quarter} analyzed={analysis !== null} onDone={onChanged} />
+      )}
+
+      {period && (
+        <QuarterBridge
+          call={call}
+          period={period}
+          isBank={isBank}
+          analysis={analysis}
+          loading={stored && !detail.data && !detail.error}
+        />
+      )}
 
       {!stored ? (
-        <p className="muted" style={{ margin: 0, fontSize: "0.86rem" }}>
-          {st.detail}
-        </p>
+        <>
+          <p className="muted" style={{ margin: 0, fontSize: "0.86rem" }}>
+            {st.detail}
+          </p>
+          <LatestGuidanceFallback guidance={guidance} />
+        </>
       ) : detail.error && !detail.data ? (
         <div className="notice notice-warn">
           <TriangleAlert size={16} /> {detail.error.message}
         </div>
       ) : !detail.data ? (
         <Skeleton height={160} />
+      ) : analysis ? (
+        <CallReviewView analysis={analysis} sentiment={call.sentiment} now={now} guidance={guidance} bridged={bridged} />
       ) : (
         <>
-          <AdminAnalyze ticker={ticker} quarter={call.quarter} analyzed={analysis !== null} onDone={onChanged} />
-          {analysis ? (
-            <CallReviewView analysis={analysis} sentiment={call.sentiment} now={now} guidanceAbove={guidanceAbove} />
-          ) : (
-            <>
-              <SentimentLine sentiment={call.sentiment} />
-              <p className="muted" style={{ margin: "0.6rem 0 0", fontSize: "0.86rem" }}>
-                Not analyzed yet. The newest call of each company is analyzed automatically; older quarters are
-                analyzed on demand by an admin.
-              </p>
-            </>
-          )}
+          {!bridged && <SentimentLine sentiment={call.sentiment} />}
+          <p className="muted" style={{ margin: 0, fontSize: "0.86rem" }}>
+            Not analyzed yet.
+          </p>
+          <LatestGuidanceFallback guidance={guidance} />
         </>
       )}
     </div>
   );
 }
 
-function formatScore(value: number | null | undefined): string {
-  if (value === null || value === undefined) return "—";
-  return `${value >= 0 ? "+" : ""}${value.toFixed(2)}`;
+/** The quarter's SEC figures flowing into what management said and guided on its call. */
+function QuarterBridge({
+  call,
+  period,
+  isBank,
+  analysis,
+  loading,
+}: {
+  call: CallListItem;
+  period: CallPeriodMatch;
+  isBank: boolean;
+  analysis: CallAnalysis | null;
+  loading: boolean;
+}) {
+  const { row, basis } = period;
+  const review = analysis?.analysis ?? null;
+  const summary = call.analysis;
+  const guidance = review?.guidance ?? (summary ? summaryGuidance(summary) : null);
+  const tone = review?.management_tone.label ?? summary?.tone ?? null;
+  const consistency = review?.consistency.assessment ?? summary?.consistency ?? null;
+  const sentiment =
+    analysis && analysis.source_sentiment.management_avg !== null ? analysis.source_sentiment : call.sentiment;
+  const analyzed = review !== null || summary !== null;
+  const hasSentiment = sentiment.management_avg !== null || sentiment.analyst_avg !== null;
+
+  return (
+    <BridgeFlow
+      compact
+      label={`${call.label}: reported figures and management outlook`}
+      consistency={analyzed ? consistency : null}
+      consistencyCaption="Consistency with filings"
+      reported={
+        <>
+          <BridgeHead icon={<Landmark size={13} />} title="Reported that quarter · SEC">
+            <span className="pill pill-mono pill-info" title={`Period ended ${formatDate(row.period_end)}`}>
+              {periodLabel(row)}
+              {row.form ? ` · ${row.form}` : ""}
+            </span>
+          </BridgeHead>
+          <ReportedKpis row={row} isBank={isBank} />
+          {basis === "annual" && (
+            <span className="bridge-note">Fiscal Q4 call: full-year 10-K figures (Q4 alone is not derived).</span>
+          )}
+        </>
+      }
+      outlook={
+        <>
+          <BridgeHead icon={<Mic size={13} />} title="What management said & guided" />
+          {analyzed ? (
+            <OutlookSummary guidance={guidance} tone={tone} sentiment={sentiment} />
+          ) : loading ? (
+            <Skeleton height={64} />
+          ) : (
+            <div className="bridge-outlook-body">
+              <span className="bridge-empty">
+                {call.status === "STORED" ? "Not analyzed yet." : "No transcript for this quarter yet."}
+              </span>
+              {hasSentiment && <OutlookSummary guidance={null} tone={null} sentiment={sentiment} />}
+            </div>
+          )}
+        </>
+      }
+    />
+  );
+}
+
+/** For calls without a review: the latest analyzed call's guidance + history, collapsed. */
+function LatestGuidanceFallback({ guidance }: { guidance: GuidanceState }) {
+  const latest = guidance.data?.latest ?? null;
+  const history = guidance.data?.history ?? [];
+  if (!latest) return null;
+  return (
+    <Collapsible
+      title="Guidance of the latest analyzed call"
+      icon={<Target size={14} color="var(--cyan)" />}
+      summary={latest.label}
+      badge={<GuidanceStatusPill guidance={latest} style={{ marginLeft: "auto" }} />}
+    >
+      <GuidanceBody guidance={latest} withQuotes />
+      {history.length > 1 && <GuidanceHistory history={history} />}
+    </Collapsible>
+  );
 }
 
 function SentimentLine({ sentiment }: { sentiment: CallSentiment }) {
@@ -359,45 +452,196 @@ function SentimentLine({ sentiment }: { sentiment: CallSentiment }) {
   );
 }
 
+function SentimentBars({ sentiment }: { sentiment: CallSentiment }) {
+  const turns = (n: number | null) => (n !== null ? `${formatCount(n)} turns scored` : undefined);
+  return (
+    <div className="memo-section">
+      <h4>
+        <Smile size={14} color="var(--cyan)" /> Source sentiment
+        <InfoPopover label="About source sentiment" width={260}>
+          <p>Average of the transcript provider&apos;s per-turn sentiment scores, from -1 (negative) to +1 (positive).</p>
+        </InfoPopover>
+      </h4>
+      <DivergingBar
+        ariaLabel="Management vs analyst sentiment"
+        format={formatScore}
+        rows={[
+          { label: "Management", value: sentiment.management_avg, hint: turns(sentiment.management_turns_scored) },
+          { label: "Analysts", value: sentiment.analyst_avg, hint: turns(sentiment.analyst_turns_scored) },
+        ]}
+      />
+      {sentiment.management_minus_analyst !== null && (
+        <span className="muted" style={{ fontSize: "0.76rem", display: "block", marginTop: "0.5rem" }}>
+          Gap (management − analysts): <strong className="num">{formatScore(sentiment.management_minus_analyst)}</strong>
+        </span>
+      )}
+    </div>
+  );
+}
+
 function CallReviewView({
   analysis: a,
   sentiment,
   now,
-  guidanceAbove,
+  guidance,
+  bridged,
 }: {
   analysis: CallAnalysis;
   sentiment: CallSentiment;
   now: number;
-  guidanceAbove: boolean;
+  guidance: GuidanceState;
+  /** Tone + consistency already shown in the quarter bridge above. */
+  bridged: boolean;
 }) {
+  const [tab, setTab] = useState<CallTab>("guidance");
+  const r = a.analysis;
+  const tone = r.management_tone.label;
+  const consistency = r.consistency.assessment;
+  const confidence = a.confidence;
+
+  return (
+    <div className="memo call-review">
+      <div className="call-summary">
+        <div className="row wrap" style={{ gap: "0.4rem" }}>
+          <span className="muted call-summary-label">
+            <Sparkles size={13} color="var(--violet-soft)" /> Executive summary
+          </span>
+          <span className="spacer" />
+          {!bridged && tone && <span className={`pill ${TONE_PILL[tone]}`}>Tone: {TONE_LABEL[tone]}</span>}
+          {!bridged && consistency && (
+            <span className={`pill ${CONSISTENCY_PILL[consistency]}`}>Consistency: {CONSISTENCY_LABEL[consistency]}</span>
+          )}
+          {confidence && (
+            <span className="row" style={{ gap: "0.1rem" }}>
+              <span className={`pill ${CONFIDENCE_PILL[confidence]}`}>
+                Confidence: {confidence.charAt(0).toUpperCase() + confidence.slice(1)}
+              </span>
+              {r.confidence_rationale && (
+                <InfoPopover label="Confidence rationale" title="Confidence rationale" align="end">
+                  <p>{r.confidence_rationale}</p>
+                </InfoPopover>
+              )}
+            </span>
+          )}
+        </div>
+        <p className="memo-text" style={{ fontSize: "0.9rem" }}>
+          {r.summary}
+        </p>
+      </div>
+
+      {a.unverified_numbers.length > 0 && (
+        <div className="notice notice-warn">
+          <TriangleAlert size={16} />
+          <span>
+            {a.unverified_numbers.length} number(s) could not be matched to the reported figures or the call (
+            {a.unverified_numbers.slice(0, 4).join(", ")}); confidence lowered.
+          </span>
+        </div>
+      )}
+
+      <Tabs
+        variant="pill"
+        label="Call review sections"
+        value={tab}
+        onChange={setTab}
+        tabs={[
+          { id: "guidance", label: "Guidance & history", icon: <Target size={14} /> },
+          { id: "insights", label: "Insights", icon: <Tags size={14} /> },
+          { id: "quotes", label: "Quotes", icon: <MessageSquareQuote size={14} />, count: a.quotes.length },
+        ]}
+        renderPanel={(id) =>
+          id === "guidance" ? (
+            <GuidancePanel call={r.guidance} guidance={guidance} />
+          ) : id === "insights" ? (
+            <InsightsPanel analysis={a} sentiment={sentiment} />
+          ) : (
+            <QuotesPanel analysis={a} />
+          )
+        }
+      />
+
+      <Collapsible
+        title="Run metadata"
+        icon={<Cpu size={14} color="var(--muted)" />}
+        summary={`${friendlyModelName(a.model_id)} · ${formatRelative(a.generated_at, now)}`}
+      >
+        <dl className="memo-meta" style={{ marginTop: 0, paddingTop: "0.2rem", borderTop: "none" }}>
+          <MetaItem label="Model">
+            <span title={a.model_id} className="mono">
+              {a.model_id}
+            </span>
+            <span className="muted"> ({friendlyModelName(a.model_id)})</span>
+          </MetaItem>
+          <MetaItem label="Tokens (in / out)">
+            <span className="num">
+              {formatCount(a.input_tokens)} / {formatCount(a.output_tokens)}
+            </span>
+          </MetaItem>
+          <MetaItem label="Estimated cost">
+            <span className="num">{formatCostUsd(a.estimated_cost_usd)}</span>
+          </MetaItem>
+          <MetaItem label="Chunks">
+            <span className="num">
+              {a.chunk_count && a.chunk_count > 1
+                ? `${a.chunks_analyzed ?? a.chunk_count} of ${a.chunk_count} (map-reduce)`
+                : "1 (single pass)"}
+            </span>
+          </MetaItem>
+          <MetaItem label="Confidence">
+            {a.confidence ? (
+              <span className={`pill ${CONFIDENCE_PILL[a.confidence]}`}>
+                {a.confidence.charAt(0).toUpperCase() + a.confidence.slice(1)}
+              </span>
+            ) : (
+              "n/a"
+            )}
+          </MetaItem>
+          <MetaItem label="Generated">
+            <span title={formatDateTime(a.generated_at)}>{formatRelative(a.generated_at, now)}</span>
+          </MetaItem>
+        </dl>
+      </Collapsible>
+    </div>
+  );
+}
+
+function GuidancePanel({ call, guidance }: { call: CallGuidance; guidance: GuidanceState }) {
+  const history = guidance.data?.history ?? [];
+  return (
+    <>
+      <div className="memo-section">
+        <h4>
+          <Target size={14} color="var(--cyan)" /> Guidance of this call
+          <GuidanceStatusPill guidance={call} style={{ marginLeft: "auto" }} />
+        </h4>
+        <GuidanceBody guidance={call} withQuotes />
+      </div>
+      {!guidance.data && !guidance.error ? (
+        <Skeleton height={80} />
+      ) : !guidance.data ? (
+        <span className="muted" style={{ fontSize: "0.84rem" }}>
+          Guidance history is unavailable right now.
+        </span>
+      ) : history.length > 1 ? (
+        <GuidanceHistory history={history} />
+      ) : (
+        <span className="muted" style={{ fontSize: "0.8rem" }}>
+          <History size={12} style={{ verticalAlign: "-1px" }} /> History appears once more than one call is analyzed.
+        </span>
+      )}
+    </>
+  );
+}
+
+function InsightsPanel({ analysis: a, sentiment }: { analysis: CallAnalysis; sentiment: CallSentiment }) {
   const r = a.analysis;
   const tone = r.management_tone.label;
   const consistency = r.consistency.assessment;
   const figures = Object.entries(a.reported_figures.figures);
   return (
-    <div className="memo">
-      {guidanceAbove ? (
-        <p className="muted" style={{ margin: "0 0 0.5rem", fontSize: "0.8rem" }}>
-          <Target size={12} style={{ verticalAlign: "-1px" }} /> Guidance of this call: see the Guidance block above.
-        </p>
-      ) : (
-        <div className="memo-section" style={{ marginBottom: "0.75rem" }}>
-          <h4>
-            <Target size={14} color="var(--cyan)" /> Guidance of this call
-            <GuidanceStatusPill guidance={r.guidance} />
-          </h4>
-          <GuidanceBody guidance={r.guidance} withQuotes />
-        </div>
-      )}
-
-      <h3 className="muted" style={{ margin: "0.25rem 0 0.4rem", fontSize: "0.78rem", fontWeight: 500 }}>
-        Other insights
-      </h3>
-      <p className="memo-text" style={{ fontSize: "0.86rem" }}>
-        {r.summary}
-      </p>
-
-      <div className="memo-sections memo-sections-2">
+    <>
+      <div className="memo-sections memo-sections-2" style={{ marginTop: 0 }}>
+        <SentimentBars sentiment={a.source_sentiment.management_avg !== null ? a.source_sentiment : sentiment} />
         <div className="memo-section">
           <h4>
             <Smile size={14} color="var(--ok)" /> Management tone
@@ -408,8 +652,20 @@ function CallReviewView({
             )}
           </h4>
           <p className="memo-text">{r.management_tone.rationale}</p>
-          <SentimentLine sentiment={a.source_sentiment.management_avg !== null ? a.source_sentiment : sentiment} />
         </div>
+      </div>
+
+      <div className="memo-section">
+        <h4>
+          <Tags size={14} color="var(--violet-soft)" /> Key themes
+          <span className="muted num" style={{ fontWeight: 400 }}>
+            {r.key_themes.length}
+          </span>
+        </h4>
+        <ThemeChips themes={r.key_themes} />
+      </div>
+
+      <div className="memo-sections memo-sections-2" style={{ marginTop: 0 }}>
         <div className="memo-section">
           <h4>
             <MessagesSquare size={14} color="var(--warn)" /> Analyst Q&amp;A concerns
@@ -419,16 +675,6 @@ function CallReviewView({
             empty="No analyst concerns reported."
           />
         </div>
-      </div>
-
-      <div className="memo-section" style={{ marginTop: "0.75rem" }}>
-        <h4>
-          <Tags size={14} color="var(--violet-soft)" /> Key themes
-        </h4>
-        <TextList items={r.key_themes.map((t) => (t.detail ? `${t.theme}: ${t.detail}` : t.theme))} empty="None reported." />
-      </div>
-
-      <div className="memo-sections memo-sections-2">
         <div className="memo-section">
           <h4>
             <GitCompare size={14} color="var(--cyan)" /> Changes vs prior call
@@ -443,101 +689,91 @@ function CallReviewView({
             empty={a.prior_quarter ? "No notable changes." : "No prior call stored for comparison."}
           />
         </div>
-        <div className="memo-section">
-          <h4>
-            <Scale size={14} color="var(--violet-soft)" /> Consistency with reported numbers
-            {consistency && (
-              <span className={`pill ${CONSISTENCY_PILL[consistency]}`} style={{ marginLeft: "auto" }}>
-                {CONSISTENCY_LABEL[consistency]}
-              </span>
-            )}
-          </h4>
-          <TextList items={r.consistency.notes} empty="" />
-          {a.reported_figures.available && figures.length > 0 ? (
-            <span className="muted" style={{ fontSize: "0.76rem" }}>
-              {a.reported_figures.period}:{" "}
-              {figures
-                .slice(0, 5)
-                .map(([k, v]) => `${FIGURE_LABELS[k] ?? k} ${v}`)
-                .join(" · ")}
-            </span>
-          ) : (
-            <span className="muted" style={{ fontSize: "0.76rem" }}>
-              {a.reported_figures.note ?? "No reported figures for this period."}
-            </span>
-          )}
-        </div>
       </div>
 
-      {a.quotes.length > 0 && (
-        <div className="memo-section" style={{ marginTop: "0.75rem" }}>
-          <h4>
-            <MessageSquareQuote size={14} color="var(--violet-soft)" /> From the call
-          </h4>
-          <div className="flag-list">
-            {a.quotes.map((q, i) => (
-              <figure key={i} style={{ margin: 0 }}>
-                <blockquote className="flag-evidence">“{q.text}”</blockquote>
-                <figcaption className="muted" style={{ fontSize: "0.76rem" }}>
-                  — {q.speaker}
-                  {q.title ? `, ${q.title}` : ""}
-                </figcaption>
-              </figure>
+      <div className="memo-section">
+        <h4>
+          <Scale size={14} color="var(--violet-soft)" /> Consistency with reported numbers
+          {consistency && (
+            <span className={`pill ${CONSISTENCY_PILL[consistency]}`} style={{ marginLeft: "auto" }}>
+              {CONSISTENCY_LABEL[consistency]}
+            </span>
+          )}
+        </h4>
+        <TextList items={r.consistency.notes} empty="" />
+        {a.reported_figures.available && figures.length > 0 ? (
+          <div className="figure-chips">
+            {a.reported_figures.period && <span className="muted">{a.reported_figures.period}</span>}
+            {figures.slice(0, 5).map(([k, v]) => (
+              <span key={k} className="pill">
+                {FIGURE_LABELS[k] ?? k} <strong className="num">{v}</strong>
+              </span>
             ))}
           </div>
-        </div>
-      )}
+        ) : (
+          <span className="muted" style={{ fontSize: "0.76rem" }}>
+            {a.reported_figures.note ?? "No reported figures for this period."}
+          </span>
+        )}
+      </div>
+    </>
+  );
+}
 
-      {a.unverified_numbers.length > 0 && (
-        <div className="notice notice-warn" style={{ marginTop: "0.75rem" }}>
-          <TriangleAlert size={16} />
-          <span>
-            {a.unverified_numbers.length} number(s) could not be matched to the reported figures or the call (
-            {a.unverified_numbers.slice(0, 4).join(", ")}); confidence lowered.
-          </span>
-        </div>
+/** Themes as chips; selecting one reveals its detail. */
+function ThemeChips({ themes }: { themes: { theme: string; detail: string }[] }) {
+  const [open, setOpen] = useState<number | null>(themes.length > 0 ? 0 : null);
+  if (themes.length === 0) {
+    return (
+      <span className="muted" style={{ fontSize: "0.84rem" }}>
+        None reported.
+      </span>
+    );
+  }
+  const active = open !== null ? themes[open] : undefined;
+  return (
+    <>
+      <div className="chips" role="group" aria-label="Key themes">
+        {themes.map((t, i) => (
+          <button
+            key={`${t.theme}-${i}`}
+            type="button"
+            className="pill chip"
+            aria-pressed={open === i}
+            onClick={() => setOpen(open === i ? null : i)}
+          >
+            {t.theme}
+          </button>
+        ))}
+      </div>
+      {active?.detail && (
+        <p className="memo-text theme-detail" aria-live="polite">
+          {active.detail}
+        </p>
       )}
+    </>
+  );
+}
 
-      <dl className="memo-meta">
-        <MetaItem label="Model">
-          <span title={a.model_id} className="mono">
-            {a.model_id}
-          </span>
-          <span className="muted"> ({friendlyModelName(a.model_id)})</span>
-        </MetaItem>
-        <MetaItem label="Tokens (in / out)">
-          <span className="num">
-            {formatCount(a.input_tokens)} / {formatCount(a.output_tokens)}
-          </span>
-        </MetaItem>
-        <MetaItem label="Estimated cost">
-          <span className="num">{formatCostUsd(a.estimated_cost_usd)}</span>
-        </MetaItem>
-        <MetaItem label="Chunks">
-          <span className="num">
-            {a.chunk_count && a.chunk_count > 1
-              ? `${a.chunks_analyzed ?? a.chunk_count} of ${a.chunk_count} (map-reduce)`
-              : "1 (single pass)"}
-          </span>
-        </MetaItem>
-        <MetaItem label="Confidence">
-          {a.confidence ? (
-            <span className={`pill ${CONFIDENCE_PILL[a.confidence]}`} title={r.confidence_rationale}>
-              {a.confidence.charAt(0).toUpperCase() + a.confidence.slice(1)}
-            </span>
-          ) : (
-            "n/a"
-          )}
-        </MetaItem>
-        <MetaItem label="Generated">
-          <span title={formatDateTime(a.generated_at)}>{formatRelative(a.generated_at, now)}</span>
-        </MetaItem>
-      </dl>
-      <p className="muted" style={{ margin: "0.5rem 0 0", fontSize: "0.72rem" }}>
-        <BookOpenText size={11} style={{ verticalAlign: "-1px" }} /> AI review of the call; quotes are short verbatim
-        excerpts (40 words each). Guidance values are copied as stated and checked against the call; reported numbers
-        come from the SEC filing, computed in Python. Not investment advice.
-      </p>
+function QuotesPanel({ analysis: a }: { analysis: CallAnalysis }) {
+  if (a.quotes.length === 0) {
+    return (
+      <span className="muted" style={{ fontSize: "0.84rem" }}>
+        No quotes stored for this call.
+      </span>
+    );
+  }
+  return (
+    <div className="flag-list">
+      {a.quotes.map((q, i) => (
+        <figure key={i} className="quote-card">
+          <blockquote className="flag-evidence">“{q.text}”</blockquote>
+          <figcaption className="muted" style={{ fontSize: "0.76rem" }}>
+            — {q.speaker}
+            {q.title ? `, ${q.title}` : ""}
+          </figcaption>
+        </figure>
+      ))}
     </div>
   );
 }
@@ -588,6 +824,7 @@ function AdminAnalyze({
   const busy = useRef(false);
   const runId = tracking.phase === "running" ? tracking.runId : null;
   const startedAt = tracking.phase === "running" ? tracking.startedAt : 0;
+  const now = useNow(5_000);
 
   useEffect(() => {
     if (!runId) return;
@@ -623,6 +860,7 @@ function AdminAnalyze({
 
   if (!isAdmin) return null;
   const running = tracking.phase === "starting" || tracking.phase === "running";
+  const elapsed = tracking.phase === "running" ? Math.max(0, Math.round((now - tracking.startedAt) / 1000)) : 0;
 
   const onAnalyze = async () => {
     setTracking({ phase: "starting" });
@@ -650,106 +888,60 @@ function AdminAnalyze({
   };
 
   return (
-    <>
-      <div className="row wrap memo-controls" style={{ marginBottom: "0.5rem" }}>
+    <div className="call-admin">
+      <div className="row" style={{ gap: "0.4rem", justifyContent: "flex-end" }}>
         <span className="pill pill-violet">Admin</span>
-        <label className="row muted" style={{ gap: "0.35rem", fontSize: "0.82rem", cursor: "pointer" }}>
-          <input type="checkbox" checked={force} disabled={running} onChange={(e) => setForce(e.target.checked)} />
-          Re-run if already analyzed
-        </label>
-        <span className="spacer" />
+        <RunOptions
+          force={force}
+          setForce={setForce}
+          running={running}
+          isAdmin
+          overrideBudget={overrideBudget}
+          setOverrideBudget={setOverrideBudget}
+        />
         <button type="button" className="btn btn-primary btn-sm" disabled={running} onClick={() => void onAnalyze()}>
           {running ? <LoaderCircle size={14} className="spin" /> : <Play size={14} />} Analyze now
         </button>
       </div>
-      <BudgetOverride
-        budget={budget}
-        overrideBudget={overrideBudget}
-        setOverrideBudget={setOverrideBudget}
-        running={running}
-      />
+      <BudgetNotices budget={budget} overrideBudget={overrideBudget} />
       {running && (
-        <div className="notice notice-info" role="status" style={{ marginBottom: "0.6rem" }}>
-          <LoaderCircle size={16} className="spin" /> Analyzing the {quarter} call (guardrails → reported metrics → chunks →
-          map → synthesis → verification). Checking every {POLL_MS / 1000} seconds.
+        <div className="progress-panel memo-progress" aria-live="polite">
+          <div className="row" style={{ justifyContent: "space-between" }}>
+            <span className="row" style={{ fontWeight: 600, fontSize: "0.86rem" }}>
+              <Bot size={15} color="var(--violet-soft)" /> Analyzing the {quarter} call…
+            </span>
+            <span className="num muted" style={{ fontSize: "0.8rem" }}>
+              {elapsed > 0 ? `${elapsed}s` : ""}
+            </span>
+          </div>
+          <div className="progress-track">
+            <div className="progress-fill progress-indeterminate" />
+          </div>
         </div>
       )}
       {tracking.phase === "done" && (
-        <div className="notice notice-ok" role="status" style={{ marginBottom: "0.6rem" }}>
+        <div className="notice notice-ok" role="status">
           <CircleCheck size={16} /> Analysis complete.
         </div>
       )}
       {tracking.phase === "timeout" && (
-        <div className="notice notice-warn" role="status" style={{ marginBottom: "0.6rem" }}>
+        <div className="notice notice-warn" role="status">
           <TriangleAlert size={16} /> Still running after 15 minutes. Check System status for the run.
         </div>
       )}
       {(tracking.phase === "failed" || tracking.phase === "skipped") && (
-        <div className={`notice ${tracking.phase === "skipped" ? "notice-info" : "notice-danger"}`} role="alert" style={{ marginBottom: "0.6rem" }}>
+        <div className={`notice ${tracking.phase === "skipped" ? "notice-info" : "notice-danger"}`} role="alert">
           <TriangleAlert size={16} />
           <span>{tracking.message}</span>
         </div>
       )}
-    </>
+    </div>
   );
 }
 
 /* ------------------------------------------------------------------------ */
 /* Guidance: the #1 output of the call analysis                            */
 /* ------------------------------------------------------------------------ */
-
-/** Top of the Earnings calls section: the latest call's guidance + history across quarters. */
-function GuidanceBlock({ ticker, version }: { ticker: string; version: number }) {
-  const data = useAsync((signal) => api.companyGuidance(ticker, signal), `guidance:${ticker}:${version}`);
-  const latest = data.data?.latest ?? null;
-  const history = data.data?.history ?? [];
-  return (
-    <div className="memo-section" style={{ marginBottom: "1rem", borderColor: "var(--cyan)" }} aria-label="Guidance">
-      <h4 style={{ fontSize: "0.98rem" }}>
-        <Target size={16} color="var(--cyan)" /> Guidance
-        {latest && (
-          <span className="muted" style={{ fontWeight: 400, fontSize: "0.8rem" }}>
-            · latest analyzed call {latest.label}
-          </span>
-        )}
-        {latest && <GuidanceStatusPill guidance={latest} />}
-      </h4>
-      {!data.data && !data.error ? (
-        <Skeleton height={80} />
-      ) : !data.data ? (
-        <span className="muted" style={{ fontSize: "0.84rem" }}>
-          Guidance is unavailable right now.
-        </span>
-      ) : !latest ? (
-        <span className="muted" style={{ fontSize: "0.84rem" }}>
-          No analyzed call yet: guidance appears here once a call is analyzed.
-        </span>
-      ) : (
-        <>
-          <GuidanceBody guidance={latest} withQuotes />
-          {history.length > 1 && <GuidanceHistory history={history} />}
-        </>
-      )}
-    </div>
-  );
-}
-
-function GuidanceStatusPill({ guidance }: { guidance: CallGuidance }) {
-  if (guidance.formal_guidance_given === false) {
-    return (
-      <span className="pill pill-mono" style={{ marginLeft: "auto" }}>
-        {NO_FORMAL_GUIDANCE}
-      </span>
-    );
-  }
-  const direction = guidance.direction as GuidanceDirection | null;
-  if (!direction || !(direction in GUIDANCE_LABEL)) return null;
-  return (
-    <span className={`pill ${GUIDANCE_PILL[direction]}`} style={{ marginLeft: "auto" }} title="Overall guidance vs the prior call">
-      {GUIDANCE_LABEL[direction]}
-    </span>
-  );
-}
 
 function GuidanceBody({ guidance: g, withQuotes }: { guidance: CallGuidance; withQuotes: boolean }) {
   const items = g.items ?? [];
@@ -761,7 +953,11 @@ function GuidanceBody({ guidance: g, withQuotes }: { guidance: CallGuidance; wit
           <Target size={16} /> <strong>{g.notice ?? NO_FORMAL_GUIDANCE}</strong>
         </div>
       )}
-      {g.summary && g.summary !== `${NO_FORMAL_GUIDANCE}.` && <p className="memo-text">{g.summary}</p>}
+      {g.summary && g.summary !== `${NO_FORMAL_GUIDANCE}.` && (
+        <p className="memo-text" style={{ marginBottom: "0.5rem" }}>
+          {g.summary}
+        </p>
+      )}
       {items.length > 0 && <GuidanceTable items={items} withQuotes={withQuotes} />}
       {g.formal_guidance_given === null && items.length === 0 && outlook.length === 0 && !g.summary && (
         <span className="muted" style={{ fontSize: "0.84rem" }}>
@@ -785,9 +981,9 @@ function GuidanceBody({ guidance: g, withQuotes }: { guidance: CallGuidance; wit
                   </span>
                 )}
                 {withQuotes && o.quote && (
-                  <blockquote className="flag-evidence" style={{ margin: "0.25rem 0 0" }}>
-                    “{o.quote}”
-                  </blockquote>
+                  <Collapsible size="sm" title="Quote">
+                    <blockquote className="flag-evidence">“{o.quote}”</blockquote>
+                  </Collapsible>
                 )}
               </li>
             ))}
@@ -795,29 +991,6 @@ function GuidanceBody({ guidance: g, withQuotes }: { guidance: CallGuidance; wit
         </div>
       )}
     </>
-  );
-}
-
-function metricName(item: GuidanceItem): string {
-  return item.metric_as_stated || METRIC_LABEL[item.metric] || item.metric;
-}
-
-function periodName(item: GuidanceItem): string {
-  return item.period_label || PERIOD_LABEL[item.period_type] || item.period_type;
-}
-
-function VsPriorBadge({ item }: { item: GuidanceItem }) {
-  const d = item.direction_vs_prior in VS_PRIOR_LABEL ? item.direction_vs_prior : "unknown";
-  const how =
-    item.direction_source === "computed"
-      ? `Compared in Python with the prior call${item.prior_value_text ? ` (${item.prior_value_text})` : ""}`
-      : item.direction_source === "stated"
-        ? "As stated on the call"
-        : "No comparable prior guidance";
-  return (
-    <span className={`pill ${VS_PRIOR_PILL[d]}`} title={how}>
-      {VS_PRIOR_LABEL[d]}
-    </span>
   );
 }
 
@@ -872,9 +1045,11 @@ function GuidanceTable({ items, withQuotes }: { items: GuidanceItem[]; withQuote
                   <span className="muted">—</span>
                 )}
                 {withQuotes && item.quote && (
-                  <blockquote className="flag-evidence" style={{ margin: "0.25rem 0 0", fontSize: "0.8rem" }}>
-                    “{item.quote}”
-                  </blockquote>
+                  <Collapsible size="sm" title="Quote">
+                    <blockquote className="flag-evidence" style={{ fontSize: "0.8rem" }}>
+                      “{item.quote}”
+                    </blockquote>
+                  </Collapsible>
                 )}
               </td>
             </tr>

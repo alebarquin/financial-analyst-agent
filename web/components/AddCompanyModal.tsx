@@ -279,7 +279,7 @@ function IngestionProgress({
               : "The filings carried no XBRL financial facts."
             : added.watchlist_status === "already_in_watchlist"
               ? "Already tracked. Checking for new filings."
-              : "Checking every 5 seconds. You can close this, ingestion keeps running."}
+              : "Ingestion continues if you close this."}
         </span>
       </div>
       {pollError && (
