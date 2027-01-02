@@ -4,15 +4,17 @@ import {
   Bug,
   CircleCheck,
   Eraser,
+  FileWarning,
   FlaskConical,
+  Hourglass,
   Inbox,
   LoaderCircle,
   Play,
   Power,
   Radar,
   RefreshCw,
+  ServerCrash,
   Siren,
-  Timer,
   TriangleAlert,
   Workflow,
   Wrench,
@@ -52,6 +54,8 @@ import type {
   FaultStateResponse,
   TriggerTriageResponse,
 } from "@/lib/types";
+import { AdminLink, RealTokensWarning } from "./adminUi";
+import { InfoPopover, RingGauge } from "./primitives";
 import { StatusDot } from "./ui";
 
 const REFRESH_MS = 30_000;
@@ -59,8 +63,17 @@ const RUN_POLL_MS = 8_000;
 const RUN_POLL_MAX = 45; // ~6 minutes
 const TERMINAL = new Set(["SUCCEEDED", "FAILED", "SKIPPED"]);
 
+const FAULT_ICONS: Record<Exclude<FaultMode, "off">, React.ReactNode> = {
+  api_error: <ServerCrash size={16} aria-hidden="true" />,
+  api_latency: <Hourglass size={16} aria-hidden="true" />,
+  ingest_error: <FileWarning size={16} aria-hidden="true" />,
+  code_bug_demo: <Bug size={16} aria-hidden="true" />,
+};
+
 interface Props {
   token: () => Promise<string>;
+  /** GET /admin/faults, fetched and polled by the admin workspace (KPI strip). */
+  faults: AsyncState<FaultStateResponse>;
   spendState: AiBudgetState;
   /** A manual triage run finished: reload the config and overlay its trace. */
   onRunFinished: (runId: string) => void;
@@ -75,9 +88,8 @@ function message(err: unknown): string {
  * an admin API route; the faults are time-boxed server-side (1..30 min) and
  * expire on their own even if nobody clicks "Clear fault".
  */
-export function TriageAdminSection({ token, spendState, onRunFinished }: Props) {
+export function TriageAdminSection({ token, faults, spendState, onRunFinished }: Props) {
   const incidents = useAsync(async (signal) => adminApi.incidents(await token(), signal, 5), "triage-admin-incidents");
-  const faults = useAsync(async (signal) => adminApi.faults(await token(), signal), "triage-admin-faults");
   const status = useAsync((signal) => api.status(signal), "triage-admin-status");
   const { reload: reloadIncidents } = incidents;
   const { reload: reloadFaults } = faults;
@@ -98,7 +110,7 @@ export function TriageAdminSection({ token, spendState, onRunFinished }: Props) 
   const loading = incidents.loading || faults.loading || status.loading;
 
   return (
-    <section className="card panel" id="triage" style={{ marginTop: "1rem" }}>
+    <section className="card panel" id="triage">
       <div className="panel-head">
         <h2 className="panel-title">
           <Siren size={17} /> Incident triage &amp; fault injection
@@ -106,7 +118,7 @@ export function TriageAdminSection({ token, spendState, onRunFinished }: Props) 
         <span className="row wrap" style={{ gap: "0.5rem" }}>
           {triage && (
             <span className={`pill pill-mono ${triage.count >= triage.cap ? "pill-danger" : ""}`} title={`UTC day ${triage.day}`}>
-              Triage runs today: {triage.count} / {triage.cap}
+              Triage today {triage.count} / {triage.cap}
             </span>
           )}
           <button type="button" className="btn btn-sm" onClick={refreshAll} disabled={loading}>
@@ -117,7 +129,7 @@ export function TriageAdminSection({ token, spendState, onRunFinished }: Props) 
 
       <AlarmStrip alarms={status.data?.alarms ?? null} available={status.data?.alarms_available ?? false} />
 
-      <div className="grid-2 admin-pair">
+      <div className="grid-2 admin-pair" style={{ marginTop: 0 }}>
         <ManualTriage
           token={token}
           spendState={spendState}
@@ -147,12 +159,17 @@ function AlarmStrip({ alarms, available }: { alarms: AlarmView[] | null; availab
       </p>
     );
   }
+  const firing = alarms.filter((a) => a.state === "ALARM").length;
   return (
-    <div className="row wrap" style={{ gap: "0.4rem", marginBottom: "0.85rem" }} aria-label="Project CloudWatch alarms">
+    <div className="alarm-chips" role="list" aria-label="Project CloudWatch alarms">
+      <span className={`alarm-chips-summary ${firing > 0 ? "text-danger" : "muted"}`}>
+        {firing > 0 ? `${firing} firing` : `${alarms.length} OK`}
+      </span>
       {alarms.map((a) => (
         <span
           key={a.name ?? "?"}
-          className={`pill ${a.state === "ALARM" ? "pill-danger" : a.state === "OK" ? "" : "pill-warn"}`}
+          role="listitem"
+          className={`alarm-chip${a.state === "ALARM" ? " alarm-chip-danger" : a.state === "OK" ? "" : " alarm-chip-warn"}`}
           title={`${a.state ?? "?"}${a.updated_at ? ` since ${formatDateTime(a.updated_at)}` : ""}`}
         >
           <StatusDot status={a.state === "ALARM" ? "danger" : a.state === "OK" ? "ok" : "warn"} title={a.state ?? "?"} />
@@ -247,9 +264,13 @@ function ManualTriage({
         <h3 className="panel-title" style={{ fontSize: "0.95rem" }}>
           <Play size={15} /> Run triage now
         </h3>
-        <span className="muted" style={{ fontSize: "0.74rem" }}>
-          Forced run · Step Functions · read-only tools
-        </span>
+        <RealTokensWarning>
+          <p>Forced run on Step Functions with the read-only diagnostic tools.</p>
+          <p>
+            Spends real tokens (charged to this month&apos;s AI spend) and one slot of the daily triage cap. A forced
+            re-triage of an alarm with an open incident supersedes it.
+          </p>
+        </RealTokensWarning>
       </div>
       <div className="stack-fields">
         <label className="field">
@@ -266,7 +287,7 @@ function ManualTriage({
         </label>
         <label className="row muted" style={{ gap: "0.4rem", fontSize: "0.8rem", cursor: "pointer" }}>
           <input type="checkbox" checked={override} disabled={running} onChange={(e) => setOverride(e.target.checked)} />
-          Override the monthly AI budget hard stop for this run
+          Override the monthly AI hard stop
           {hardStop ? <span className="pill pill-danger">hard stop reached</span> : <span className="pill">not needed now</span>}
         </label>
         <div className="row wrap">
@@ -283,10 +304,6 @@ function ManualTriage({
           {atCap && <span className="text-warn" style={{ fontSize: "0.78rem" }}>Daily triage cap reached: the run will be skipped.</span>}
         </div>
       </div>
-      <p className="muted" style={{ fontSize: "0.74rem", margin: "0.5rem 0 0" }}>
-        Spends real tokens (charged to this month&apos;s AI spend) and one slot of the daily triage cap. A forced re-triage of
-        an alarm with an open incident supersedes it.
-      </p>
       {!available && (
         <p className="text-warn" style={{ fontSize: "0.78rem", margin: "0.4rem 0 0" }}>
           Incident triage is not configured on this deployment.
@@ -319,9 +336,9 @@ function ManualTriage({
             {runStatus && TERMINAL.has(runStatus) && (
               <>
                 {" · "}
-                <a href="#graph" className="link">
+                <AdminLink anchor="graph">
                   <Workflow size={12} style={{ verticalAlign: "-2px" }} /> trace on the graph
-                </a>
+                </AdminLink>
               </>
             )}
           </span>
@@ -444,20 +461,26 @@ function CodeBugDemo({
 
   const working = step !== null;
   return (
-    <div className="fault-option" style={{ marginTop: "0.9rem", borderColor: "rgba(111, 53, 255, 0.35)" }}>
-      <span className="row wrap" style={{ gap: "0.35rem" }}>
-        <Bug size={15} color="var(--warn)" />
+    <div className={`fault-option fault-code-bug${demoActive ? " fault-option-active" : ""}`}>
+      <span className="fault-option-head">
+        <span className="fault-icon fault-icon-warn">{FAULT_ICONS.code_bug_demo}</span>
         <strong style={{ fontSize: "0.9rem" }}>{CODE_BUG_DEMO.label}</strong>
+        <InfoPopover label="What the code bug demo does" title={CODE_BUG_DEMO.label} width={320}>
+          <p>{CODE_BUG_DEMO.effect}</p>
+          <p>
+            Activation calls <code className="mono">GET /demo/probe</code> {CODE_BUG_DEMO_PROBE_HITS} times, so the alarm
+            fires, the triage agent finds the traceback and flags <code className="mono">looks_like_code_bug</code>, and a
+            remediation is queued automatically (see <AdminLink anchor="remediation">Remediation</AdminLink>).
+          </p>
+        </InfoPopover>
+        <span className="spacer" />
+        {demoActive && <span className="pill pill-danger">active</span>}
+      </span>
+      <span className="row wrap" style={{ gap: "0.35rem" }}>
         <span className="pill pill-mono">{CODE_BUG_DEMO.alarm}</span>
         <span className="pill pill-violet">
           <Wrench size={11} /> triage → remediation PR
         </span>
-        {demoActive && <span className="pill pill-danger">active</span>}
-      </span>
-      <span className="muted" style={{ fontSize: "0.76rem" }}>
-        {CODE_BUG_DEMO.effect} Activation calls <code className="mono">GET /demo/probe</code> {CODE_BUG_DEMO_PROBE_HITS}{" "}
-        times, so the alarm fires, the triage agent finds the traceback and flags <code className="mono">looks_like_code_bug</code>,
-        and a remediation is queued automatically (see <a href="#remediation" className="link">Remediation agent runs</a>).
       </span>
       <div className="row wrap" style={{ gap: "0.5rem" }}>
         <span className="segmented" role="group" aria-label="Code bug demo duration">
@@ -552,15 +575,33 @@ function FaultSwitch({
   const bounds = fault?.duration_bounds;
   const durations = FAULT_DURATIONS.filter((d) => !bounds || (d >= bounds.min && d <= bounds.max));
   const active = fault?.active && remaining > 0;
+  const windowSeconds = fault?.duration_minutes ? fault.duration_minutes * 60 : Math.max(remaining, fault?.remaining_seconds ?? 0);
+  const remainingPct = windowSeconds > 0 ? (remaining / windowSeconds) * 100 : 0;
 
   return (
-    <section className="card panel" aria-label="Fault injection" style={{ marginTop: "0.9rem", background: "rgba(5,6,12,0.35)" }}>
+    <section className="card panel" id="faults" aria-label="Fault injection" style={{ marginTop: "0.9rem", background: "rgba(5,6,12,0.35)" }}>
       <div className="panel-head">
         <h3 className="panel-title" style={{ fontSize: "0.95rem" }}>
           <FlaskConical size={15} /> Fault injection (live demo)
+          <InfoPopover label="How fault injection works" width={300}>
+            <p>
+              Pick a duration and a fault: the matching CloudWatch alarm fires within a few minutes, triggers the triage
+              agent and resolves the incident once the fault expires or is cleared.
+            </p>
+            <p>Dev demo only: every fault is time-boxed and expires server-side, even if nobody clears it.</p>
+          </InfoPopover>
         </h3>
-        <span className="pill pill-warn">
-          <TriangleAlert size={12} /> Dev demo only — time-boxed &amp; auto-expiring
+        <span className="row wrap" style={{ gap: "0.5rem" }}>
+          <span className="pill pill-warn">
+            <TriangleAlert size={12} /> Dev only · auto-expiring
+          </span>
+          <span className="segmented" role="group" aria-label="Fault duration">
+            {durations.map((d) => (
+              <button key={d} type="button" aria-pressed={minutes === d} onClick={() => setMinutes(d)}>
+                {d} min
+              </button>
+            ))}
+          </span>
         </span>
       </div>
 
@@ -577,17 +618,21 @@ function FaultSwitch({
 
       {active && fault ? (
         <div className="fault-active" role="status" aria-live="polite">
-          <Timer size={20} color="var(--danger)" />
+          <RingGauge
+            value={remainingPct}
+            tone="danger"
+            size={64}
+            stroke={6}
+            label={formatCountdown(remaining)}
+            ariaLabel={`${remaining} seconds remaining`}
+          />
           <span style={{ display: "flex", flexDirection: "column", gap: "0.15rem", flex: 1, minWidth: 200 }}>
             <strong>Active fault: {faultModeLabel(fault.mode)}</strong>
-            <span className="muted" style={{ fontSize: "0.76rem" }}>
+            <span className="muted" style={{ fontSize: "0.76rem" }} title={formatDateTime(fault.expires_at)}>
               {fault.duration_minutes ? `${fault.duration_minutes} min window` : "Time-boxed"} · expires{" "}
               {formatDateTime(fault.expires_at)}
               {fault.updated_by ? ` · set by ${fault.updated_by}` : ""}
             </span>
-          </span>
-          <span className="fault-countdown" aria-label={`${remaining} seconds remaining`}>
-            {formatCountdown(remaining)}
           </span>
           <button type="button" className="btn btn-danger" onClick={() => void act("off", (t) => adminApi.clearFault(t))} disabled={busy !== null}>
             {busy === "off" ? <LoaderCircle size={15} className="spin" /> : <Power size={15} />} Clear fault
@@ -595,46 +640,35 @@ function FaultSwitch({
         </div>
       ) : (
         <p className="muted" style={{ fontSize: "0.82rem", margin: "0 0 0.2rem" }}>
-          <CircleCheck size={13} color="var(--ok)" style={{ verticalAlign: "-2px" }} /> No fault active. Pick a duration and a
-          fault: the matching CloudWatch alarm fires within a few minutes, triggers the triage agent and resolves the
-          incident once the fault expires or is cleared.
+          <CircleCheck size={13} color="var(--ok)" style={{ verticalAlign: "-2px" }} /> No fault active.
         </p>
       )}
 
-      <div className="row wrap" style={{ gap: "0.5rem", margin: "0.8rem 0 0.6rem" }}>
-        <span className="muted" style={{ fontSize: "0.8rem" }}>
-          Duration
-        </span>
-        <span className="segmented" role="group" aria-label="Fault duration">
-          {durations.map((d) => (
-            <button key={d} type="button" aria-pressed={minutes === d} onClick={() => setMinutes(d)}>
-              {d} min
-            </button>
-          ))}
-        </span>
-      </div>
-
-      <div className="fault-grid">
-        {FAULT_MODES.map((m) => (
-          <div key={m.mode} className="fault-option">
-            <span className="row wrap" style={{ gap: "0.35rem" }}>
-              <strong style={{ fontSize: "0.88rem" }}>{m.label}</strong>
+      <div className="fault-grid" style={{ marginTop: "0.75rem" }}>
+        {FAULT_MODES.map((m) => {
+          const isActive = Boolean(active) && fault?.mode === m.mode;
+          return (
+            <div key={m.mode} className={`fault-option${isActive ? " fault-option-active" : ""}`}>
+              <span className="fault-option-head">
+                <span className="fault-icon">{FAULT_ICONS[m.mode]}</span>
+                <strong style={{ fontSize: "0.88rem" }}>{m.label}</strong>
+                <InfoPopover label={`What ${m.label} does`} title={m.label} align="end" width={260}>
+                  <p>{m.effect}</p>
+                </InfoPopover>
+              </span>
               <span className="pill pill-mono">{m.alarm}</span>
-            </span>
-            <span className="muted" style={{ fontSize: "0.76rem" }}>
-              {m.effect}
-            </span>
-            <button
-              type="button"
-              className={`btn btn-sm${fault?.active && fault.mode === m.mode ? " btn-danger" : ""}`}
-              onClick={() => void activate(m.mode)}
-              disabled={busy !== null || !fault}
-            >
-              {busy === m.mode ? <LoaderCircle size={13} className="spin" /> : <FlaskConical size={13} />}
-              {fault?.active && fault.mode === m.mode ? `Restart (${minutes} min)` : `Activate ${minutes} min`}
-            </button>
-          </div>
-        ))}
+              <button
+                type="button"
+                className={`btn btn-sm fault-option-action${fault?.active && fault.mode === m.mode ? " btn-danger" : ""}`}
+                onClick={() => void activate(m.mode)}
+                disabled={busy !== null || !fault}
+              >
+                {busy === m.mode ? <LoaderCircle size={13} className="spin" /> : <FlaskConical size={13} />}
+                {fault?.active && fault.mode === m.mode ? `Restart (${minutes} min)` : `Activate ${minutes} min`}
+              </button>
+            </div>
+          );
+        })}
       </div>
 
       <CodeBugDemo
@@ -646,16 +680,16 @@ function FaultSwitch({
         onError={setError}
       />
 
-      <div className="row wrap" style={{ gap: "0.5rem", marginTop: "0.9rem", paddingTop: "0.8rem", borderTop: "1px solid var(--border)" }}>
-        <span className="row" style={{ gap: "0.35rem", flex: 1, minWidth: 240 }}>
+      <div className="row wrap dlq-demo">
+        <span className="row" style={{ gap: "0.4rem", flex: 1, minWidth: 200 }}>
           <Inbox size={15} className="muted" />
-          <span style={{ fontSize: "0.82rem" }}>
-            <strong>DLQ poison demo</strong>
-            <span className="muted" style={{ display: "block", fontSize: "0.74rem" }}>
+          <strong style={{ fontSize: "0.85rem" }}>DLQ poison demo</strong>
+          <InfoPopover label="What the DLQ poison demo does" width={300}>
+            <p>
               One synthetic message (injected_fault: true) in the filings DLQ fires filings-dlq-not-empty within ~1–5 min.
-              Clearing deletes only the injected messages, so the alarm returns to OK and the incident resolves.
-            </span>
-          </span>
+            </p>
+            <p>Clearing deletes only the injected messages, so the alarm returns to OK and the incident resolves.</p>
+          </InfoPopover>
         </span>
         <button
           type="button"

@@ -4,7 +4,7 @@ import { Activity, ExternalLink, Gauge, TriangleAlert } from "lucide-react";
 import { useEffect } from "react";
 import { api } from "@/lib/api";
 import { formatDateTime, formatRelative, friendlyAlarmName } from "@/lib/format";
-import { useAsync, useNow } from "@/lib/hooks";
+import { useAsync, useNow, type AsyncState } from "@/lib/hooks";
 import {
   budgetBarClass,
   budgetBarWidth,
@@ -18,44 +18,62 @@ import {
   sloTone,
 } from "@/lib/slo";
 import type { BurnWindow, SloStatusResponse, SloView } from "@/lib/types";
+import { DataBar, InfoPopover, RingGauge, type Tone } from "./primitives";
 import { Skeleton, StatusDot } from "./ui";
 
 /** The server caches GetMetricData for 5 minutes; polling faster only re-reads the cache. */
 const REFRESH_MS = 60_000;
 const SHOWN_WINDOWS: BurnWindow[] = ["1h", "6h"];
 
-/**
- * SLO cards (target, SLI, remaining error budget, burn rates, state) + console
- * links. `compact` (the admin panel) shows one summary row per SLO instead.
- */
-export function SloSection({ compact = false }: { compact?: boolean }) {
-  const slo = useAsync((signal) => api.sloStatus(signal), "slo-status");
+/** GET /status/slo, polled; shared by the admin panel (KPI strip + overview). */
+export function useSloStatus(enabled = true): AsyncState<SloStatusResponse> {
+  const slo = useAsync((signal) => api.sloStatus(signal), enabled ? "slo-status" : null);
   const { reload } = slo;
-  const now = useNow(30_000);
-
   useEffect(() => {
+    if (!enabled) return;
     const id = window.setInterval(() => reload(true), REFRESH_MS);
     return () => window.clearInterval(id);
-  }, [reload]);
+  }, [enabled, reload]);
+  return slo;
+}
+
+/** Tone of the remaining-budget bar / ring (mirrors budgetBarClass). */
+function budgetTone(remaining: number | null): Tone {
+  const cls = budgetBarClass(remaining);
+  return cls === "progress-danger" ? "danger" : cls === "progress-ok" ? "ok" : remaining === null ? "neutral" : "warn";
+}
+
+/**
+ * SLO cards (ring + budget bar + burn rates) with the console links in the
+ * header. `compact` (the admin panel) shows one summary row per SLO instead.
+ * Pass `state` to reuse a fetch made by the parent.
+ */
+export function SloSection({ compact = false, state }: { compact?: boolean; state?: AsyncState<SloStatusResponse> }) {
+  const own = useSloStatus(state === undefined);
+  const slo = state ?? own;
+  const now = useNow(30_000);
 
   const data = slo.data;
   const summary = sloSummary(data);
 
   return (
-    <section className="card panel" aria-label="Service level objectives">
+    <section className="card panel" aria-label="Service level objectives" id="slo">
       <div className="panel-head">
         <h2 className="panel-title">
           <Gauge size={17} /> Service level objectives
         </h2>
-        {data && (
-          <span className="row" style={{ gap: "0.4rem", fontSize: "0.8rem" }}>
-            <StatusDot status={summary.tone} title={summary.text} />
-            <span className="muted">
-              {summary.text}
-              {data.cached_at ? ` · rolling ${data.window_days} days · updated ${formatRelative(data.cached_at, now)}` : ""}
+        <span className="row wrap" style={{ gap: "0.5rem", fontSize: "0.8rem" }}>
+          {data && (
+            <span className="row" style={{ gap: "0.4rem" }}>
+              <StatusDot status={summary.tone} title={summary.text} />
+              <span className="muted">
+                {summary.text}
+                {data.cached_at ? ` · ${data.window_days}d · ${formatRelative(data.cached_at, now)}` : ""}
+              </span>
             </span>
-          </span>
-        )}
+          )}
+          {data && <SloLinks data={data} />}
+        </span>
       </div>
 
       {!data && !slo.error ? (
@@ -73,31 +91,30 @@ export function SloSection({ compact = false }: { compact?: boolean }) {
           ))}
         </div>
       )}
-
-      {data && <SloLinks data={data} />}
     </section>
   );
 }
 
 function SloLinks({ data }: { data: SloStatusResponse }) {
   const { dashboard, xray_traces: traces } = data.links;
-  if (!dashboard && !traces) return null;
   return (
-    <div className="row wrap" style={{ marginTop: "0.75rem", gap: "0.5rem" }}>
+    <span className="row" style={{ gap: "0.35rem" }}>
       {dashboard && (
         <a href={dashboard} target="_blank" rel="noopener noreferrer" className="btn btn-sm">
-          <ExternalLink size={14} /> Open CloudWatch dashboard
+          <ExternalLink size={13} /> CloudWatch dashboard
         </a>
       )}
       {traces && (
         <a href={traces} target="_blank" rel="noopener noreferrer" className="btn btn-sm">
-          <Activity size={14} /> Open X-Ray traces
+          <Activity size={13} /> X-Ray traces
         </a>
       )}
-      <span className="muted" style={{ fontSize: "0.75rem" }}>
-        AWS console (sign-in required). {burnAlarmText(data.thresholds)}
-      </span>
-    </div>
+      <InfoPopover label="About the SLO burn alarms" title="Burn-rate alarms" align="end" width={300}>
+        <p>{burnAlarmText(data.thresholds)}</p>
+        <p>Burn rate 1x spends the whole error budget in {data.window_days} days.</p>
+        {(dashboard || traces) && <p>The console links need an AWS console sign-in.</p>}
+      </InfoPopover>
+    </span>
   );
 }
 
@@ -106,61 +123,79 @@ function StatePill({ slo }: { slo: SloView }) {
   return <span className={`pill pill-${tone}`}>{SLO_STATE_LABELS[slo.state]}</span>;
 }
 
-function BudgetBar({ slo }: { slo: SloView }) {
+function BudgetBar({ slo, withLabel = false }: { slo: SloView; withLabel?: boolean }) {
   const remaining = slo.error_budget_remaining_pct;
   return (
-    <div className="progress-track" aria-label={`${formatPct(remaining, 1)} of the error budget left`}>
-      <div className={`progress-fill ${budgetBarClass(remaining)}`} style={{ width: `${budgetBarWidth(remaining)}%` }} />
-    </div>
+    <DataBar
+      value={budgetBarWidth(remaining)}
+      tone={budgetTone(remaining)}
+      label={withLabel ? "Error budget left" : undefined}
+      display={withLabel ? formatPct(remaining, 1) : undefined}
+      title={`${formatPct(remaining, 1)} of the error budget left`}
+    />
   );
 }
 
 function SloCard({ slo: s, data, now }: { slo: SloView; data: SloStatusResponse; now: number }) {
   const tone = sloTone(s.state);
+  const remaining = s.error_budget_remaining_pct;
   return (
-    <div className={`alarm-card${tone === "danger" ? " alarm" : ""}`} title={s.objective}>
+    <div className={`alarm-card slo-card${tone === "danger" ? " alarm" : ""}`}>
       <div className="row" style={{ justifyContent: "space-between", gap: "0.5rem" }}>
-        <span className="row">
+        <span className="row" style={{ gap: "0.35rem", minWidth: 0 }}>
           <StatusDot status={tone} title={SLO_STATE_LABELS[s.state]} />
           <strong style={{ fontSize: "0.9rem" }}>{s.title}</strong>
+          <InfoPopover label={`About the ${s.title} SLO`} title={s.title} width={280}>
+            <p>{s.objective}</p>
+            <p>
+              {s.alarms.length > 0
+                ? `Alarms: ${s.alarms.map((a) => friendlyAlarmName(a)).join(", ")}`
+                : "No alarm (tracked here and on the dashboard)."}
+            </p>
+          </InfoPopover>
         </span>
         <StatePill slo={s} />
       </div>
-      <span className="muted" style={{ fontSize: "0.78rem" }}>
-        {s.objective}
-      </span>
-      <div className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
-        <span className="num" style={{ fontSize: "1.25rem" }}>
-          {formatPct(s.sli_pct)}
-        </span>
-        <span className="muted" style={{ fontSize: "0.78rem" }}>
-          target {formatPct(s.target_pct)}
-        </span>
-      </div>
-      <span className="muted" style={{ fontSize: "0.75rem" }}>
-        {sliDetail(s)}
-      </span>
-      <span style={{ fontSize: "0.78rem" }}>Error budget left: {formatPct(s.error_budget_remaining_pct, 1)}</span>
-      <BudgetBar slo={s} />
-      <div className="row wrap" style={{ gap: "0.4rem" }}>
-        {SHOWN_WINDOWS.map((w) => (
-          <span
-            key={w}
-            className={`pill ${burnHot(data.thresholds, w, s.burn_rates[w]) ? "pill-danger" : "pill-mono"}`}
-            title={`Error-budget burn rate over the last ${w} (1x = the whole budget in ${data.window_days} days)`}
-          >
-            {w} burn {formatBurn(s.burn_rates[w])}
+      <div className="slo-card-body">
+        <RingGauge
+          value={remaining === null ? null : Math.max(0, remaining)}
+          tone={budgetTone(remaining)}
+          size={68}
+          stroke={6}
+          subtitle="budget left"
+          ariaLabel={`${formatPct(remaining, 1)} of the error budget left`}
+        />
+        <div className="slo-card-stats">
+          <span className="row" style={{ justifyContent: "space-between", alignItems: "baseline" }}>
+            <span className="num" style={{ fontSize: "1.2rem" }}>
+              {formatPct(s.sli_pct)}
+            </span>
+            <span className="muted" style={{ fontSize: "0.76rem" }}>
+              target {formatPct(s.target_pct)}
+            </span>
           </span>
-        ))}
+          <span className="muted" style={{ fontSize: "0.74rem" }}>
+            {sliDetail(s)}
+          </span>
+          <BudgetBar slo={s} withLabel />
+          <span className="row wrap" style={{ gap: "0.35rem" }}>
+            {SHOWN_WINDOWS.map((w) => (
+              <span
+                key={w}
+                className={`pill ${burnHot(data.thresholds, w, s.burn_rates[w]) ? "pill-danger" : "pill-mono"}`}
+                title={`Error-budget burn rate over the last ${w} (1x = the whole budget in ${data.window_days} days)`}
+              >
+                {w} {formatBurn(s.burn_rates[w])}
+              </span>
+            ))}
+          </span>
+        </div>
       </div>
       {s.unit === "hours" && (
-        <span className="muted" style={{ fontSize: "0.75rem" }}>
-          Last successful run: {s.last_success_at ? `${formatDateTime(s.last_success_at)} (${formatRelative(s.last_success_at, now)})` : "none observed"}
+        <span className="muted" style={{ fontSize: "0.74rem" }} title={formatDateTime(s.last_success_at)}>
+          Last successful run: {s.last_success_at ? formatRelative(s.last_success_at, now) : "none observed"}
         </span>
       )}
-      <span className="muted" style={{ fontSize: "0.72rem" }}>
-        {s.alarms.length > 0 ? `Alarms: ${s.alarms.map((a) => friendlyAlarmName(a)).join(", ")}` : "No alarm (tracked here and on the dashboard)"}
-      </span>
     </div>
   );
 }
