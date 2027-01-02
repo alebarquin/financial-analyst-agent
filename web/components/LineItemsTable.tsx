@@ -13,6 +13,7 @@ import {
   periodLabel,
 } from "@/lib/format";
 import type { FinancialRow, MetricKey } from "@/lib/types";
+import { DataBar } from "./primitives";
 
 type Fmt = (v: number | null) => string;
 
@@ -20,6 +21,8 @@ interface LineDef {
   key: MetricKey;
   label: string;
   fmt: Fmt;
+  /** Render a thin inline bar under the value (margins). */
+  bar?: boolean;
 }
 
 interface Group {
@@ -37,9 +40,9 @@ const GROUPS: Group[] = [
       { key: "gross_profit", label: "Gross profit", fmt: formatUsd },
       { key: "operating_income", label: "Operating income", fmt: formatUsd },
       { key: "net_income", label: "Net income", fmt: formatUsd },
-      { key: "gross_margin", label: "Gross margin", fmt: formatPct },
-      { key: "operating_margin", label: "Operating margin", fmt: formatPct },
-      { key: "net_margin", label: "Net margin", fmt: formatPct },
+      { key: "gross_margin", label: "Gross margin", fmt: formatPct, bar: true },
+      { key: "operating_margin", label: "Operating margin", fmt: formatPct, bar: true },
+      { key: "net_margin", label: "Net margin", fmt: formatPct, bar: true },
       { key: "revenue_yoy", label: "Revenue YoY", fmt: formatGrowth },
       { key: "net_income_yoy", label: "Net income YoY", fmt: formatGrowth },
     ],
@@ -50,7 +53,7 @@ const GROUPS: Group[] = [
       { key: "operating_cash_flow", label: "Operating cash flow", fmt: formatUsd },
       { key: "capex", label: "Capital expenditures", fmt: formatUsd },
       { key: "free_cash_flow", label: "Free cash flow", fmt: formatUsd },
-      { key: "fcf_margin", label: "FCF margin", fmt: formatPct },
+      { key: "fcf_margin", label: "FCF margin", fmt: formatPct, bar: true },
     ],
   },
   {
@@ -175,7 +178,16 @@ function GroupRows({ group, columns }: { group: Group; columns: FinancialRow[] }
             const v = value(r, line.key);
             return (
               <td key={r.period_end} className={v === null ? "cell-null" : undefined}>
-                {v === null ? DASH : line.fmt(v)}
+                {v === null ? (
+                  DASH
+                ) : line.bar ? (
+                  <span className="cell-bar">
+                    {line.fmt(v)}
+                    <DataBar value={v * 100} thickness={3} />
+                  </span>
+                ) : (
+                  line.fmt(v)
+                )}
               </td>
             );
           })}

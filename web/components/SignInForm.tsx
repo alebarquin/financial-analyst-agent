@@ -1,9 +1,18 @@
 "use client";
 
-import { KeyRound, LoaderCircle, Lock, ShieldCheck, TriangleAlert } from "lucide-react";
+import { Check, Circle, KeyRound, LoaderCircle, Lock, ShieldCheck, TriangleAlert } from "lucide-react";
 import { useState } from "react";
 import type { PendingChallenge, SignInResult } from "@/lib/auth";
 import { useAuth } from "./AuthProvider";
+
+/** Mirrors the Cognito password policy (12+ chars, mixed case, a number and a symbol). */
+const PASSWORD_RULES: { label: string; test: (pw: string) => boolean }[] = [
+  { label: "12+ chars", test: (pw) => pw.length >= 12 },
+  { label: "Uppercase", test: (pw) => /[A-Z]/.test(pw) },
+  { label: "Lowercase", test: (pw) => /[a-z]/.test(pw) },
+  { label: "Number", test: (pw) => /[0-9]/.test(pw) },
+  { label: "Symbol", test: (pw) => /[^A-Za-z0-9\s]/.test(pw) },
+];
 
 interface SignInFormProps {
   onSuccess?: () => void;
@@ -72,7 +81,7 @@ export function SignInForm({ onSuccess, compact = false }: SignInFormProps) {
         <>
           {!compact && (
             <p className="muted" style={{ margin: 0, fontSize: "0.88rem" }}>
-              Admins can add and remove watchlist companies. Everything else is public.
+              Sign in with an admin account to manage the watchlist and AI controls.
             </p>
           )}
           <div className="field">
@@ -107,7 +116,7 @@ export function SignInForm({ onSuccess, compact = false }: SignInFormProps) {
         <>
           <div className="notice notice-info">
             <KeyRound size={16} />
-            <span>First sign-in. Choose a new password: 12+ characters, mixed case, a number and a symbol.</span>
+            <span>First sign-in. Choose a new password that meets every requirement below.</span>
           </div>
           <div className="field">
             <label htmlFor="auth-new">New password</label>
@@ -121,7 +130,20 @@ export function SignInForm({ onSuccess, compact = false }: SignInFormProps) {
               autoFocus
               value={newPassword}
               onChange={(e) => setNewPassword(e.target.value)}
+              aria-describedby="auth-rules"
             />
+            <ul id="auth-rules" className="check-chips" aria-label="Password requirements">
+              {PASSWORD_RULES.map((rule) => {
+                const met = rule.test(newPassword);
+                return (
+                  <li key={rule.label} className={`check-chip${met ? " met" : ""}`}>
+                    {met ? <Check size={12} aria-hidden="true" /> : <Circle size={10} aria-hidden="true" />}
+                    {rule.label}
+                    <span className="sr-only">{met ? " (met)" : " (not met)"}</span>
+                  </li>
+                );
+              })}
+            </ul>
           </div>
           <div className="field">
             <label htmlFor="auth-confirm">Confirm password</label>

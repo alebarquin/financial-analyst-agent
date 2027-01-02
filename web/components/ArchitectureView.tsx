@@ -1,10 +1,11 @@
 "use client";
 
-import { Bot, Boxes, Cloud, Cpu, ExternalLink, GitBranch, LockKeyhole, Workflow } from "lucide-react";
+import { Bot, Boxes, Cpu, ExternalLink, GitBranch, LockKeyhole, Workflow } from "lucide-react";
 import { useState } from "react";
 import { REPO_URL } from "@/lib/config";
 import { useReducedMotion } from "@/lib/hooks";
 import { GitHubIcon } from "./BrandMark";
+import { Collapsible } from "./primitives";
 
 type NodeId =
   | "eventbridge"
@@ -217,6 +218,7 @@ const STACK = [
   {
     icon: Boxes,
     title: "Infrastructure",
+    chips: ["Terraform", "S3 state", "Pay-per-request", "AWS Budgets", "CloudWatch"],
     items: [
       "Terraform modules, S3 remote state with lockfile",
       "Pay-per-request only: no NAT, VPC or provisioned capacity",
@@ -226,6 +228,7 @@ const STACK = [
   {
     icon: Workflow,
     title: "Ingestion",
+    chips: ["EventBridge", "Lambda", "SQS", "XBRL", "DLQ"],
     items: [
       "EventBridge → Lambda → SQS → Lambda fan-out",
       "SEC XBRL companyfacts normalized to ~25 line items",
@@ -235,6 +238,7 @@ const STACK = [
   {
     icon: LockKeyhole,
     title: "API & Auth",
+    chips: ["API Gateway", "Lambda", "Cognito JWT", "24h caches"],
     items: [
       "API Gateway HTTP API + single Python Lambda",
       "Cognito JWT authorizer on watchlist writes",
@@ -244,15 +248,17 @@ const STACK = [
   {
     icon: Bot,
     title: "AI analyst",
+    chips: ["Step Functions", "LangGraph", "Bedrock", "Claude Agent SDK"],
     items: [
       "Step Functions Standard: retries, catch paths, free tier",
-      "LangGraph + Amazon Nova Micro; runtime config in /admin",
+      "LangGraph (analyst, earnings calls, triage) on Bedrock + Claude Agent SDK remediation; runtime config in /admin",
       "Deterministic metrics; evidence-checked red flags",
     ],
   },
   {
     icon: Cpu,
     title: "Frontend",
+    chips: ["Next.js 15", "React 19", "TypeScript", "Recharts"],
     items: [
       "Next.js 15 App Router, React 19, TypeScript",
       "Recharts, single-axis charts, tabular numerals",
@@ -262,6 +268,7 @@ const STACK = [
   {
     icon: GitBranch,
     title: "CI/CD & Security",
+    chips: ["GitHub Actions", "OIDC", "gitleaks"],
     items: [
       "GitHub Actions with pinned SHAs, OIDC to AWS",
       "Read-only plan role on PRs, gitleaks on full history",
@@ -288,144 +295,150 @@ export function ArchitectureView() {
         </a>
       </div>
 
-      <section className="glass arch-canvas">
-        <svg viewBox="0 0 1200 520" role="group" aria-label="Pipeline diagram">
-          <defs>
-            <filter id="arch-glow" x="-30%" y="-30%" width="160%" height="160%">
-              <feGaussianBlur stdDeviation="10" />
-            </filter>
-            <marker id="arch-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-              <path d="M0,0 L8,4 L0,8 z" fill="rgba(139,147,179,0.6)" />
-            </marker>
-            <marker id="arch-arrow-hot" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-              <path d="M0,0 L8,4 L0,8 z" fill="#2ec2f5" />
-            </marker>
-          </defs>
+      <div className="arch-layout">
+        <div className="arch-main">
+          <section className="glass arch-canvas">
+            <svg viewBox="0 0 1200 520" role="group" aria-label="Pipeline diagram">
+              <defs>
+                <filter id="arch-glow" x="-30%" y="-30%" width="160%" height="160%">
+                  <feGaussianBlur stdDeviation="10" />
+                </filter>
+                <marker id="arch-arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M0,0 L8,4 L0,8 z" fill="rgba(139,147,179,0.6)" />
+                </marker>
+                <marker id="arch-arrow-hot" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+                  <path d="M0,0 L8,4 L0,8 z" fill="#2ec2f5" />
+                </marker>
+              </defs>
 
-          <text x="30" y="40" fill="#5b6283" fontSize="11" letterSpacing="2" fontFamily="var(--font-mono)">
-            INGESTION · DAILY
-          </text>
-          <text x="230" y="318" fill="#5b6283" fontSize="11" letterSpacing="2" fontFamily="var(--font-mono)">
-            SERVING · ON DEMAND
-          </text>
+              <text x="30" y="40" fill="#5b6283" fontSize="11" letterSpacing="2" fontFamily="var(--font-mono)">
+                INGESTION · DAILY
+              </text>
+              <text x="230" y="318" fill="#5b6283" fontSize="11" letterSpacing="2" fontFamily="var(--font-mono)">
+                SERVING · ON DEMAND
+              </text>
 
-          {EDGES.map((e) => {
-            const hot = e.from === active || e.to === active;
-            return (
-              <path
-                key={`${e.from}-${e.to}`}
-                d={e.d}
-                className={`arch-edge${hot ? " hot" : ""}${e.future ? " future" : ""}`}
-                markerEnd={hot ? "url(#arch-arrow-hot)" : "url(#arch-arrow)"}
-              />
-            );
-          })}
+              {EDGES.map((e) => {
+                const hot = e.from === active || e.to === active;
+                return (
+                  <path
+                    key={`${e.from}-${e.to}`}
+                    d={e.d}
+                    className={`arch-edge${hot ? " hot" : ""}${e.future ? " future" : ""}`}
+                    markerEnd={hot ? "url(#arch-arrow-hot)" : "url(#arch-arrow)"}
+                  />
+                );
+              })}
 
-          {!reduced &&
-            EDGES.filter((e) => !e.future).map((e, i) => {
-              const hot = e.from === active || e.to === active;
-              return (
-                <circle key={`p-${e.from}-${e.to}`} r={hot ? 4 : 3} fill={hot ? "#2ec2f5" : "#a85cff"} opacity={hot ? 1 : 0.75}>
-                  <animateMotion dur={`${e.dur ?? 1.8}s`} begin={`${(i * 0.37) % 2}s`} repeatCount="indefinite" path={e.d} />
-                </circle>
-              );
-            })}
+              {!reduced &&
+                EDGES.filter((e) => !e.future).map((e, i) => {
+                  const hot = e.from === active || e.to === active;
+                  return (
+                    <circle key={`p-${e.from}-${e.to}`} r={hot ? 4 : 3} fill={hot ? "#2ec2f5" : "#a85cff"} opacity={hot ? 1 : 0.75}>
+                      <animateMotion dur={`${e.dur ?? 1.8}s`} begin={`${(i * 0.37) % 2}s`} repeatCount="indefinite" path={e.d} />
+                    </circle>
+                  );
+                })}
 
-          {NODES.map((n) => {
-            const w = n.w ?? NODE_W;
-            const h = n.h ?? NODE_H;
-            const isActive = n.id === active;
-            const { cx } = nodeCenter(n);
-            return (
-              <g
-                key={n.id}
-                className={`arch-node${isActive ? " active" : ""}${n.future ? " future" : ""}`}
-                role="button"
-                tabIndex={0}
-                aria-pressed={isActive}
-                aria-label={`${n.title}: ${n.subtitle}`}
-                onClick={() => setActive(n.id)}
-                onKeyDown={(ev) => {
-                  if (ev.key === "Enter" || ev.key === " ") {
-                    ev.preventDefault();
-                    setActive(n.id);
-                  }
-                }}
-              >
-                <rect className="glow" x={n.x} y={n.y} width={w} height={h} rx="12" fill={n.accent} opacity="0.35" filter="url(#arch-glow)" />
-                <rect className="box" x={n.x} y={n.y} width={w} height={h} rx="12" />
-                <rect x={n.x + 12} y={n.y + h / 2 - 12} width="3" height="24" rx="1.5" fill={n.accent} />
-                <text x={cx + 6} y={n.y + h / 2 - 3} textAnchor="middle" fill="#e8eaf6" fontSize="14" fontWeight="600" fontFamily="var(--font-headline)">
-                  {n.title}
-                </text>
-                <text x={cx + 6} y={n.y + h / 2 + 14} textAnchor="middle" fill="#8b93b3" fontSize="11" fontFamily="var(--font-body)">
-                  {n.subtitle}
-                </text>
-              </g>
-            );
-          })}
-        </svg>
-      </section>
-
-      <section className="card arch-detail" aria-live="polite">
-        <div>
-          <div className="row" style={{ marginBottom: "0.3rem" }}>
-            <span className="dot" style={{ background: selected.accent, boxShadow: `0 0 10px ${selected.accent}` }} />
-            <strong style={{ fontSize: "1.05rem" }}>{selected.title}</strong>
-            {selected.badge && <span className="pill pill-ok">{selected.badge}</span>}
-            {selected.future && <span className="pill pill-violet">Coming soon</span>}
+              {NODES.map((n) => {
+                const w = n.w ?? NODE_W;
+                const h = n.h ?? NODE_H;
+                const isActive = n.id === active;
+                const { cx } = nodeCenter(n);
+                return (
+                  <g
+                    key={n.id}
+                    className={`arch-node${isActive ? " active" : ""}${n.future ? " future" : ""}`}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={isActive}
+                    aria-label={`${n.title}: ${n.subtitle}`}
+                    onClick={() => setActive(n.id)}
+                    onKeyDown={(ev) => {
+                      if (ev.key === "Enter" || ev.key === " ") {
+                        ev.preventDefault();
+                        setActive(n.id);
+                      }
+                    }}
+                  >
+                    <rect className="glow" x={n.x} y={n.y} width={w} height={h} rx="12" fill={n.accent} opacity="0.35" filter="url(#arch-glow)" />
+                    <rect className="box" x={n.x} y={n.y} width={w} height={h} rx="12" />
+                    <rect x={n.x + 12} y={n.y + h / 2 - 12} width="3" height="24" rx="1.5" fill={n.accent} />
+                    <text x={cx + 6} y={n.y + h / 2 - 3} textAnchor="middle" fill="#e8eaf6" fontSize="14" fontWeight="600" fontFamily="var(--font-headline)">
+                      {n.title}
+                    </text>
+                    <text x={cx + 6} y={n.y + h / 2 + 14} textAnchor="middle" fill="#8b93b3" fontSize="11" fontFamily="var(--font-body)">
+                      {n.subtitle}
+                    </text>
+                  </g>
+                );
+              })}
+            </svg>
+          </section>
+          <div className="chips" role="group" aria-label="Select a service">
+            {NODES.map((n) => (
+              <button key={n.id} type="button" className="pill chip" aria-pressed={n.id === active} onClick={() => setActive(n.id)}>
+                {byId.get(n.id)?.title}
+              </button>
+            ))}
           </div>
-          <p className="muted" style={{ margin: 0, fontSize: "0.88rem" }}>
-            {selected.role}
-          </p>
         </div>
-        <dl style={{ margin: 0 }}>
-          <dt>AWS service</dt>
-          <dd>{selected.service}</dd>
-        </dl>
-        <dl style={{ margin: 0 }}>
-          <dt>Runtime / config</dt>
-          <dd className="mono" style={{ fontSize: "0.8rem" }}>
-            {selected.config}
-          </dd>
-        </dl>
-        <dl style={{ margin: 0 }}>
-          <dt>Cost impact</dt>
-          <dd>{selected.cost}</dd>
-        </dl>
-      </section>
 
-      <div className="row" style={{ gap: "0.4rem", flexWrap: "wrap" }}>
-        {NODES.map((n) => (
-          <button key={n.id} type="button" className="pill chip" aria-pressed={n.id === active} onClick={() => setActive(n.id)}>
-            {byId.get(n.id)?.title}
-          </button>
-        ))}
+        <section className="card arch-detail" aria-live="polite">
+          <div>
+            <div className="row wrap" style={{ marginBottom: "0.4rem" }}>
+              <span className="dot" style={{ background: selected.accent, boxShadow: `0 0 10px ${selected.accent}` }} />
+              <strong style={{ fontSize: "1.05rem" }}>{selected.title}</strong>
+              {selected.badge && <span className="pill pill-ok">{selected.badge}</span>}
+              {selected.future && <span className="pill pill-violet">Coming soon</span>}
+            </div>
+            <p className="muted" style={{ margin: 0, fontSize: "0.88rem" }}>
+              {selected.role}
+            </p>
+          </div>
+          <dl>
+            <dt>AWS service</dt>
+            <dd>{selected.service}</dd>
+          </dl>
+          <dl>
+            <dt>Runtime / config</dt>
+            <dd className="mono" style={{ fontSize: "0.8rem" }}>
+              {selected.config}
+            </dd>
+          </dl>
+          <dl>
+            <dt>Cost impact</dt>
+            <dd>{selected.cost}</dd>
+          </dl>
+        </section>
       </div>
 
       <div className="stack-grid">
-        {STACK.map(({ icon: Icon, title, items }) => (
+        {STACK.map(({ icon: Icon, title, chips, items }) => (
           <section key={title} className="card stack-card">
             <h2 className="panel-title" style={{ fontSize: "0.98rem" }}>
               <Icon size={17} /> {title}
             </h2>
-            <ul>
-              {items.map((item) => (
-                <li key={item}>{item}</li>
+            <div className="tech-chips">
+              {chips.map((c) => (
+                <span key={c} className="pill">
+                  {c}
+                </span>
               ))}
-            </ul>
+            </div>
+            <Collapsible size="sm" title="Details">
+              <ul>
+                {items.map((item) => (
+                  <li key={item}>{item}</li>
+                ))}
+              </ul>
+            </Collapsible>
           </section>
         ))}
-        <a href={REPO_URL} target="_blank" rel="noopener noreferrer" className="card stack-card company-card" style={{ display: "flex", flexDirection: "column", gap: "0.5rem" }}>
-          <h2 className="panel-title" style={{ fontSize: "0.98rem" }}>
-            <Cloud size={17} /> Open source
-          </h2>
-          <span className="muted" style={{ fontSize: "0.86rem" }}>
-            Terraform, Lambdas, tests and this dashboard live in one repository.
-          </span>
-          <span className="row link" style={{ marginTop: "auto", fontSize: "0.86rem" }}>
-            <GitHubIcon size={15} /> financial-analyst-agent <ExternalLink size={13} />
-          </span>
+        <a href={REPO_URL} target="_blank" rel="noopener noreferrer" className="card stack-card stack-link" title="Open source on GitHub">
+          <GitHubIcon size={18} />
+          <span style={{ fontWeight: 600 }}>financial-analyst-agent</span>
+          <ExternalLink size={14} className="muted" />
         </a>
       </div>
     </>

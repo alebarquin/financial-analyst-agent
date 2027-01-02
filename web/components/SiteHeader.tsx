@@ -1,11 +1,23 @@
 "use client";
 
-import { Activity, LayoutGrid, Lock, LogOut, Network, Plus, ShieldAlert, ShieldCheck, SlidersHorizontal } from "lucide-react";
+import {
+  Activity,
+  ChevronDown,
+  LayoutGrid,
+  Lock,
+  LogOut,
+  Network,
+  Plus,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+} from "lucide-react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { REPO_URL } from "@/lib/config";
 import { useAuth } from "./AuthProvider";
 import { BrandMark, GitHubIcon } from "./BrandMark";
+import { Popover } from "./primitives";
 import { useUi } from "./UiProvider";
 
 const NAV = [
@@ -32,7 +44,6 @@ export function SiteHeader() {
           <span className="brand-word">
             EDGAR <span>Pulse</span>
           </span>
-          <span className="brand-pill">Serverless Analyst</span>
         </Link>
 
         <nav className="nav" aria-label="Main">
@@ -82,15 +93,42 @@ function AuthButton() {
     );
   }
   return (
-    <div className="row" style={{ gap: "0.35rem" }}>
-      <span className="btn btn-sm btn-auth-on" title={email ?? undefined}>
-        <ShieldCheck size={15} />
-        <span className="auth-email hide-sm">{email}</span>
-      </span>
-      <button type="button" className="btn btn-sm btn-ghost" onClick={() => void signOut()} title="Sign out">
-        <LogOut size={14} />
-        <span className="hide-sm">Sign out</span>
-      </button>
-    </div>
+    <Popover
+      label="Account"
+      align="end"
+      width={260}
+      triggerClassName="btn btn-sm btn-auth-on account-trigger"
+      trigger={
+        <>
+          <ShieldCheck size={15} />
+          <span className="auth-email hide-sm">{email}</span>
+          <ChevronDown size={13} className="account-chevron" />
+        </>
+      }
+    >
+      {(close) => (
+        <>
+          <div className="account-who">
+            <span className="muted" style={{ fontSize: "0.72rem" }}>
+              Signed in as
+            </span>
+            <span className="account-email" title={email ?? undefined}>
+              {email}
+            </span>
+          </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            style={{ width: "100%" }}
+            onClick={() => {
+              close();
+              void signOut();
+            }}
+          >
+            <LogOut size={14} /> Sign out
+          </button>
+        </>
+      )}
+    </Popover>
   );
 }

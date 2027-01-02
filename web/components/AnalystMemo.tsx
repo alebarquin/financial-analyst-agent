@@ -1,7 +1,6 @@
 "use client";
 
 import {
-  BookOpenText,
   Bot,
   CircleCheck,
   ExternalLink,
@@ -13,6 +12,7 @@ import {
   Telescope,
   ThumbsUp,
   TriangleAlert,
+  Cpu,
 } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { api, ApiRequestError } from "@/lib/api";
@@ -29,7 +29,8 @@ import { skipMessage } from "@/lib/budget";
 import { useAiBudget, useAsync, useNow } from "@/lib/hooks";
 import type { AgentRun, AiAnalysis, AiBudgetStatus, AnalystEffort, Confidence, RedFlag, Severity } from "@/lib/types";
 import { useAuth } from "./AuthProvider";
-import { BudgetOverride } from "./BudgetOverride";
+import { BudgetNotices, RunOptions } from "./BudgetOverride";
+import { Collapsible, InfoPopover } from "./primitives";
 
 const EFFORTS: AnalystEffort[] = ["low", "medium", "high"];
 const POLL_MS = 8_000;
@@ -121,11 +122,30 @@ export function AnalystMemoCard({
         <div className="panel-head" style={{ marginBottom: "0.35rem" }}>
           <h2 className="panel-title">
             <Sparkles size={17} color="var(--violet-soft)" /> AI Analyst Memo
+            <InfoPopover label="How the AI analyst works" title="How it works" width={320}>
+              <p>
+                Every new 10-K or 10-Q triggers the analyst automatically (Step Functions + Claude on Amazon Bedrock),
+                citing the exact SEC filing.
+              </p>
+              <p>
+                Pipeline: guardrails → metrics → filing text → Claude tool loop → grounding check → memo. Usually 1–2
+                minutes; progress is checked every {POLL_MS / 1000} seconds.
+              </p>
+              <p>
+                Numbers come from deterministic metrics, never from model arithmetic; red flags without matching
+                evidence are dropped. Not investment advice.
+              </p>
+            </InfoPopover>
           </h2>
           <div className="row wrap" style={{ gap: "0.5rem" }}>
             {selected && (
-              <span className={`pill ${CONFIDENCE_PILL[selected.analysis.confidence]}`} title={selected.analysis.confidence_rationale}>
-                {capitalize(selected.analysis.confidence)} confidence
+              <span className="row" style={{ gap: "0.15rem" }}>
+                <span className={`pill ${CONFIDENCE_PILL[selected.analysis.confidence]}`}>
+                  {capitalize(selected.analysis.confidence)} confidence
+                </span>
+                <InfoPopover label="Confidence rationale" title="Confidence rationale" align="end" width={300}>
+                  <p>{selected.analysis.confidence_rationale}</p>
+                </InfoPopover>
               </span>
             )}
             {analyses.length > 1 && (
@@ -167,9 +187,8 @@ export function AnalystMemoCard({
           <Memo analysis={selected} />
         ) : (
           <p className="muted" style={{ margin: "0.6rem 0 0", fontSize: "0.88rem" }}>
-            No analysis yet. Every new 10-K or 10-Q triggers the analyst automatically (Step Functions + Claude on
-            Amazon Bedrock), citing the exact SEC filing.
-            {ingestedFilings > 0 && ` ${ingestedFilings} ingested filings are ready to analyze.`}
+            No analysis yet.
+            {ingestedFilings > 0 && ` ${ingestedFilings} ingested filings ready.`}
             {isAuthenticated ? " Use Analyze now to run it on the latest one." : ""}
           </p>
         )}
@@ -252,6 +271,9 @@ function AnalyzeControls({
   return (
     <>
       <div className="row wrap memo-controls">
+        <span className="muted" style={{ fontSize: "0.78rem" }}>
+          Effort
+        </span>
         <div className="segmented" role="group" aria-label="Thinking effort">
           {EFFORTS.map((e) => (
             <button key={e} type="button" aria-pressed={effort === e} disabled={running} onClick={() => setEffort(e)}>
@@ -259,23 +281,20 @@ function AnalyzeControls({
             </button>
           ))}
         </div>
-        <label className="row muted" style={{ gap: "0.35rem", fontSize: "0.82rem", cursor: "pointer" }}>
-          <input type="checkbox" checked={force} disabled={running} onChange={(e) => setForce(e.target.checked)} />
-          Re-run if already analyzed
-        </label>
         <span className="spacer" />
+        <RunOptions
+          force={force}
+          setForce={setForce}
+          running={running}
+          isAdmin={isAdmin}
+          overrideBudget={overrideBudget}
+          setOverrideBudget={setOverrideBudget}
+        />
         <button type="button" className="btn btn-primary btn-sm" disabled={running} onClick={onAnalyze}>
           {running ? <LoaderCircle size={14} className="spin" /> : <Play size={14} />} Analyze now
         </button>
       </div>
-      {isAdmin && (
-        <BudgetOverride
-          budget={budget}
-          overrideBudget={overrideBudget}
-          setOverrideBudget={setOverrideBudget}
-          running={running}
-        />
-      )}
+      {isAdmin && <BudgetNotices budget={budget} overrideBudget={overrideBudget} />}
     </>
   );
 }
@@ -298,10 +317,6 @@ function RunStatus({ tracking, now }: { tracking: Tracking; now: number }) {
         <div className="progress-track">
           <div className="progress-fill progress-indeterminate" />
         </div>
-        <span className="muted" style={{ fontSize: "0.78rem" }}>
-          Guardrails → metrics → filing text → Claude tool loop → grounding check → memo. Usually 1–2 minutes;
-          checking every {POLL_MS / 1000} seconds.
-        </span>
       </div>
     );
   }
@@ -363,57 +378,49 @@ function Memo({ analysis: a }: { analysis: AiAnalysis }) {
         )}
       </div>
 
-      <div className="memo-sections memo-sections-2">
-        <div className="memo-section">
-          <h4>
-            <Telescope size={14} color="var(--cyan)" /> Outlook
-          </h4>
-          <p className="memo-text">{memo.outlook}</p>
-        </div>
-        <div className="memo-section">
-          <h4>
-            <BookOpenText size={14} color="var(--violet-soft)" /> Confidence
-            <span className={`pill ${CONFIDENCE_PILL[memo.confidence]}`} style={{ marginLeft: "auto" }}>
-              {capitalize(memo.confidence)}
-            </span>
-          </h4>
-          <p className="memo-text">{memo.confidence_rationale}</p>
-        </div>
+      <div className="memo-section" style={{ marginTop: "0.75rem" }}>
+        <h4>
+          <Telescope size={14} color="var(--cyan)" /> Outlook
+        </h4>
+        <p className="memo-text">{memo.outlook}</p>
       </div>
 
-      <dl className="memo-meta">
-        <MetaItem label="Model">
-          <span title={a.model_id} className="mono">
-            {a.model_id}
-          </span>
-          <span className="muted"> ({friendlyModelName(a.model_id)})</span>
-        </MetaItem>
-        <MetaItem label="Effort">{a.effort ? capitalize(a.effort) : "n/a"}</MetaItem>
-        <MetaItem label="Tokens (in / out)">
-          <span className="num">
-            {formatCount(a.input_tokens)} / {formatCount(a.output_tokens)}
-          </span>
-        </MetaItem>
-        <MetaItem label="Estimated cost">
-          <span className="num">{formatCostUsd(a.estimated_cost_usd)}</span>
-        </MetaItem>
-        <MetaItem label="Generated">
-          <span title={formatDateTime(a.generated_at)}>{formatRelative(a.generated_at, now)}</span>
-        </MetaItem>
-        <MetaItem label="Filing analyzed">
-          {a.filing_url ? (
-            <a href={a.filing_url} target="_blank" rel="noopener noreferrer" className="link">
-              {filingLabel(a.form, a.fiscal_year, a.fiscal_period)} <ExternalLink size={12} />
-            </a>
-          ) : (
-            filingLabel(a.form, a.fiscal_year, a.fiscal_period)
-          )}
-        </MetaItem>
-      </dl>
-      <p className="muted" style={{ margin: "0.5rem 0 0", fontSize: "0.72rem" }}>
-        Numbers come from deterministic metrics, never from model arithmetic; red flags without matching evidence are
-        dropped. Not investment advice.
-      </p>
+      <Collapsible
+        className="run-meta"
+        title="Run metadata"
+        icon={<Cpu size={14} color="var(--muted)" />}
+        summary={`${friendlyModelName(a.model_id)} · ${formatRelative(a.generated_at, now)}`}
+      >
+        <dl className="memo-meta">
+          <MetaItem label="Model">
+            <span title={a.model_id} className="mono">
+              {a.model_id}
+            </span>
+            <span className="muted"> ({friendlyModelName(a.model_id)})</span>
+          </MetaItem>
+          <MetaItem label="Effort">{a.effort ? capitalize(a.effort) : "n/a"}</MetaItem>
+          <MetaItem label="Tokens (in / out)">
+            <span className="num">
+              {formatCount(a.input_tokens)} / {formatCount(a.output_tokens)}
+            </span>
+          </MetaItem>
+          <MetaItem label="Estimated cost">
+            <span className="num">{formatCostUsd(a.estimated_cost_usd)}</span>
+          </MetaItem>
+          <MetaItem label="Generated">
+            <span title={formatDateTime(a.generated_at)}>{formatRelative(a.generated_at, now)}</span>
+          </MetaItem>
+          <MetaItem label="Filing analyzed">
+            {a.filing_url ? (
+              <a href={a.filing_url} target="_blank" rel="noopener noreferrer" className="link">
+                {filingLabel(a.form, a.fiscal_year, a.fiscal_period)} <ExternalLink size={12} />
+              </a>
+            ) : (
+              filingLabel(a.form, a.fiscal_year, a.fiscal_period)
+            )}
+          </MetaItem>
+        </dl>
+      </Collapsible>
     </div>
   );
 }
@@ -448,15 +455,17 @@ function RedFlagItem({ flag, fallbackUrl }: { flag: RedFlag; fallbackUrl: string
         <strong style={{ fontSize: "0.88rem" }}>{flag.title}</strong>
       </div>
       <span style={{ fontSize: "0.84rem" }}>{flag.detail}</span>
-      <blockquote className="flag-evidence">{flag.evidence}</blockquote>
-      <div className="row wrap muted" style={{ gap: "0.6rem", fontSize: "0.75rem" }}>
-        {flag.filing_section && <span>Source: {SECTION_LABELS[flag.filing_section] ?? flag.filing_section}</span>}
-        {url && (
-          <a href={url} target="_blank" rel="noopener noreferrer" className="link">
-            SEC EDGAR filing <ExternalLink size={11} />
-          </a>
-        )}
-      </div>
+      <Collapsible size="sm" title="Evidence & source">
+        <blockquote className="flag-evidence">{flag.evidence}</blockquote>
+        <div className="row wrap muted" style={{ gap: "0.6rem", fontSize: "0.75rem", marginTop: "0.4rem" }}>
+          {flag.filing_section && <span>Source: {SECTION_LABELS[flag.filing_section] ?? flag.filing_section}</span>}
+          {url && (
+            <a href={url} target="_blank" rel="noopener noreferrer" className="link">
+              SEC EDGAR filing <ExternalLink size={11} />
+            </a>
+          )}
+        </div>
+      </Collapsible>
     </div>
   );
 }
